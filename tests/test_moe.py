@@ -1104,3 +1104,16 @@ def test_a_subclass_wrapping_the_experts_forward_is_refused_not_lowered_without_
             check_module(model, "tiny")
         assert err.value.code == "TS943", str(err.value)
         assert words in str(err.value)
+
+
+def test_stable_topk_results_are_contiguous_like_torch_topk():
+    """torch.topk returns contiguous values and indices, and models view them flat (DeepSeek V2's
+    ``topk_idx.view(-1)``); under stable_topk the same code must run (cov80: was a narrowed view)."""
+    from truestar.moe import stable_topk
+    x = torch.randn(5, 8, generator=torch.Generator().manual_seed(0), dtype=torch.float64)
+    want = torch.topk(x, 3, dim=-1)
+    with stable_topk():
+        got = torch.topk(x, 3, dim=-1)
+        flat = got.indices.view(-1)
+    assert got.values.is_contiguous() and got.indices.is_contiguous()
+    assert torch.equal(flat, want.indices.view(-1)) and torch.equal(got.values, want.values)

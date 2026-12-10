@@ -268,9 +268,11 @@ def overflow_threshold(dtype) -> float:
 
 
 def linear_reference(x, w, b, target, reduction: str, ignore_index: int, grads: bool,
-                     block_elements: int = REF_BLOCK_ELEMENTS, logits_dtype=None):
+                     block_elements: int = REF_BLOCK_ELEMENTS, logits_dtype=None, mm=None):
     """The op by its definition in the dtype of ``x`` (float64 for the reference), a block of rows at
-    a time. Returns [loss] or [loss, dx, dw(, db)]."""
+    a time. Returns [loss] or [loss, dx, dw(, db)]. ``mm``: the matrix product (logits, dx and dw)
+    (default torch.matmul; the CPU executor passes its fixed order GEMM, compiler/fused_ce._cpu_mm)."""
+    mm = mm or torch.matmul
     thr = overflow_threshold(logits_dtype) if logits_dtype is not None else None
     n_rows, c = x.shape[0], w.shape[0]
     t = target.to(torch.int64)
@@ -282,7 +284,7 @@ def linear_reference(x, w, b, target, reduction: str, ignore_index: int, grads: 
     dw = torch.zeros_like(w) if grads else None
     db = torch.zeros_like(b) if grads and b is not None else None
     for lo, hi in linear_blocks(n_rows, c, block_elements):
-        logits = torch.matmul(x[lo:hi], w.transpose(0, 1))
+        logits = mm(x[lo:hi], w.transpose(0, 1))
         if b is not None:
             logits = logits + b
         if thr is not None:
@@ -299,8 +301,8 @@ def linear_reference(x, w, b, target, reduction: str, ignore_index: int, grads: 
             del lsm
             g.scatter_add_(1, idx, -torch.ones_like(idx, dtype=x.dtype))
             g = g * h.unsqueeze(1).to(x.dtype)
-            dx[lo:hi] = torch.matmul(g, w)
-            dw += torch.matmul(g.transpose(0, 1), x[lo:hi])
+            dx[lo:hi] = mm(g, w)
+            dw += mm(g.transpose(0, 1), x[lo:hi])
             if db is not None:
                 db += g.sum(0)
             del g

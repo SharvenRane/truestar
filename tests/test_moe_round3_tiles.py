@@ -41,8 +41,12 @@ def test_round3_leaves_16_bit_and_tf32_alone():
     for T in (512, 2048, 8192):
         for dt, tf32 in ((torch.bfloat16, False), (torch.float16, False), (torch.float32, True)):
             c = R.config(dt, T, 8, 64, 2048, 768, tf32)
-            assert "da" not in c and c["wg"]["BN"] == 128 and c["wg"]["num_warps"] == 4, (T, dt, c)
-            assert c["up"]["BN"] == 64, (T, dt, c)
+            assert c["wg"]["BN"] == 128 and c["wg"]["num_warps"] == 4, (T, dt, c)
+            assert c.get("da", R.HALF_DA) != R.DA_TILE, (T, dt, c)
+            if tf32:
+                assert "da" not in c and c["up"]["BN"] == 64, (T, c)
+            else:       # 16 bit: its own tiles (tests/test_moe_half_tiles.py), none of the strict float32 rounds
+                assert c["up"] in (R.HALF_UP, dict(BN=64, num_warps=4, num_stages=3), dict(BN=64, num_warps=8, num_stages=3)), (T, dt, c)
 
 
 def _args(T, E, H, I, k, seed=0):

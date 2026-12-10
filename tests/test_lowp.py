@@ -133,7 +133,11 @@ def test_mx_matmul_passes_verdict_a(fa, fb):
     qa, qb = mx.quantize(x, fa), mx.quantize(w, fb)
     qa = mx.MXTensor(qa.fmt, qa.codes.cuda(), qa.scale_codes.cuda())
     qb = mx.MXTensor(qb.fmt, qb.codes.cuda(), qb.scale_codes.cuda())
-    y = K.matmul(qa, qb)
+    from gpucaps import fp8_or_refused
+    run = fp8_or_refused if "mxfp8_e4m3" in (fa, fb) else (lambda call: call())
+    y = run(lambda: K.matmul(qa, qb))
+    if y is None:      # E4M3 below sm_89: the TS1890 refusal was checked in place of the result
+        return
     assert K.verdict(qa, qb, y) <= 1.0
     bad = mx.MXTensor(qb.fmt, qb.codes, torch.roll(qb.scale_codes, 1, dims=1))   # wrong scales
     assert K.verdict(qa, qb, K.matmul(qa, bad)) > 1.0

@@ -102,7 +102,7 @@ def transformer_program():
 
 
 def resnet_program():
-    import torchvision
+    torchvision = pytest.importorskip("torchvision", reason="the resnet18 cases need torchvision, an optional test package")
     torch.manual_seed(0)
     m = torchvision.models.resnet18().eval()
     with torch.no_grad():

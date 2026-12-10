@@ -235,6 +235,23 @@ class _PixelNet(nn.Module):
         return self.fc(x.mean(dim=(2, 3)))
 
 
+def _relu_backward_stores(cs):
+    """Stored relu backwards ``where(x > 0, g, 0)`` (a where on a ``gt`` mask) over an image
+    (rank 4): values the plan's kernels write, counted per value, so one stored next to another
+    value in a kernel with several outputs counts too. A momentum update's where on the first
+    step flag is not one."""
+    out = 0
+    for _, s in cs.cp.plan.all_steps():
+        spec = getattr(s, "spec", None)
+        if s.kind != "kernel" or spec is None:
+            continue
+        for lv in (spec.roots or [spec.root]):
+            if lv.node is not None and lv.node.op == "where" and lv.shape is not None and len(lv.shape) == 4 \
+                    and any(a.node is not None and a.node.op == "gt" for a in lv.args):
+                out += 1
+    return out
+
+
 def _pixel_run(model, device, skip, monkeypatch, data, size):
     if skip:
         monkeypatch.setenv("TRUESTAR_FUSE_SKIP", skip)
@@ -252,7 +269,7 @@ def _pixel_run(model, device, skip, monkeypatch, data, size):
     # row programs that write first stage sums (no IR value) next to an output over every element
     split = [s for _, s in cs.cp.plan.all_steps() if s.kind == "kernel" and getattr(s, "spec", None) is not None
              and s.spec.rows and any(r.value is None for r in s.spec.rows)]
-    return _kernels(cs), head, cs.carried_state(), len(split)
+    return _kernels(cs), head, cs.carried_state(), len(split), _relu_backward_stores(cs)
 
 
 @pytest.mark.parametrize("size", [14, 72])
@@ -265,9 +282,14 @@ def test_norm_input_gradient_and_first_stage_sums_are_one_kernel(device, size, m
     stages stay one kernel (_reduction_pairs over the row program's sums); the relu backward the
     three read is computed in that program, not stored (Lowering._fold_inline). Fails before:
     TRUESTAR_FUSE_SKIP=normfold and foldinline are not read and no row program forms, so the
-    counts are equal. After: one kernel fewer per norm with the row program, one more fewer per
-    norm with the relu backward inside, and every loss, gradient norm, flag and carried tensor
-    bitwise equal with both parts off."""
+    counts are equal. After: one kernel fewer per norm with the row program; with the relu
+    backward inside, no kernel writes a relu backward (one per norm is stored with foldinline
+    off) and the step has fewer kernels; and every loss, gradient norm, flag and carried tensor
+    bitwise equal with both parts off. The relu backward is counted as a stored value, not as a
+    kernel: with a 16 bit batch norm result (AutocastPolicy low_result_ops) the mean's gradient
+    is a 16 bit broadcast that the row programs do not compute (Lowering._broadcast_rounding): a
+    kernel of its own with foldinline on, computed in the stored relu backwards with it off, so
+    the kernel difference is 2 here, not 3."""
     torch.manual_seed(0)
     model = _PixelNet()
     g = torch.Generator().manual_seed(7)
@@ -276,11 +298,14 @@ def test_norm_input_gradient_and_first_stage_sums_are_one_kernel(device, size, m
         n.running_var.copy_(torch.rand(n.running_var.shape, generator=g) + 0.5)
     model.eval()
     data = [(torch.randn(3, 3, size, size, generator=g), torch.randint(0, 10, (3,), generator=g)) for _ in range(3)]
-    k_off, h_off, s_off, n_off = _pixel_run(model, device, "normfold", monkeypatch, data, size)
-    k_mid, h_mid, s_mid, n_mid = _pixel_run(model, device, "foldinline", monkeypatch, data, size)
-    k_on, h_on, s_on, n_on = _pixel_run(model, device, "", monkeypatch, data, size)
+    k_off, h_off, s_off, n_off, w_off = _pixel_run(model, device, "normfold", monkeypatch, data, size)
+    k_mid, h_mid, s_mid, n_mid, w_mid = _pixel_run(model, device, "foldinline", monkeypatch, data, size)
+    k_on, h_on, s_on, n_on, w_on = _pixel_run(model, device, "", monkeypatch, data, size)
     assert (n_off, n_mid, n_on) == (0, 3, 3)
-    assert k_mid <= k_off - 3 and k_on <= k_mid - 3, (k_off, k_mid, k_on)
+    assert k_mid <= k_off - 3 and k_on <= k_mid - 2, (k_off, k_mid, k_on)
+    # each norm's relu backward is stored with the fold off and computed in its row program with
+    # it on: no kernel writes one
+    assert w_mid >= 3 and w_on == 0, (w_off, w_mid, w_on)
     assert h_off == h_mid == h_on
     for s in (s_mid, s_on):
         assert s_off.keys() == s.keys()

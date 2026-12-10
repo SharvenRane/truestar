@@ -7,6 +7,7 @@ import pytest
 import torch
 
 from truestar.compiler import gather_native as GN
+from truestar.compiler import index_copy_strided as ICS
 
 gpu = pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")
 
@@ -128,13 +129,19 @@ def test_the_serve_step_writes_its_kv_rows_with_the_native_kernel(monkeypatch):
     from truestar.serve.engine import StepRunner
     from truestar.serve.model import TinyLM, config
     calls = []
-    real = GN.index_copy_rows
+    real, real_s = GN.index_copy_rows, ICS.index_copy_rows
 
     def spy(x, d, i, src):
         flag = real(x, d, i, src)
         calls.append(flag is not None)
         return flag
+
+    def spy_s(x, d, i, src, flag=None):     # the one launch path whose verdicts share an arena
+        flag = real_s(x, d, i, src, flag=flag)
+        calls.append(flag is not None)
+        return flag
     monkeypatch.setattr(GN, "index_copy_rows", spy)
+    monkeypatch.setattr(ICS, "index_copy_rows", spy_s)
     c = config("tiny")
     r = StepRunner(TinyLM(c), "cuda")
     kp, vp = r.pools(c.n_blocks * c.block)
@@ -214,10 +221,15 @@ def test_decode_block_kv_cache_write_uses_the_native_kernel(monkeypatch):
     ex = [torch.randn(2, 1, 64), torch.tensor([37]), torch.randn(2, 2, 64, 16), torch.randn(2, 2, 64, 16)]
     prog = ir.import_module(m, tuple(ex), name="kvblk")
     calls = []
-    real = GN.index_copy_rows
+    real, real_s = GN.index_copy_rows, ICS.index_copy_rows
 
     def spy(x, d, i, src):
         flag = real(x, d, i, src)
+        calls.append((d, flag is not None))
+        return flag
+
+    def spy_s(x, d, i, src, flag=None):
+        flag = real_s(x, d, i, src, flag=flag)
         calls.append((d, flag is not None))
         return flag
 
@@ -230,6 +242,7 @@ def test_decode_block_kv_cache_write_uses_the_native_kernel(monkeypatch):
         return [t.cpu().view(torch.uint8) for t in (o, o2, xs[2], xs[3])]
 
     monkeypatch.setattr(GN, "index_copy_rows", spy)
+    monkeypatch.setattr(ICS, "index_copy_rows", spy_s)
     got = run()
     assert calls and all(ok for _, ok in calls) and {d for d, _ in calls} == {2}
     monkeypatch.setenv("TRUESTAR_NATIVE_INDEX_COPY", "0")

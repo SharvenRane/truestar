@@ -1,4 +1,5 @@
-"""The dry run warms the native index_copy kernels (compiler/gather_native.prefetch_index_copy).
+"""The dry run warms the native index_copy kernels (compiler/gather_native.prefetch_index_copy, and
+compiler/index_copy_strided.prefetch for the one launch write whose verdict goes to the call's flag arena).
 
 A decode step's KV cache write runs two fixed Truestar Triton kernels (gather_native). Their host C
 launchers took a 0.3 s compile on the calling thread at the step's first launch (decode cold first
@@ -19,7 +20,7 @@ import json, threading
 import torch, torch.nn as nn
 from triton.runtime import build
 from truestar import ir
-from truestar.compiler import compile_program, gather_native
+from truestar.compiler import compile_program, gather_native, index_copy_strided
 
 
 class Step(nn.Module):
@@ -47,6 +48,14 @@ def rows(*a, **k):
     finally:
         inside[0] = False
 gather_native.index_copy_rows = rows
+orig_srows = index_copy_strided.index_copy_rows
+def srows(*a, **k):      # the one launch path a call's flag arena takes (runtime._flag_slot)
+    inside[0] = True
+    try:
+        return orig_srows(*a, **k)
+    finally:
+        inside[0] = False
+index_copy_strided.index_copy_rows = srows
 
 torch.manual_seed(0)
 g = torch.Generator().manual_seed(1)
@@ -58,7 +67,7 @@ xs = [t.cuda() for t in ins]
 out = cp(xs, update={2: 0})
 out = out[0] if isinstance(out, (list, tuple)) else out
 print(json.dumps({"main_builds": main_builds, "equal": bool(torch.allclose(out.cpu(), want, rtol=1e-5, atol=1e-6)),
-                  "native": bool(gather_native._K.get("ic"))}))
+                  "native": bool(gather_native._K.get("ic") or index_copy_strided._K.get("k"))}))
 '''
 
 

@@ -242,7 +242,7 @@ class Runtime:
 
     __slots__ = ("dims", "values", "bindings", "mode", "opts", "stats", "cache", "pending", "checked", "chk",
                  "node", "timer", "update", "decisions", "quant_boundary", "on_output", "tight", "kenv",
-                 "after_step", "sorts", "project", "tails")
+                 "after_step", "sorts", "project", "tails", "flag_arena")
 
     def __init__(self, table: DimTable, values: Tuple[int, ...], mode: str, opts: Options):
         self.values = values
@@ -285,6 +285,9 @@ class Runtime:
         self.sorts = None
         # the opt in projection mode (TRUESTAR_VERIFY=first+project, compiler/project.py): False by default
         self.project = False
+        # [int8 device tensor, next free byte] the index_copy verdicts of this call are written into
+        # side by side (_flag_slot), so a CUDA graph recording copies them to the host in one copy
+        self.flag_arena = None
 
     def raise_pending(self) -> None:
         """One host sync for every index check of the run (IndexStep): raise if any failed."""
@@ -306,7 +309,11 @@ class Runtime:
                     _, msg, op, node, index, size, unique = f
                     raise bounds_error(op, node, index, size, unique)
             return
-        flags = torch.stack([f[0].reshape(()) for f in pending])
+        # one check is read where it is (a view): torch.stack of a single flag is a 1 byte device to
+        # device memcpy, launched by every plain call and recorded in every CUDA graph replay of a
+        # training step with one index check (a cross entropy target)
+        flags = (pending[0][0].reshape(1) if len(pending) == 1
+                 else torch.stack([f[0].reshape(()) for f in pending]))
         if flags.is_cuda and torch.cuda.is_current_stream_capturing():
             # inside a CUDA graph capture (CompiledTrainStep(graph=True)): no host read is allowed.
             # The flags are copied to pinned host memory inside the graph and read after each replay
@@ -480,6 +487,46 @@ def release_check_workspaces() -> None:
             fn()
         except Exception:  # noqa: BLE001 (no CUDA, or a torch without it)
             pass
+
+
+FLIPS_HOST_FRACTION = 0.5    # share of the host's available memory the branch flip diagnosis may hold
+
+
+def _flips_over_budget(prog: Program, cpu_in) -> Optional[str]:
+    """None when the branch flip diagnosis (``_branch_flips``: a float64 reference run that keeps every
+    value) fits in FLIPS_HOST_FRACTION of the host memory available now, else the reason it is skipped.
+    No skip when the host cannot say what is available."""
+    from ..tolerance import _host_available
+    avail = _host_available()
+    if avail is None:
+        return None
+    try:
+        need = iref.all_values_bytes(prog, cpu_in)
+    except Exception as exc:  # noqa: BLE001
+        # as the GPU working set estimate (TS1655): the fault is named, and the diagnosis runs as before
+        _verifier_fault("the float64 size of the branch decision diagnosis", exc)
+        return None
+    budget = int(FLIPS_HOST_FRACTION * avail)
+    if need <= budget:
+        return None
+    return (f"the branch decision diagnosis was skipped: its float64 reference run keeps every value of the "
+            f"program, about {need / 2 ** 30:.1f} GiB, over its budget of {budget / 2 ** 30:.1f} GiB "
+            f"({FLIPS_HOST_FRACTION:g} of the {avail / 2 ** 30:.1f} GiB of host memory available)")
+
+
+def _note_cut_accept(program: str, output: str, error: float, bar: float, cut: Dict[str, Any],
+                     skipped: Optional[str]) -> str:
+    """One line on the truestar.verify logger (level WARNING, so it shows without any logging set up)
+    when the end to end check accepts an output over its bar by the cut verdict: the output is right
+    given the outputs it is computed from. Says whether the branch decision diagnosis ran or was
+    skipped for memory. Returns the line."""
+    import logging
+    line = (f"program {program!r}: output %{output} relative error {error:.3g} over its end to end bar "
+            f"{bar:.3g}, accepted by the cut verdict: right given %{', %'.join(cut['cuts'])} (error "
+            f"{cut['error']:.3g} <= bar {cut['bar']:.3g}, rms {cut['rms']:.3g} <= {cut['rms_bar']:.3g}); "
+            + (skipped if skipped else "the branch decision diagnosis did not explain it"))
+    logging.getLogger("truestar.verify").warning(line)
+    return line
 
 
 GPU_HEADROOM_MB = 512    # what the checks of a first call may add to the program's own peak on its GPU
@@ -731,6 +778,11 @@ class KernelStep(Step):
     """
     kind = "kernel"
     outs = None      # MultiKernelStep: the slots of every output
+    # per output position: a donated program input slot the kernel does not read that the output may
+    # be written over (a training step's new weight copy over the old copy): offered by the lowering
+    # (``_copy_slots``), allowed by the planner (memory.Schedule.into, set by Plan.set_schedule)
+    copy_slots: Dict[int, int] = {}
+    into: Dict[int, int] = {}
 
     def __init__(self, name, nodes, ck, in_slots, out, true_slot, final):
         super().__init__(name, nodes)
@@ -757,6 +809,10 @@ class KernelStep(Step):
             env: the slot list of the running plan.
             rt: the bound runtime of the call.
         """
+        if self.into:
+            targets = self._into_targets(env)
+            if targets is not None:
+                return self._run_target(env, targets[0], rt)
         if self.scalar_ins:
             args = [env[s] for s in self.in_slots]
             for i in self.scalar_ins:
@@ -773,6 +829,25 @@ class KernelStep(Step):
         env[self.out] = out
         if self.true_slot is not None:
             env[self.true_slot] = out != 0
+
+    def _into_targets(self, env, js=None):
+        """[the old copy's buffer] when the planner lets the output take a donated input the kernel does
+        not read (``into``, memory.Schedule.into) and the runtime holds its only reference, else None."""
+        return _into_targets(self, env, [self.out], [self.out_sizes], [self.out_dtype], js)
+
+    def _run_target(self, env, t, rt=None):
+        args = [env[s] for s in self.in_slots]
+        for i in self.scalar_ins:
+            args[i] = args[i].reshape(1)
+        fast = getattr(self.ck, "run_targets_args", None)   # kernel layer kernels: the bound launch
+        if fast is not None:
+            env[self.out] = fast(t, args, self.chk_view, rt.kenv if rt is not None else None)
+            return
+        if self.chk_view is None:
+            out = self.ck.call_into(t, *args)
+        else:
+            out = self.ck.call_into(t, *args, _chk=self.chk_view)
+        env[self.out] = out
 
     def run_into(self, env, rt, j):
         """Write the result into the buffer of input ``j`` (the memory planner proved that safe). A
@@ -809,6 +884,80 @@ class KernelStep(Step):
         return e
 
 
+def _into_targets(step, env, slots, sizes, dtypes, js=None):
+    """``KernelStep._into_targets`` for one output or several (``slots``, their kernel ``sizes`` and
+    working ``dtypes``, None for the program dtype)."""
+    if not step.into:
+        return None
+    sole_owner = _SOLE_OWNER[0] if _SOLE_OWNER else _sole_owner()
+    ctl = _OWNER_CTL[0]          # memory._CONTROL: its tensor is passed as ctl[0] beside each judged tensor
+    targets: List[Any] = [None] * len(slots)
+    if js is not None and js.__class__ is tuple:
+        args = step._args(env)
+        for k, j in enumerate(js):
+            if j >= 0:
+                targets[k] = args[j]
+        args = None
+    hit = False
+    for k, s in step.into.items():
+        if targets[k] is not None or env[s] is None or not sole_owner(env[s], ctl[0]):
+            continue
+        t = env[s]
+        if tuple(t.shape) != tuple(sizes[k]) or (dtypes[k] is not None and t.dtype != dtypes[k]):
+            continue
+        p = t.untyped_storage().data_ptr()
+        if any(o is not None and o.untyped_storage().data_ptr() == p for o in targets):
+            continue
+        targets[k] = t
+        hit = True
+    return targets if hit else None
+
+
+def _copy_slots(L, step, lvs) -> None:
+    """Offer each output of ``step`` that is a training step's new 16 bit weight copy the slot of the
+    old copy it replaces (Lowering._old_copy); memory.schedule decides (``into``)."""
+    old_copy = getattr(L, "_old_copy", None)
+    if old_copy is None:
+        return
+    got = {}
+    for k, r in enumerate(lvs):
+        if r.value is None:
+            continue
+        old = old_copy(r)
+        if old is not None and L.lvs[old].slot is not None:
+            got[k] = L.lvs[old].slot
+    if got:
+        step.copy_slots = got
+
+class PermKernelStep(KernelStep):
+    """A kernel that stores a 4D activation as [N, H, W, C] (compiler/conv_rules.act_channels_last,
+    Lowering._kernel_for): the slot holds the [N, C, H, W] view of that buffer, so every reader
+    indexes it as before and the forward convolutions and weight gradients read it channels last.
+    Never written in place (memory.schedule)."""
+
+    cl_name = ""
+
+    def run(self, env, rt):
+        """Run the kernel and put the [N, C, H, W] view of its [N, H, W, C] buffer in the slot.
+
+        Args:
+            env: the slot environment.
+            rt: the call's runtime state.
+        """
+        KernelStep.run(self, env, rt)
+        env[self.out] = env[self.out].permute(0, 3, 1, 2)
+
+    def run_into(self, env, rt, j):
+        """Never in place (memory.schedule): runs into a fresh buffer as run does.
+
+        Args:
+            env: the slot environment.
+            rt: the call's runtime state.
+            j: the input the planner offered (ignored).
+        """
+        self.run(env, rt)
+
+
 class MultiKernelStep(KernelStep):
     """One fused kernel that writes several stored values (compiler/lower.py ``_output_groups``: an
     optimizer update writing the param and its moments). All outputs are float tensors of one
@@ -830,6 +979,28 @@ class MultiKernelStep(KernelStep):
         # (the monitor's flag and sum of one length, Lowering._reduction_pairs)
         self.scalar_outs: frozenset = frozenset()
 
+    def _into_targets(self, env, js=None):
+        """The targets of this launch when the planner lets an output take an unread donated input's
+        buffer (``into``): None when no such write applies, else a list with one tensor or None per
+        output (``js``: the in place picks of the other outputs, input positions or -1). The input
+        must be the env's only reference (memory.sole_owner: the call donated it and no step reads it
+        any more), contiguous from its storage's start, of the output's dtype and size, and no
+        other target may share its storage."""
+        return _into_targets(self, env, self.outs, self.outs_sizes, self.out_dtypes, js)
+
+    def _run_targets(self, env, targets, rt=None):
+        args = self._args(env)
+        targets = [t.reshape(1) if t is not None and t.dim() == 0 else t for t in targets]
+        fast = getattr(self.ck, "run_targets_args", None)   # kernel layer kernels: the bound launch
+        if fast is not None:
+            res = fast(targets, args, self.chk_view, rt.kenv if rt is not None else None)
+        elif self.chk_view is None:
+            res = self.ck.call_into(targets, *args)
+        else:
+            res = self.ck.call_into(targets, *args, _chk=self.chk_view)
+        for s, n in zip(self.outs, self.out_names):
+            env[s] = res[n].reshape(()) if n in self.scalar_outs else res[n]
+
     def _args(self, env):
         args = [env[s] for s in self.in_slots]
         for i in self.scalar_ins:
@@ -843,6 +1014,10 @@ class MultiKernelStep(KernelStep):
             env: the slot list of the running plan.
             rt: the bound runtime of the call.
         """
+        if self.into:
+            targets = self._into_targets(env)
+            if targets is not None:
+                return self._run_targets(env, targets, rt)
         args = self._args(env)
         fast = getattr(self.ck, "run_args", None)    # kernel layer kernels: the bound launch
         if fast is not None:
@@ -856,6 +1031,10 @@ class MultiKernelStep(KernelStep):
         """``js``: per output, the position of the input whose buffer it is written over, or -1 for a
         new buffer (the memory planner proved each write safe, memory.elementwise_inputs_multi).
         Reached through ``KernelStep.run_into``, the one entry for every in place launch."""
+        if self.into:
+            targets = self._into_targets(env, tuple(js))
+            if targets is not None:
+                return self._run_targets(env, targets, rt)
         args = self._args(env)
         fast = getattr(self.ck, "run_into_args", None)   # kernel layer kernels: the bound in place launch
         if fast is not None:
@@ -877,6 +1056,35 @@ class MultiKernelStep(KernelStep):
         e = super().entry()
         e["outputs"] = len(self.outs)
         return e
+
+
+class PermMultiKernelStep(MultiKernelStep):
+    """A group kernel among whose values is a channels last activation (PermKernelStep): every
+    output is stored [N, H, W, C] and its slot holds the [N, C, H, W] view. Never written in place
+    (memory.schedule)."""
+
+    cl_names: List[str] = []
+
+    def run(self, env, rt):
+        """Run the group kernel and put the [N, C, H, W] view of each [N, H, W, C] output in its slot.
+
+        Args:
+            env: the slot environment.
+            rt: the call's runtime state.
+        """
+        MultiKernelStep.run(self, env, rt)
+        for s in self.outs:
+            env[s] = env[s].permute(0, 3, 1, 2)
+
+    def run_into(self, env, rt, j):
+        """Never in place (memory.schedule): runs into fresh buffers as run does.
+
+        Args:
+            env: the slot environment.
+            rt: the call's runtime state.
+            j: the inputs the planner offered (ignored).
+        """
+        self.run(env, rt)
 
 
 def momentum_pattern(kernel, gname: str):
@@ -2169,6 +2377,23 @@ INDEX_IMPLS = {"linear_cross_entropy": _index_linear_cross_entropy, "attention_g
                "moe_experts": _index_moe_experts, "moe_experts_grad": _index_moe_experts_grad}
 
 
+# One byte index_copy verdicts per call written side by side (Runtime.flag_arena): a CUDA graph
+# recording then copies up to FLAG_ARENA of them to the host in one copy instead of one each. A decode
+# block's two KV cache writes had two copies of about 1.2 us each plus a launch gap (L40S, 2026-12-09).
+# 0 gives every verdict its own byte (one copy each).
+FLAG_ARENA = 16
+
+
+def _flag_slot(rt, device) -> torch.Tensor:
+    """The next free one byte flag of rt's flag arena on ``device`` (a new arena when none, another
+    device, or full)."""
+    a = rt.flag_arena
+    if a is None or a[0].device != device or a[1] >= a[0].numel():
+        a = rt.flag_arena = [torch.empty(FLAG_ARENA, dtype=torch.int8, device=device), 0]
+    a[1] += 1
+    return a[0][a[1] - 1:a[1]]
+
+
 class IndexStep(Step):
     """Sorting and data movement (sort, topk, gather, scatter_add, index_select, index_copy, index)
     through torch on the executor's device. Entries are copied, never computed, except the sums of
@@ -2283,8 +2508,18 @@ class IndexStep(Step):
         rt.node = self.node
         x, i, src = [env[s] for s in self.in_slots]
         d = self.attrs["dim"] % x.dim()
-        GN = _mod('.gather_native')
-        flag = GN.index_copy_rows(x, d, i, src)      # the index checks, then the copy if they hold
+        GN, ICS = _mod('.gather_native'), _mod('.index_copy_strided')
+        flag = None
+        if FLAG_ARENA and ICS.plan(x, d, i, src) is not None:
+            # the check and the copy in one launch, the verdict written into this call's flag arena
+            # beside the other index_copy verdicts (one device to host copy for all of them when a
+            # CUDA graph records the call, compiler/graphs.py _copy_verdicts)
+            flag = ICS.index_copy_rows(x, d, i, src, flag=_flag_slot(rt, x.device))
+        if flag is None:
+            flag = GN.index_copy_rows(x, d, i, src)      # the index checks, then the copy if they hold
+        if flag is None and not src.is_contiguous():
+            # a strided source (the value slice of a stacked q, k, v projection): one launch too
+            flag = ICS.index_copy_rows(x, d, i, src)
         if flag is not None:
             rt.pending.append((flag, f"index_copy: an index is out of range or repeated for a dim of size "
                                      f"{x.shape[d]}", "index_copy", rt.node, i, x.shape[d], True))
@@ -2696,6 +2931,47 @@ class GroupCheck:
         return kverify.compare(v.name, kverify.to_host_f64(out).numpy(), kverify.to_host_f64(ref).numpy(), tol,
                                floor=0.0, mag=kverify.to_host_f64(mag).numpy())
 
+    def _quant_bound(self, v, env, slot, local) -> Optional[Tuple[float, str, float, float]]:
+        """For ``v`` the output of a ``quant_linear`` of this group: (largest error over its bound, the
+        element, that error, that bound) against the kernel bound of its format (quant/verify.py
+        ``bound``, verdict a: the output rounding, the scale roundings and the float32 accumulation of
+        exact code products), from the float64 product of the operands this step really read, the
+        activations quantized by the format's rule from the device's own input. A separate bias add
+        rounds once more (one more unit of the output dtype). None when ``v`` is not such an output.
+
+        The fixed region tolerance of a 16 bit quant_linear is several units of its dtype, which the
+        kernel never needs: a bfloat16 W8A8 kernel with its scales 1% off (2.6 units of bfloat16)
+        passed it and the end to end check (whose reference takes this step's result at the W8A8
+        boundary, Runtime.quant_boundary) with its own first call check off."""
+        node = next((n for n in self.nodes if n.op == "quant_linear" and n.outputs and n.outputs[0] is v), None)
+        if node is None:
+            return None
+        QV, QN = _mod('..quant.verify'), _mod('..quant.native')
+        out = env[slot].detach()
+        if out.dtype not in QV.U_OUT:
+            return None
+        vals = [None if q is None else local[id(q)] for q in node.inputs]
+        x, data, scale, zero, perm, bias = [t.dense() if isinstance(t, RowPatch) else t for t in vals]
+        qw = QN.weight_of(node.attrs["spec"], data, scale, zero, perm)
+        x64 = x.to(torch.float64).reshape(-1, x.shape[-1])
+        if qw.fmt.activations:
+            x64 = QN.act_rule(x64, qw.fmt)
+        w = qw.dequantize().to(x64.device, torch.float64)
+        ref = x64 @ w.T
+        tol, _ = QV.bound(qw.fmt, int(x64.shape[1]), ref, x64.abs() @ w.abs().T, out.dtype)
+        if bias is not None:
+            ref = ref + bias.to(ref.device, torch.float64)
+            tol = tol + QV.U_OUT[out.dtype] * ref.abs()
+        got = out.to(ref.device, torch.float64).reshape(ref.shape)
+        err = (got - ref).abs()
+        fin = torch.isfinite(ref) & torch.isfinite(got)     # non finite values are compare's (detail)
+        r = torch.where(fin, err / tol, torch.zeros_like(err)).reshape(-1)
+        if r.numel() == 0:
+            return 0.0, "", 0.0, 0.0
+        i = int(r.argmax())
+        at = [int(k) for k in torch.unravel_index(torch.tensor(i), ref.shape)]
+        return float(r[i]), str(at), float(err.reshape(-1)[i]), float(tol.reshape(-1)[i])
+
     def _within_derived(self, v, env, rt, slot, opts) -> bool:
         """For a float value over the fixed tolerance: is it within the bound derived for this region
         (truestar.tolerance, docs/TOLERANCE.md)? The region's IR ops run again in float64 from its
@@ -2794,6 +3070,18 @@ class GroupCheck:
                 c = self._conv_state_compare(conv_y, v, env, slot, local)
             else:
                 c = _compare(v.name, env[slot], local[id(v)], 0.0 if kind != "f" else tol)
+            if c.ok and kind == "f":
+                # a quantized linear's output is also held to its format's kernel bound, per element
+                try:
+                    qb = self._quant_bound(v, env, slot, local)
+                except Exception as e:  # noqa: BLE001 (no bound: the fixed tolerance stays the verdict)
+                    self.fault = _verifier_fault(f"the kernel bound of quant_linear value %{v.name}", e) or self.fault
+                    qb = None
+                if qb is not None and qb[0] > 1.0:
+                    c.error, c.tol = qb[0], 1.0
+                    c.detail = (f"element {qb[1]}: error {qb[2]:.3g} is {qb[0]:.3g}x the quantized kernel bound "
+                                f"{qb[3]:.3g} of its format (quant/verify.py bound: output and scale roundings, "
+                                f"float32 accumulation of exact code products)")
             if c.error == c.error and (worst is None or _ratio(c) > worst["ratio"]):
                 worst = {"error": c.error, "tolerance": c.tol, "value": v.name, "ratio": _ratio(c)}
             if not c.ok and isinstance(local[id(v)], RowPatch):
@@ -3114,13 +3402,27 @@ def _describe_flips(flips: Sequence[Dict[str, Any]], most: int = 3) -> str:
 
 
 _SOLE_OWNER: list = []
+_OWNER_CTL: list = []      # memory._CONTROL (the list itself, so its tensor gains no second holder)
 
 
 def _sole_owner():
-    """memory.sole_owner, looked up once (two calls per in place step otherwise)."""
+    """memory.sole_owner, looked up once (two calls per in place step otherwise), and the list holding
+    its control tensor."""
     if not _SOLE_OWNER:
+        _OWNER_CTL.append(_mod('.memory')._CONTROL)
         _SOLE_OWNER.append(_mod('.memory').sole_owner)
     return _SOLE_OWNER[0]
+
+
+_SIDE_STREAMS: Dict[Any, Any] = {}
+
+
+def _side_stream(device):
+    """The side stream of a device (Plan._run_side), made once."""
+    st = _SIDE_STREAMS.get(device)
+    if st is None:
+        st = _SIDE_STREAMS[device] = torch.cuda.Stream(device=device)
+    return st
 
 
 def _inplace_input(step, ip: int, ipd: int, own: bool, update, env, dfirst: bool = False) -> int:
@@ -3137,6 +3439,7 @@ def _inplace_input(step, ip: int, ipd: int, own: bool, update, env, dfirst: bool
     output is written in place. Each output is decided by the rules above; two outputs never take
     the same storage."""
     sole_owner = _SOLE_OWNER[0] if _SOLE_OWNER else _sole_owner()
+    ctl = _OWNER_CTL[0]          # memory._CONTROL: its tensor is passed as ctl[0] beside each judged tensor
     if ip.__class__ is tuple:
         js, n, seen = [], 0, None
         for a, b, d, root in ip:
@@ -3150,10 +3453,10 @@ def _inplace_input(step, ip: int, ipd: int, own: bool, update, env, dfirst: bool
                     n += 1
             js.append(j)
         return tuple(js) if n else -1
-    if dfirst and own and ipd >= 0 and sole_owner(env[step.in_slots[ipd]]):
+    if dfirst and own and ipd >= 0 and sole_owner(env[step.in_slots[ipd]], ctl[0]):
         return ipd
     if ip >= 0:
-        return ip if sole_owner(env[step.in_slots[ip]]) else -1
+        return ip if sole_owner(env[step.in_slots[ip]], ctl[0]) else -1
     if ipd < 0:
         return -1
     s = step.in_slots[ipd]
@@ -3167,7 +3470,7 @@ def _inplace_input(step, ip: int, ipd: int, own: bool, update, env, dfirst: bool
             return -1
         t = env[s]
         return ipd if t.is_contiguous() and t.storage_offset() == 0 else -1
-    return ipd if own and sole_owner(env[s]) else -1
+    return ipd if own and sole_owner(env[s], ctl[0]) else -1
 
 
 def update_targets(plan, upd) -> Dict[int, frozenset]:
@@ -3196,10 +3499,11 @@ def _inplace_one(step, ip: int, ipd: int, own: bool, update, env, dfirst: bool, 
     """``_inplace_input``'s rules for one output of a step with several (``root``: that output's
     donated root, where the one output step reads ``step.donated_root``)."""
     sole_owner = _SOLE_OWNER[0] if _SOLE_OWNER else _sole_owner()
-    if dfirst and own and ipd >= 0 and sole_owner(env[step.in_slots[ipd]]):
+    ctl = _OWNER_CTL[0]          # memory._CONTROL: its tensor is passed as ctl[0] beside each judged tensor
+    if dfirst and own and ipd >= 0 and sole_owner(env[step.in_slots[ipd]], ctl[0]):
         return ipd
     if ip >= 0:
-        return ip if sole_owner(env[step.in_slots[ip]]) else -1
+        return ip if sole_owner(env[step.in_slots[ip]], ctl[0]) else -1
     if ipd < 0:
         return -1
     s = step.in_slots[ipd]
@@ -3211,7 +3515,7 @@ def _inplace_one(step, ip: int, ipd: int, own: bool, update, env, dfirst: bool, 
             return -1
         t = env[s]
         return ipd if t.is_contiguous() and t.storage_offset() == 0 else -1
-    return ipd if own and sole_owner(env[s]) else -1
+    return ipd if own and sole_owner(env[s], ctl[0]) else -1
 
 
 def _keep_inputs(step, env, j):
@@ -3298,9 +3602,12 @@ class Plan:
                       sched.inplace_donated.get(i, -1), i in sched.donated_first) for i, st in enumerate(self.steps)]
         roots = getattr(sched, "donated_root", {})
         donate_only = getattr(sched, "donate_only", ())
+        into = getattr(sched, "into", {})
         for i, st in enumerate(self.steps):
             st.donated_root = roots.get(i)
             st.update_write = i not in donate_only
+            if getattr(st, "copy_slots", None):
+                st.into = dict(into.get(i, {}))
         self._arm_tails(sched)
 
     def _arm_tails(self, sched) -> None:
@@ -3421,6 +3728,10 @@ class Plan:
                     for s in frees:
                         env[s] = None
                 self.checked = True
+            elif rt.after_step is None and self._side_ops() is not None:
+                rt.tails = True
+                self._run_side(env, rt, own)
+                rt.tails = False
             else:
                 after = rt.after_step
                 rt.tails = after is None
@@ -3446,6 +3757,145 @@ class Plan:
             self._tape_make(args, rt, outs)
         self._outputs_at_end(outs, hook)
         return outs
+
+    _side: Any = None           # the side stream schedule (_side_ops); False: none
+
+    def _side_ops(self):
+        """The weight gradient side stream schedule of this plan, or None (TRUESTAR_WGRAD_STREAM=0,
+        not CUDA, or no weight gradient to move). A convolution's weight gradient and the optimizer
+        update that reads it (ConvTailStep, or the MultiKernelStep update of AdamW) feed nothing
+        else in the backward pass, so they run on a second stream, overlapping the input gradient
+        chain that follows them (batch norm backward kernels of 64 to 512 rows leave most of the
+        GPU idle). Every kernel is the same launch on the same operands: the bits do not change,
+        only when each launch runs.
+
+        Order rules: a side step starts after every main step before it in the plain order (an
+        event recorded right before it), so it sees what it saw in the serial loop; the main stream
+        waits for the side stream before the first main step that reads a value a side step wrote,
+        and at the end. Every tensor a side step reads is recorded on the side stream, so the
+        caching allocator reuses no freed buffer before the side launch that reads it is done; a
+        main step after a side step never writes over a buffer that side step reads (its in place
+        write is dropped here), and a side step writes in place only over a buffer no main step
+        between it and the join reads. A weight copy written over the old copy's buffer
+        (memory.Schedule.into) counts as an in place write for both rules: the main stream joins
+        before a main step whose copy takes a buffer a side step read."""
+        side = self._side
+        if side is not None:
+            return side or None
+        self._side = False
+        if os.environ.get("TRUESTAR_WGRAD_STREAM", "1") == "0" or self.opts.torch_device.type != "cuda" \
+                or not self._ops:
+            return None
+        if any(getattr(st, "armed", None) for st in self.steps):
+            return None         # compiled in checks write one flag buffer from every kernel
+        from .memory import step_io
+        n = len(self.steps)
+        io = [step_io(st, with_check=False) for st in self.steps]
+        flag = [False] * n
+        wg_out = set()
+        for i, st in enumerate(self.steps):
+            if type(st) is ConvGradStep and st.node.op == "conv2d_weight_grad" and not st.winograd:
+                flag[i] = True
+                wg_out.add(st.out)
+            elif type(st) in (MultiKernelStep, ConvTailStep) and any(r in wg_out for r in io[i][0]):
+                flag[i] = True
+        if not any(flag):
+            return None
+        side_w = set()
+        for i in range(n):
+            if flag[i]:
+                side_w.update(io[i][1])
+        # a main step that writes a weight copy over an old copy's buffer (Schedule.into) must not
+        # overwrite a buffer an earlier side step reads: the main stream waits for the side stream
+        # there, as before a reader of a side step's result
+        side_seen: set = set()
+        join = n
+        for i in range(n):
+            if flag[i]:
+                side_seen.update(io[i][0])
+                continue
+            into_w = set((getattr(self.steps[i], "into", None) or {}).values())
+            if any(r in side_w for r in io[i][0]) or (into_w and into_w & side_seen):
+                join = i
+                break
+        # side steps after the join run on the main stream; a side step whose own in place target is
+        # read by a main step before the join stays on the main stream too
+        for i in range(join, n):
+            flag[i] = False
+        ops = list(self._ops)
+
+        def targets(i, op):
+            cur, frees, ip, ipd, dfirst = op
+            js = []
+            if ip.__class__ is tuple:
+                for a_, b_, *_ in ip:
+                    js += [j for j in (a_, b_) if j >= 0]
+            else:
+                js += [j for j in (ip, ipd) if j >= 0]
+            # and the old copy buffer a new weight copy is written over (Schedule.into)
+            return {cur.in_slots[j] for j in js} | set((getattr(cur, "into", None) or {}).values())
+
+        for i in range(join):
+            if flag[i] and any(any(t in io[k][0] for t in targets(i, ops[i])) for k in range(i + 1, join) if not flag[k]):
+                flag[i] = False
+        side_r = set()
+        for i in range(join):
+            if flag[i]:
+                side_r.update(io[i][0])
+            elif side_r and targets(i, ops[i]) & side_r:
+                cur, frees, ip, ipd, dfirst = ops[i]
+                ops[i] = (cur, frees, tuple((-1, -1, False, None) for _ in ip) if ip.__class__ is tuple else -1,
+                          -1, False)
+        if not any(flag):
+            return None
+        reads = [tuple(io[i][0]) if flag[i] else () for i in range(n)]
+        self._side = (ops, flag, join, reads)
+        return self._side
+
+    def _run_side(self, env, rt, own) -> None:
+        """The plain step loop with the weight gradients on a side stream (_side_ops)."""
+        ops, flag, join, reads = self._side
+        main = torch.cuda.current_stream()
+        side = _side_stream(main.device)
+        forked = False          # the side stream waits for main up to here already
+        pending = False         # side work the main stream has not waited for
+        upd = rt.update
+        for i, (cur, frees, ip, ipd, dfirst) in enumerate(ops):
+            if i == join and pending:
+                main.wait_stream(side)
+                pending = False
+            if flag[i]:
+                if not forked:
+                    side.wait_stream(main)
+                    forked = True
+                with torch.cuda.stream(side):
+                    if ip.__class__ is int and ip < 0 and ipd < 0:
+                        cur.run(env, rt)
+                    else:
+                        j = _inplace_input(cur, ip, ipd, own, upd, env, dfirst)
+                        if j.__class__ is tuple or j >= 0:
+                            cur.run_into(env, rt, j)
+                        else:
+                            cur.run(env, rt)
+                for s_ in reads[i]:
+                    t = env[s_]
+                    if t is not None and t.__class__ is torch.Tensor and t.is_cuda:
+                        t.record_stream(side)
+                pending = True
+            else:
+                forked = False
+                if ip.__class__ is int and ip < 0 and ipd < 0:
+                    cur.run(env, rt)
+                else:
+                    j = _inplace_input(cur, ip, ipd, own, upd, env, dfirst)
+                    if j.__class__ is tuple or j >= 0:
+                        cur.run_into(env, rt, j)
+                    else:
+                        cur.run(env, rt)
+            for s_ in frees:
+                env[s_] = None
+        if pending:
+            main.wait_stream(side)
 
     _tapes: Any = None          # CPU tapes per input signature (compiler/cpu_tape.py); False: none
 
@@ -3634,7 +4084,12 @@ class Plan:
             try:
                 x, i, src = [env[s] for s in cur.in_slots]
                 if isinstance(x, torch.Tensor):
-                    _mod('.gather_native').prefetch_index_copy(x, cur.attrs["dim"] % x.dim(), i, src)
+                    d = cur.attrs["dim"] % x.dim()
+                    ICS = _mod('.index_copy_strided')
+                    if FLAG_ARENA and ICS.plan(x, d, i, src) is not None:
+                        ICS.prefetch(x, d, i, src)       # the launch IndexStep.run_into makes
+                    elif not _mod('.gather_native').prefetch_index_copy(x, d, i, src):
+                        ICS.prefetch(x, d, i, src)
             except Exception:  # noqa: BLE001 (the step compiles its own kernels)
                 pass
         return True
@@ -4263,7 +4718,25 @@ class _Builder:
 
 
 def build_plan(prog: Program, opts: Options, table: DimTable, path: str, count: bool = True) -> Plan:
-    """Lower ``prog`` (a program or a region) and compile its kernels."""
+    """Lower ``prog`` (a program or a region) and compile its kernels. A channels last activation
+    that a reduction or another step reads (cl_conflicts) is lowered again in the plain layout."""
+    refused: set = set()
+    _CL_REFUSED.append(refused)
+    try:
+        while True:
+            plan = _build_plan(prog, opts, table, path, count)
+            bad = cl_conflicts(plan) - refused
+            if not bad:
+                return plan
+            refused |= bad
+    finally:
+        _CL_REFUSED.pop()
+
+
+_CL_REFUSED: List[set] = []     # the refusals of the build_plan calls under way, innermost last
+
+
+def _build_plan(prog: Program, opts: Options, table: DimTable, path: str, count: bool = True) -> Plan:
     from .coverage_rules import lower_composites
     prog = lower_composites(prog)   # group, RMS and vector norms as their verified primitive ops
     from .coverage_rules import mean_symbolic_divisors
@@ -4322,6 +4795,55 @@ def build_plan(prog: Program, opts: Options, table: DimTable, path: str, count: 
     return plan
 
 
+def _cl_reader_ok(st, slot: int) -> bool:
+    """True when step ``st`` reads ``slot`` (a channels last activation) without its bits or its
+    working depending on the layout: an elementwise kernel (no reduction: a Triton block reduction's
+    tree follows the layout Triton picks from the strides of its loads), a convolution kernel (its
+    sums run in a fixed tap and channel order, lumen/conv.py), or a weight gradient reading it as x
+    (compiler/conv_bwd.py reads both operands through their strides; its sums do not depend on them)."""
+    if isinstance(st, ConvGradStep):
+        return st.node.op == "conv2d_weight_grad" and st.in_slots[0] == slot and st.in_slots[1] != slot
+    if isinstance(st, RecomputeStep):
+        return True                 # it runs its producer again, which reads what it read
+    if not isinstance(st, KernelStep):
+        return False
+    ck = st.ck
+    if getattr(ck, "plan_kind", None) == "conv":
+        return True
+    k = getattr(ck, "kernel", None)
+    if k is None:
+        return False
+    from ..kernel import ir as kir
+    return not any(kir.contains_reduce(o.expr) for o in k.outputs)
+
+
+def cl_conflicts(plan: Plan) -> set:
+    """Names of the channels last activations (PermKernelStep) that a step other than one of
+    _cl_reader_ok reads, or that are program outputs: build_plan lowers the program again with
+    those in the plain layout, so no reduction ever loads an activation through other strides."""
+    from .memory import step_io
+    prod: Dict[int, Any] = {}
+    for st in plan.steps:
+        if type(st) is PermKernelStep:
+            prod[st.out] = st
+        elif type(st) is PermMultiKernelStep:
+            for s in st.outs:
+                prod[s] = st
+    if not prod:
+        return set()
+    bad = {s for s in plan.out_slots if s in prod}
+    for st in plan.steps:
+        reads, _ = step_io(st, with_check=False)
+        for s in reads:
+            if s in prod and s not in bad and st is not prod[s] and not _cl_reader_ok(st, s):
+                bad.add(s)
+    names = set()
+    for s in bad:
+        st = prod[s]
+        names |= set(st.cl_names) if type(st) is PermMultiKernelStep else {st.cl_name}
+    return names
+
+
 def _kernel_step(plan: Plan, L: Lowering, spec: KernelSpec, carried_tol: Dict[int, float], count: bool) -> Step:
     opts = plan.opts
     armed = opts.checks if count else frozenset()
@@ -4350,7 +4872,13 @@ def _kernel_step(plan: Plan, L: Lowering, spec: KernelSpec, carried_tol: Dict[in
         tail = getattr(spec.kernel, "conv_tail", None)
         pat = momentum_pattern(spec.kernel, tail) if tail and not armed and not spec.rows else None
         cls = ConvTailStep if pat is not None else MultiKernelStep
+        h = spec.roots[-1]
+        if cls is MultiKernelStep and not rows and len(h.shape) == 4 and \
+                [x.name for x in spec.kernel.outputs[0].axes] == [f"o{h.id}_{k}" for k in (0, 2, 3, 1)]:
+            cls = PermMultiKernelStep           # Lowering._kernel_for_group stores [N, H, W, C]
         step = cls(spec.kernel.name, spec.nodes, ck, in_slots, outs, True, head=len(spec.roots) - 1)
+        if cls is PermMultiKernelStep:
+            step.cl_names = [r.value.name for r in spec.roots if r.cl_store and r.value is not None]
         if pat is not None:
             step.pattern = pat
         step.out_dtypes = [(getattr(torch, r.fdtype) if r.fdtype else None) if r.kind == "f" else None for r in every]
@@ -4369,6 +4897,8 @@ def _kernel_step(plan: Plan, L: Lowering, spec: KernelSpec, carried_tol: Dict[in
         # head's own bound is carried to its reader like the other's
         tol = max(tols.values()) if root.value is not None else each[root.id]
         step.outs_sizes = [tuple(r.shape) for r in every]
+        if type(step) is MultiKernelStep and not armed:
+            _copy_slots(L, step, every)
         step.scalar_outs = frozenset(f"o{r.id}" for r in every if len(r.shape) == 0)
     elif spec.pad_feed is not None:
         # a kernel that also stores its output as the padded input of a 3 x 3 conv (float64; float32
@@ -4399,8 +4929,14 @@ def _kernel_step(plan: Plan, L: Lowering, spec: KernelSpec, carried_tol: Dict[in
         out = L.kernel_slot(root)
         true_slot = root.slot if (root.kind != "f" and root.need_true) else None
         step = KernelStep(spec.kernel.name, spec.nodes, ck, in_slots, out, true_slot, root.value is not None)
+        if getattr(root, "cl_store", False) and root.shape is not None and len(root.shape) == 4 \
+                and [x.name for x in spec.kernel.outputs[0].axes] == [f"o{root.id}_{k}" for k in (0, 2, 3, 1)]:
+            step.__class__ = PermKernelStep     # its kernel stores [N, H, W, C] (Lowering._kernel_for)
+            step.cl_name = root.value.name if root.value is not None else ""
         step.out_dtype = getattr(torch, root.fdtype) if root.kind == "f" and root.fdtype else None
         step.scalar = len(root.shape) == 0
+        if not armed and not step.scalar and true_slot is None:
+            _copy_slots(L, step, [root])
         tol = kverify.tolerance(spec.kernel, None, allow_tf32=opts.allow_tf32)
         tol += sum(carried_tol.get(a.id, 0.0) for a in spec.inputs)
     step.out_sizes = tuple(root.shape)      # kernel sizes, for the memory planner
@@ -4971,7 +5507,11 @@ class CompiledProgram:
         if dev.type != "mps":
             # kverify.to_device without its call and its torch.device per input (it differs only
             # when MPS is on either side of the copy)
-            args = [(t.to(dev, idt) if t.device.type != "mps" and idt is not None else kverify.to_device(t, dev, idt))
+            # An input already on the device in its dtype is taken as it is: Tensor.to returns the
+            # same tensor then, and the test costs a third of the call (a training step passes its
+            # parameters and optimizer state, about 20 tensors)
+            args = [t if (t.__class__ is torch.Tensor and t.dtype is idt and t.device == dev) else
+                    (t.to(dev, idt) if t.device.type != "mps" and idt is not None else kverify.to_device(t, dev, idt))
                     if k == "f"
                     else t.to(dev) for t, k, idt in zip(inputs, self._kinds, self._in_dtypes)]
         else:
@@ -5486,10 +6026,16 @@ class CompiledProgram:
         mixed_flips = None
         # a training step's 16 bit copy of a new float32 weight (build_train_step weight_copies): when
         # that weight passed its own float64 bar, the copy must be its rounding to nearest even, bit
-        # for bit. A weight accepted any other way (a near tie, ill conditioning) vouches for nothing:
-        # its copy is judged against float64 like every other output.
+        # for bit. A copy over its own bar whose weight has not passed (yet) is judged after every
+        # other output (late_copies): the weight was then accepted by one of the rules below (a near
+        # tie, the derived bound of an ill conditioned update: AdamW on an attention key bias, whose
+        # gradient is zero in exact arithmetic, 2026-12-08), or the loop raised for it. The copy must
+        # then be the rounding of that accepted weight, bit for bit, and is listed with the accepts
+        # (TS784), never silent.
         copy_of = {id(n.output): n.inputs[0] for n in self.program.nodes
                    if n.op == "cast" and n.source == WEIGHT_COPY_SOURCE and not n.attrs.get("directed")}
+        out_at = {id(v): k for k, v in enumerate(self.program.outputs)}
+        late_copies: List[Tuple[Any, torch.Tensor, Any]] = []
         passed: Dict[int, torch.Tensor] = {}
         for i, (v, o, r) in enumerate(zip(self.program.outputs, outs, refs)):
             kind = kind_of(v.type.dtype)
@@ -5506,6 +6052,9 @@ class CompiledProgram:
                         region=self.program.name, op="cast", value=v.name, stage="end_to_end")
                 continue
             c = _compare(v.name, o, r, 0.0 if kind != "f" else otol)
+            if id(v) in copy_of and id(copy_of[id(v)]) in out_at:
+                late_copies.append((v, o, c))
+                continue
             if isinstance(r, RowPatch) and (not c.ok or strict):
                 r = refs[i] = r.dense()           # the rules below read the dense value
             if c.ok and kind == "f" and o.dtype == torch.float32:
@@ -5546,12 +6095,16 @@ class CompiledProgram:
                 if cut is not None:
                     # right given the outputs it is computed from (each within its own bars)
                     self.mixed_bounds[i]["cut"] = cut
+                    _note_cut_accept(self.program.name, v.name, c.error, c.tol, cut,
+                                     getattr(self, "_flips_skipped", None))
                     continue
                 cause = ""
                 if mixed_flips[0]:
                     cause = (f"\n  {sum(f['count'] for f in mixed_flips[0])} branch decision(s) differ from float64 "
                              f"({_describe_flips(mixed_flips[0])}), but the float64 reference taking them does not "
                              f"match every output within its bar, or a decision is not on a near tie.")
+                if getattr(self, "_flips_skipped", None):
+                    cause += f"\n  {self._flips_skipped}."
                 raise ProgramMismatchError(
                     f"[TS1480] compiled mixed precision program {self.program.name!r} on {self.opts.device} "
                     f"({self.opts.dtype} with float32 islands) does not match the float64 reference "
@@ -5660,6 +6213,8 @@ class CompiledProgram:
                                  f"({_describe_flips(flips)}) and explain this output, but not all on a near tie: "
                                  f"operands up to {far:.3g} of their rms apart (bar {tol:.3g}), more than rounding "
                                  f"moves a value that passed its check.")
+                    if getattr(self, "_flips_skipped", None):
+                        cause += f"\n  {self._flips_skipped}."
                     cause += (f"\n  op: {self._producer(v)}. {regions}, so either the error grows across regions "
                               f"in this precision (try float32, or a branch decided on a near tie) or values are "
                               f"wired wrongly between regions.")
@@ -5670,6 +6225,18 @@ class CompiledProgram:
                     program=self.program.name, region=self.program.name, op=self._producer(v), value=v.name,
                     error=c.error, tolerance=c.tol, stage="end_to_end", near_ties=flips if explained else (),
                     out=o, ref=r, decisions=bool(flips) and not explained)
+            worst = max(worst, c.error)
+        for v, o, c in late_copies:
+            m = copy_of[id(v)]
+            bad = _exact_copy(o, outs[out_at[id(m)]])
+            if bad:
+                raise ProgramMismatchError(
+                    f"compiled program {self.program.name!r} on {self.opts.device}: output %{v.name} is "
+                    f"{_why(c)}, and it is not the {str(v.type.dtype).replace('torch.', '')} rounding (to nearest "
+                    f"even) of %{m.name}, which was accepted end to end: {bad} of {o.numel()} elements differ in "
+                    f"their bits.\nThe result was not returned.", program=self.program.name,
+                    region=self.program.name, op="cast", value=v.name, stage="end_to_end")
+            self.derived_accepts.append({"output": v.name, "error": c.error, "fixed_bar": c.tol, "copy_of": m.name})
             worst = max(worst, c.error)
         self._note_derived_accepts(self.derived_accepts[n_derived:], tol)
         if accepted:
@@ -5706,6 +6273,8 @@ class CompiledProgram:
             return r.get("fixed_bar", tol)
 
         def why(r):
+            if "copy_of" in r:
+                return f"the exact rounding of %{r['copy_of']}, accepted end to end"
             if "worst_ratio" in r:
                 return f"{r['worst_ratio']:.3g} of its derived bound"
             return (f"within its noise bar {r['noise_bar']:.3g} ({NOISE_FACTOR:g}x the distance "
@@ -6809,16 +7378,26 @@ class CompiledProgram:
         explain the whole difference. Only runs after a failed end to end check (CPU, two reference runs).
         Max pool winners are not judged here (the caller adjudicated them, _replay_decisions);
         ``replayed`` holds those both reference runs take."""
+        self._flips_skipped = None
         windows = self._window_values()
         taken = {vid: t for vid, t in (decisions or {}).items() if t is not None and vid not in windows}
         if not taken:
             return [], None
         cpu_in = [t.detach().cpu() for t in inputs]
-        _, named = iref.run(self._reference_program(), *cpu_in, return_all=True, overrides=replayed)
+        skip = _flips_over_budget(self._reference_program(), cpu_in)
+        if skip is not None:
+            # every float64 value of the program at once would not fit on this host: the diagnosis is
+            # skipped instead of the process being killed for memory (S1 GPT-124M step: 127 GB on a
+            # 124 GB host, 2026-12-09). No decision is then accepted as a near tie: the caller judges
+            # the output by the cut verdict (mixed precision) or raises the end to end mismatch.
+            self._flips_skipped = skip
+            return [], None
+        first, named = iref.run(self._reference_program(), *cpu_in, return_all=True, overrides=replayed)
         known: Dict[int, torch.Tensor] = {id(v): t for v, t in zip(self.program.inputs, cpu_in)}
         for p in self.program.params:
             known[id(p)] = self.program.param_data[p.name]
         flips: List[Dict[str, Any]] = []
+        ref = got = diff = ops = a = b = None
         for n in self.program.nodes:
             if not n.outputs or id(n.outputs[0]) not in taken or n.op not in _DECISION_OPS:
                 continue
@@ -6842,6 +7421,9 @@ class CompiledProgram:
                           "count": count, "at": list(at), "lhs_value": lhs, "rhs_value": rhs,
                           "margin": abs(lhs - rhs) / scale if scale > 0 else math.inf,
                           "max_margin": gap / scale if scale > 0 else math.inf, "source": n.source})
+        # every tensor of the first run (its outputs, its named values and the last comparison's
+        # operands) is released before the replay starts: the replay peaks at the freed run's peak only
+        del first, named, known, ref, got, diff, ops, a, b
         if not flips:
             return [], None
         replay = iref.run(self._reference_program(), *cpu_in, overrides={**taken, **(replayed or {})})

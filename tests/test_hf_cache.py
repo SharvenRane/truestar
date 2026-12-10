@@ -333,6 +333,38 @@ def test_gated_delta_lowerings_with_a_state_equal_transformers_functions():
     assert hf_linattn.gdn_chunk(q, k, v, g=decay, beta=beta, initial_state=state)[1] is None
 
 
+def test_kimi_delta_lowerings_with_a_state_equal_transformers_functions():
+    """Row 05-21: the chunked and the token by token Kimi Delta Attention functions (one log decay per
+    key channel) with an initial state and the final state against the lowerings in float64. Before,
+    the chunked lowering refused any state (TS1150) and the token by token one was not lowered."""
+    K = pytest.importorskip("transformers.models.kimi_linear.modeling_kimi_linear")
+    if not hasattr(K, "recurrent_kimi_delta_attention"):
+        pytest.skip("needs transformers' token by token Kimi Delta function (5.24 or later)")
+    g = torch.Generator().manual_seed(1)
+    r = lambda *s: torch.randn(*s, generator=g, dtype=torch.float64)  # noqa: E731
+    for T, theirs, ours, kw0 in ((6, K.chunk_kimi_delta_attention, hf_linattn.kda_chunk, {"chunk_size": 4}),
+                                 (1, K.recurrent_kimi_delta_attention, hf_linattn.kda_step, {}),
+                                 (3, K.recurrent_kimi_delta_attention, hf_linattn.kda_step, {})):
+        q, k, v = r(2, T, 3, 4), r(2, T, 3, 4), r(2, T, 3, 5)
+        decay = -torch.rand(2, T, 3, 4, generator=g, dtype=torch.float64) * 2     # per key channel
+        beta, state = torch.sigmoid(r(2, T, 3)), r(2, 3, 4, 5)
+        for s0 in (state, None):
+            kw = dict(g=decay, beta=beta, initial_state=s0, output_final_state=True, use_qk_l2norm_in_kernel=True)
+            with ir.reference.exact_float32_casts():
+                want, want_state = theirs(q, k, v, **kw0, **kw)
+                got, got_state = ours(q, k, v, **kw)
+            assert _rel(got, want) < 1e-12 and _rel(got_state, want_state) < 1e-12, (T, s0 is None)
+    # the final state is returned only when asked for, as in transformers
+    assert hf_linattn.kda_chunk(q, k, v, g=decay, beta=beta, initial_state=state)[1] is None
+    # a wrong state would show: the planted zero state moves the output far above the bar
+    with ir.reference.exact_float32_casts():
+        want, _ = K.recurrent_kimi_delta_attention(q, k, v, g=decay, beta=beta, initial_state=state,
+                                                   output_final_state=True)
+        stale, _ = hf_linattn.kda_step(q, k, v, g=decay, beta=beta, initial_state=torch.zeros_like(state),
+                                       output_final_state=True)
+    assert _rel(stale, want) > 1e-3
+
+
 def test_a_one_token_update_with_another_decay_layout_is_refused_with_ts1150():
     """The one token SSD lowering reads one log decay per head from dt and A expanded over the
     channels; an A of another rank cannot be that and is refused, never mis mapped."""

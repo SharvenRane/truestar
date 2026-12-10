@@ -20,6 +20,7 @@ from truestar.ir.core import Builder  # noqa: E402
 # the rules as defined, captured once: each run's spy wraps these, not the spy of a run before it
 _WINDOW_PADDED = _lower.Lowering._window_padded
 _RECOMPUTABLE_CHANNEL = _lower.Lowering._recomputable_channel
+_CL_RECOMPUTE = _lower.Lowering._cl_recompute
 
 
 def _has_gpu():
@@ -199,17 +200,20 @@ class _Block(torch.nn.Module):
         return self.fc(x.mean(dim=(2, 3)))
 
 
-def _run_block(dtype, monkeypatch, skip: bool):
+def _run_block(dtype, monkeypatch, skip: bool, low_result: bool = False, rule: str = "chanrecomp", c: int = 8, hw: int = 16):
     from torch.export import Dim
     from truestar import ir, train as T
     from truestar.compiler import lower
     from truestar.train.compiled import CompiledTrainStep
+    # low_result False: the 0.4 policy, the block's relu is float32 (chanrecomp's case); True: the
+    # default AutocastPolicy.cuda, its batch norm result and relu are 16 bit
+    monkeypatch.setenv("TRUESTAR_BN_LOW_RESULT", "1" if low_result else "0")
     if skip:
-        monkeypatch.setenv("TRUESTAR_FUSE_SKIP", "chanrecomp")
+        monkeypatch.setenv("TRUESTAR_FUSE_SKIP", rule)
     else:
         monkeypatch.delenv("TRUESTAR_FUSE_SKIP", raising=False)
     torch.manual_seed(1)
-    m = _Block().eval()
+    m = _Block(c).eval()
     with torch.no_grad():
         for n in (m.n0, m.n1, m.n2):
             n.running_mean.uniform_(-0.5, 0.5)
@@ -217,8 +221,8 @@ def _run_block(dtype, monkeypatch, skip: bool):
             n.weight.uniform_(-1.0, 1.5)
             n.bias.uniform_(-0.5, 0.5)
     g = torch.Generator().manual_seed(6)
-    data = [(torch.randn(4, 3, 16, 16, generator=g), torch.randint(0, 10, (4,), generator=g)) for _ in range(3)]
-    prog = ir.import_module(copy.deepcopy(m), (torch.randn(2, 3, 16, 16),), dynamic_shapes=({0: Dim("B", max=64)},))
+    data = [(torch.randn(4, 3, hw, hw, generator=g), torch.randint(0, 10, (4,), generator=g)) for _ in range(3)]
+    prog = ir.import_module(copy.deepcopy(m), (torch.randn(2, 3, hw, hw),), dynamic_shapes=({0: Dim("B", max=64)},))
     st = T.build_train_step(prog, T.CrossEntropy(), T.SGD(0.05, momentum=0.9), params=m,
                             amp=T.AutocastPolicy.cuda(dtype))
     fired = []
@@ -230,13 +234,20 @@ def _run_block(dtype, monkeypatch, skip: bool):
             fired.append(lv.id)
         return out
     monkeypatch.setattr(lower.Lowering, "_recomputable_channel", spy)
+    again = []
+    orig_cl = _CL_RECOMPUTE
+
+    def spy_cl(self, mat):
+        orig_cl(self, mat)
+        again.extend(sorted(self._recomp_cands))
+    monkeypatch.setattr(lower.Lowering, "_cl_recompute", spy_cl)
     cs = CompiledTrainStep(st, "cuda", verify="all")
     out = []
     for x, y in data:
         loss, norm, bad = cs(x.cuda(), y.cuda(), lr=0.05)
         out.append(loss.clone())
     state = cs.carried_state()
-    return out, {k: v.clone() for k, v in state.items()}, fired, cs.cp.num_kernels
+    return out, {k: v.clone() for k, v in state.items()}, fired, cs.cp.num_kernels, again
 
 
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16], ids=["bf16_amp", "fp16_amp"])
@@ -245,9 +256,31 @@ def test_a_mixed_step_recomputing_the_block_relu_has_the_same_bits(dtype, monkey
     After: the rule fires, the plan has no more kernels than before, every call is verified
     against float64, and the losses, weights and momenta are bitwise those of the step that
     stores it (TRUESTAR_FUSE_SKIP=chanrecomp)."""
-    l0, s0, f0, k0 = _run_block(dtype, monkeypatch, skip=True)
-    l1, s1, f1, k1 = _run_block(dtype, monkeypatch, skip=False)
+    l0, s0, f0, k0, _ = _run_block(dtype, monkeypatch, skip=True)
+    l1, s1, f1, k1, _ = _run_block(dtype, monkeypatch, skip=False)
     assert not f0 and f1
+    assert k1 <= k0
+    for a, b in zip(l0, l1):
+        assert torch.equal(a, b)
+    assert set(s0) == set(s1)
+    for k in s0:
+        assert torch.equal(s0[k], s1[k]), k
+
+
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16], ids=["bf16_amp", "fp16_amp"])
+def test_a_mixed_step_with_a_16_bit_block_relu_computes_it_again_where_its_operand_is_loaded(dtype, monkeypatch):
+    """The default AutocastPolicy.cuda rounds the batch norm result to 16 bits, so the block's relu
+    is the 16 bit input of the next convolution: a product reads it, so it is stored and
+    _recomputable_channel (a float32 relu stored only for the backward's mask) has nothing to do.
+    The path that replaced it: Lowering._cl_recompute computes the stored 16 bit relu again in the
+    backward kernel that loads the convolution output anyway. Fails before (no _cl_recompute);
+    after, the rule fires, the plan has no more kernels than with it skipped
+    (TRUESTAR_FUSE_SKIP=clrecomp), every call is verified against float64, and the losses,
+    weights and momenta are bitwise those of the skipped step."""
+    l0, s0, f0, k0, a0 = _run_block(dtype, monkeypatch, skip=True, low_result=True, rule="clrecomp", c=16, hw=32)
+    l1, s1, f1, k1, a1 = _run_block(dtype, monkeypatch, skip=False, low_result=True, rule="clrecomp", c=16, hw=32)
+    assert not f0 and not f1
+    assert not a0 and a1
     assert k1 <= k0
     for a, b in zip(l0, l1):
         assert torch.equal(a, b)

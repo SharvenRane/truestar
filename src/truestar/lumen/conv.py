@@ -824,10 +824,14 @@ def x_channels_last(x) -> bool:
     return x.shape[1] == 1 or x.stride(1) == 1
 
 
+# False writes the tap conv output without the staged 16 byte stores (a measurement hook, not an environment switch since 2026-12-09: tests and benchmarks set it).
+OVEC = True
+
+
 def vec_out(out, geo: ConvGeom, cfg: TapConfig) -> bool:
     """True when out [N, O, OH, OW] (16 bit) takes the staged 16 byte stores: NCHW with the pixels of
     an image contiguous, 8 | OH OW, the image and channel strides multiples of 8, a 16 byte base."""
-    if os.environ.get("TRUESTAR_LUMEN_CONV_OVEC", "1") == "0":
+    if not OVEC:
         return False
     if out.element_size() != 2 or (out.shape[1] == 1 or out.stride(1) == 1):
         return False

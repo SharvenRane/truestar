@@ -654,6 +654,36 @@ CHAIN_IMPORT_2026 = {"kolibri1_1": "the indexer's unique().tolist() of each row'
 TRACED_IMPORT_2026["kolibri1_1"] = ("the indexer loops over each row's document starts in Python; the traced import "
                                     "takes it, truestar.export needs torch.export and refuses (named branch)")
 
+# The traced import entries above describe the modelling code of transformers 5.24 and 5.25 only. The
+# models themselves changed in 5.26.0 (source diff of 5.25.1 against 5.26.0, read 2026-12-09; 5.27.0
+# keeps the 5.26.0 indexers, adding only a **kwargs passthrough):
+# * Kolibri 1.1: Kolibri1_1Indexer.query_groups (``for batch_idx in range(visible.shape[0]): for start in
+#   starts[batch_idx].unique().tolist()``), select_pool and select_tokens are removed; forward selects with
+#   ``select_compression_indices`` (a stable sort, masks and ``torch.searchsorted``) and the layer builds its
+#   mask with ``build_attention_mask_from_topk``; ``_can_compile_fullgraph`` went from False to True.
+# * Qwen4 exp: Qwen4ExpTextQSAIndexer.forward's ``for batch_idx in range(batch_size): for query_idx in
+#   range(seq_length): ... torch.nonzero(...)`` is removed; it returns ``select_compression_indices(scores,
+#   attention_mask, self.token_budget, group_size=group_size)`` over ``prepare_compression_groups``.
+# torch.export takes both, so from 5.26 each imports as one Program with a symbolic batch and exports;
+# measured CUDA fallbacks on 5.27.0 (L40S, 2026-12-09): Kolibri 1.1 its int cast, Qwen4 exp none. Entry
+# form: "family": (the first (major, minor) release the entries no longer describe, the fallbacks from it on).
+TRACED_UNTIL_2026: Dict[str, Tuple[Tuple[int, int], Tuple[str, ...]]] = {"kolibri1_1": ((5, 26), ("cast",)),
+                                                                         "qwen4_exp": ((5, 26), ())}
+
+
+def _apply_traced_until() -> None:
+    v = tuple(int("".join(c for c in p if c.isdigit()) or 0) for p in transformers.__version__.split(".")[:2])
+    for name, (since, fallbacks) in TRACED_UNTIL_2026.items():
+        if v < since:
+            continue
+        for table in (FIXED_BATCH_2026, TRACED_IMPORT_2026, CHAIN_IMPORT_2026, FALLBACK_GAPS_2026):
+            table.pop(name, None)
+        if fallbacks:
+            FALLBACK_GAPS_2026[name] = fallbacks
+
+
+_apply_traced_until()
+
 # Families Truestar refuses by name; empty since 2026-11-28 (the five above import). Kept so the
 # sweep and the refusal test pick up a family added here.
 REFUSED_2026: Dict[str, Callable[[], Tuple[nn.Module, str]]] = {}

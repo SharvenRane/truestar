@@ -34,10 +34,11 @@ recorded, so a run manifest can name exactly which bytes were loaded.
     t.check.checked, t.check.values                         # tensors and values compared in float64
 ```
 
-11 public names, 11 with a docstring.
+12 public names, 12 with a docstring.
 
 | name | kind | first line |
 |---|---|---|
+| [`CODE_FILE_CHANGED`](#code_file_changed) | value | A constant: str. |
 | [`SafeLoadError`](#safeloaderror) | exception | A file that is refused, or a load whose float64 check failed. ``code`` is the TS code, |
 | [`LoadCheck`](#loadcheck) | class | What the float64 check after a load found. |
 | [`LoadedTensors`](#loadedtensors) | class | A dict name -> torch tensor with ``check`` (a LoadCheck, or None with ``check=False``) and |
@@ -50,6 +51,14 @@ recorded, so a run manifest can name exactly which bytes were loaded.
 | [`convert`](#convert) | function | Convert a weights or inputs file to safetensors (``truestar convert-weights``), checked twice: |
 | [`PICKLE_SUFFIXES`](#pickle_suffixes) | value | A constant: tuple. |
 
+## CODE_FILE_CHANGED
+
+value
+
+```text
+A constant: str.
+```
+
 ## SafeLoadError
 
 exception: `SafeLoadError(code, summary, problems=())`
@@ -59,7 +68,7 @@ A file that is refused, or a load whose float64 check failed. ``code`` is the TS
 ``problems`` lists every finding.
 
 Args:
-    code: the TS code, a str (TS1980, TS1982, TS1983 or TS1984).
+    code: the TS code, a str (TS1980, TS1982, TS1983, TS1984 or TS1985).
     summary: one line saying what is wrong, a str.
     problems: every finding, one str each, default empty; the message shows the first 30.
 ```
@@ -172,7 +181,7 @@ Example:
 
 ## load_tensors
 
-function: `load_tensors(path, *, device='cpu', allow_pickle=False, check=True, allow_nonfinite=False, timeout=600.0)`
+function: `load_tensors(path, *, device='cpu', allow_pickle=False, check=True, allow_nonfinite=False, timeout=600.0, scalars=False, expect_sha256=None)`
 
 ```text
 Every tensor of a file, through a format that holds only data, checked in float64 after the load.
@@ -186,6 +195,11 @@ Args:
     check: keyword, the float64 check after the load (TS1982, TS1983); default True.
     allow_nonfinite: keyword, True keeps tensors with NaN or infinity; default False refuses them.
     timeout: keyword, seconds the opted in pickle reader may take, default 600.
+    scalars: keyword, True lets an opted in pickle hold plain values (bool, int, float, str, None)
+        and int dict keys next to its tensors, as an optimizer state dict does; they are kept in the
+        ``truestar.structure`` metadata (``load_structured`` puts them back). Default False refuses them.
+    expect_sha256: keyword, the sha256 the file had when it was written; a file whose bytes differ
+        now is refused with TS1985 before anything is parsed. Default None skips it.
 Returns:
     a LoadedTensors: a dict name -> tensor (a ``.npy`` file gives the one name "array"; nested
     pickled containers give dotted names, list positions as their index), with ``check`` and
@@ -193,7 +207,7 @@ Returns:
 Raises:
     SafeLoadError: TS1980 for a pickle file without ``allow_pickle``; TS1984 for a format that is
         not one of these or a pickle that holds something other than tensors; TS1982 and TS1983
-        from the check.
+        from the check; TS1985 when the file's sha256 is not ``expect_sha256``.
     OSError: the file cannot be read.
 Example:
     import os
@@ -238,7 +252,7 @@ Example:
 
 ## load_structured
 
-function: `load_structured(path, *, allow_pickle=False)`
+function: `load_structured(path, *, allow_pickle=False, scalars=False, allow_nonfinite=False, expect_sha256=None)`
 
 ```text
 A file of nested tensors (inputs of ``truestar run``, ``truestar conform``, prefix check dumps):
@@ -247,6 +261,9 @@ A file of nested tensors (inputs of ``truestar run``, ``truestar conform``, pref
 Args:
     path: the file, a str.
     allow_pickle: keyword, see ``load_tensors``; default False.
+    scalars: keyword, see ``load_tensors``; default False.
+    allow_nonfinite: keyword, see ``load_tensors``; default False.
+    expect_sha256: keyword, see ``load_tensors``; default None.
 A file written by ``save_structured`` carries its exact structure in the metadata (key
 ``truestar.structure``), so dict keys with dots and lists come back as they were written; other files
 are rebuilt from their dotted names (``unflatten``).
@@ -259,7 +276,7 @@ Raises:
 
 ## save_structured
 
-function: `save_structured(obj, path)`
+function: `save_structured(obj, path, *, scalars=False)`
 
 ```text
 Write nested dicts, lists and tuples of tensors as one safetensors file (``load_structured`` reads it).
@@ -267,6 +284,9 @@ Write nested dicts, lists and tuples of tensors as one safetensors file (``load_
 Args:
     obj: a tensor or nested containers of tensors.
     path: the file to write, a str.
+    scalars: keyword, True also keeps plain values (bool, int, float, str, None) and int dict keys,
+        in the ``truestar.structure`` metadata, so an optimizer state dict round trips; default False
+        refuses them (TS1805).
 Returns:
     path.
 Example:

@@ -349,9 +349,9 @@ def test_causal_pairing_keeps_every_bit(monkeypatch, dtype, use_ds, T_):
         lse = torch.logsumexp((q.double() @ k.double().transpose(-1, -2)) * 0.125 + (
             torch.full((T_, T_), -math.inf, device="cuda", dtype=torch.float64).triu(1) if causal else 0), -1).float()
         for kw in ({}, {"lse": lse}):
-            monkeypatch.setenv("TRUESTAR_ATTENTION_PAIR", "0")
+            monkeypatch.setattr(AB, "PAIR", False)
             one = AB._triton(q, k, v, o, do, 0.125, causal, False, use_ds=use_ds, **kw)
-            monkeypatch.setenv("TRUESTAR_ATTENTION_PAIR", "1")
+            monkeypatch.setattr(AB, "PAIR", True)
             assert AB.pairs(causal) == causal
             two = AB._triton(q, k, v, o, do, 0.125, causal, False, use_ds=use_ds, **kw)
             assert torch.equal(one, two), (causal, kw.keys())

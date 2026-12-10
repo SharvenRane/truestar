@@ -95,7 +95,15 @@ def test_the_norm_weight_bars_are_no_looser_than_their_peers_and_cover_the_fused
     """The four norm weights of the bfloat16 AdamW step are the same kind of output (lr times about
     the sign of the gradient, a few elements of which cancel to noise). The fused step passes, and
     blocks.0.n2.weight_new (whose bar was 0.000755 against peers at 0.0075) is held to a bar no looser
-    than the loosest of its peers, on both the largest element and the root mean square."""
+    than the loosest of its peers, on both the largest element and the root mean square, within
+    PEER_SPREAD. Each bar is a sampled maximum (4 x the worst of the round to nearest, toward zero and
+    MIXED_SAMPLES random rounding evaluations, seeded by seed and rounding position), so equal peers
+    land in either order: measured 2026-12-08 on 0dbf2d33 (weight copies off, its default) over six
+    seed sets (the random seeds shifted by 0, 4, ..., 20), blocks.0.n2's bar was over the loosest peer
+    in two (0.00785 vs 0.00782, 0.00791 vs 0.00782) and the peers spread 3% (0.00770 to 0.00794);
+    with weight copies (the default since 2026-12-08: other rounding positions, the same compiled
+    errors) it was over at the default seeds by 0.9% (L40S) and 2.3% (RTX 5070 Ti)."""
+    PEER_SPREAD = 1.05
     ts, x, y = _llama_step(monkeypatch)
     ts(x, y)
     cp = ts.cs.cp
@@ -106,8 +114,8 @@ def test_the_norm_weight_bars_are_no_looser_than_their_peers_and_cover_the_fused
     print("NORMS", rows)
     me = b["blocks.0.n2.weight_new"]
     peers = [d for n, d in b.items() if n != "blocks.0.n2.weight_new"]
-    assert me["bar"] <= max(d["bar"] for d in peers), rows
-    assert me["rms_bar"] <= max(d["rms_bar"] for d in peers), rows
+    assert me["bar"] <= PEER_SPREAD * max(d["bar"] for d in peers), rows
+    assert me["rms_bar"] <= PEER_SPREAD * max(d["rms_bar"] for d in peers), rows
     assert all(d["error"] <= d["bar"] and d["rms"] <= d["rms_bar"] for d in b.values()), rows
 
 

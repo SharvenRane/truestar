@@ -56,6 +56,7 @@ MODULES = [
     ("truestar.kernelset", "truestar.kernelset", "the kernel set ID of the bit deciding code and the gate of bit affecting settings"),
     ("truestar.attest", "truestar.attest", "signed in-toto attestations of Truestar evidence, build records, training challenges"),
     ("truestar.selftest", "truestar.selftest", "install time self test and the qualification kit record"),
+    ("truestar.witness", "truestar.witness", "the one command outsider check: published corpus, one ulp tamper, OWED status"),
     ("truestar.codes", "truestar.codes", "every TS code, its meaning and its fix"),
     # the checks behind the commands (docs/CLI.md has every flag)
     ("truestar.recdiff", "truestar.recdiff", "record a run, diff it after an upgrade, splice bisection"),
@@ -100,6 +101,7 @@ MODULES = [
     ("truestar.lpgemm", "truestar.lpgemm", "low precision GEMM training, every GEMM verified against float64"),
     ("truestar.onpolicy", "truestar.onpolicy", "bitwise on policy RL on Truestar's own programs"),
     ("truestar.prefixcheck", "truestar.prefixcheck", "does a cached prefix give the bits of one full prefill"),
+    ("truestar.prreceipt", "truestar.prreceipt", "PR receipts: record a command's verdict, verify it by rerunning"),
     ("truestar.gpuaudit", "truestar.gpuaudit", "GPU health audit by replay and float64 check"),
     ("truestar.webgpu", "truestar.webgpu", "WebGPU as a truestar check backend"),
     ("truestar.webnn", "truestar.webnn", "WebNN as a truestar check backend, in a headless browser"),

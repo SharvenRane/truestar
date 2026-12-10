@@ -7,7 +7,10 @@ with PyTorch (bar 1e-10).
 The ranking is scripts/data/hf_top_types_2026-11-29.json: the model types of the 1000 most downloaded
 transformers models on the Hub, by summed downloads. Prints one line per model type (ROWS type stage config detail),
 each architecture in its own process under an address space cap; a type the installed transformers
-does not know is "not in transformers". Run it on the OVH box (tsrun 8G), never on the PC.
+does not know is "not in transformers", unless REMOTE lists it: then its Hub code (code and
+config.json of one pinned revision, no weights) is built small and probed the same way (InternVL chat,
+Moondream 2, DeepSeek OCR; the last on the transformers its code declares, REMOTE_TF, as its row
+says). Run it on a Linux server (box L or OVH tsrun 8G), never on the PC.
 """
 import copy
 import json
@@ -46,7 +49,25 @@ def _transformers_version():
     os.environ["PYTHONPATH"] = target + os.pathsep + os.environ.get("PYTHONPATH", "")   # for the children
 
 
+# packages the Hub code of the REMOTE rows imports (no torch, no transformers): installed once with
+# --no-deps into their own directory, put last on sys.path so they never shadow the environment's
+REMOTE_DEPS = ["einops", "timm", "addict", "easydict", "matplotlib", "contourpy", "cycler", "fonttools", "kiwisolver",
+               "pyparsing", "python-dateutil", "six"]
+
+
+def _remote_deps(install=False):
+    target = os.path.join(os.environ.get("TRUESTAR_PYDEPS", "/srv/truestar/pydeps"), "remote-deps")
+    if install and not os.path.isdir(os.path.join(target, "einops")):
+        import subprocess
+        subprocess.run([sys.executable, "-m", "pip", "install", "-q", "--no-deps", "--target", target] + REMOTE_DEPS,
+                       check=True)
+    if os.path.isdir(target) and target not in sys.path:
+        sys.path.append(target)
+        os.environ["PYTHONPATH"] = os.environ.get("PYTHONPATH", "") + os.pathsep + target
+
+
 _transformers_version()
+_remote_deps()
 import transformers  # noqa: E402
 from transformers import AutoConfig, AutoModel, AutoModelForCausalLM  # noqa: E402
 from transformers.models.auto.configuration_auto import CONFIG_MAPPING_NAMES  # noqa: E402
@@ -264,6 +285,213 @@ def _vision_encoder_decoder(mt):
 # per type: the model to build when it is not AutoModel.from_config(small_config(type))
 TYPE_MODEL = {"musicgen": _musicgen, "depth_anything": _depth_estimation,
               "vision-encoder-decoder": _vision_encoder_decoder}
+# Architectures whose code lives on the Hub, not in transformers (auto_map remote code): the code and
+# config.json of one pinned revision of the ranking's example repository are fetched (no weights,
+# nothing below the top folder), the config is shrunk like the others, and the class named by its
+# auto_map is built with random weights. Each entry: repository, revision, auto_map key, overrides.
+REMOTE = {
+    "internvl_chat": ("OpenGVLab/InternVL2-1B", "0d75ccd166b1d0b79446ae6c5d1a4a667f1e6187", "AutoModel",
+                      dict(force_image_size=32, downsample_ratio=0.5, select_layer=-1,
+                           vision_config=dict(image_size=32, patch_size=8, use_flash_attn=False,
+                                              qk_normalization=False),
+                           llm_config=dict(attn_implementation="eager", tie_word_embeddings=False))),
+    "moondream1": ("vikhyatk/moondream2", "5d6c926f44e26b07957b0dd315bbedcb4c17a5fe", "AutoModelForCausalLM", {}),
+    "deepseek_vl_v2": ("deepseek-ai/DeepSeek-OCR", "9f30c71f441d010e5429c532364a86705536c53a", "AutoModel", {}),
+}
+
+
+def _remote_dir(mt):
+    from huggingface_hub import snapshot_download
+    repo, rev = REMOTE[mt][:2]
+    return snapshot_download(repo, revision=rev, allow_patterns=["config.json", "*.py"], ignore_patterns=["*/*"])
+
+
+def _remote(mt):
+    """The model of a Hub code architecture (REMOTE): pinned code and config, shrunk, random weights."""
+    from transformers.dynamic_module_utils import get_class_from_dynamic_module
+    repo, rev, key, extra = REMOTE[mt]
+    path = _remote_dir(mt)
+    cfg = AutoConfig.from_pretrained(path, trust_remote_code=True)
+    base = cfg.to_dict()
+    over = _merge(_shrunk(base), extra)
+    for k, v in over.items():
+        if isinstance(v, dict) and isinstance(base.get(k), dict):
+            over[k] = dict(base[k], **v)
+    cfg = type(cfg).from_dict(dict(base, **over))
+    cls = get_class_from_dynamic_module(cfg.auto_map[key], path)
+    return cls(cfg)
+
+
+def _internvl_example(model, g):
+    """InternVL chat: one image per sample, its context tokens placed in the text (the chat template
+    puts num_image_token of them between the image start and end tokens), every image flagged used."""
+    model.img_context_token_id = 90
+    n = model.num_image_token
+    ids = torch.randint(3, 40, (2, n + 4), generator=g)
+    ids[:, 1:1 + n] = 90
+    vc = model.config.vision_config
+    pix = torch.randn(2, 3, vc.image_size, vc.image_size, generator=g)
+    flags = torch.ones(2, 1, dtype=torch.long)
+    return ["pixel_values", "input_ids", "image_flags"], [pix, ids, flags], {}
+
+
+class _MoondreamPrefill(torch.nn.Module):
+    """Moondream 2 has no forward: its encode_image and prefill call the model's own functions. This is
+    that path with the crops as a tensor (the PIL cropping before it skipped): the vision encoder on
+    the global crop and the local crops, the local features stitched (reconstruct_from_crops) and
+    pooled, the projection, then the text decoder over [bos, image, prompt] with the model's prefix
+    attention mask, and the logits of the last position."""
+
+    def __init__(self, ns, model, tiling):
+        super().__init__()
+        self.ns, self.m, self.tiling = ns, model, tiling
+        for b in model.text.blocks:
+            b.kv_cache = None            # no decode cache: the prefill alone
+
+    def forward(self, crops, ids):
+        ns, m, cfg = self.ns, self.m, self.m.config
+        grid = cfg.vision.crop_size // cfg.vision.enc_patch_size
+        out = ns.vision_encoder(crops, m.vision, cfg.vision)
+        local = out[1:].view(-1, grid, grid, cfg.vision.enc_dim)
+        rec = ns.reconstruct_from_crops(local, self.tiling, patch_size=1, overlap_margin=cfg.vision.overlap_margin)
+        img = ns.vision_projection(out[0], rec, m.vision, cfg.vision)
+        bos = ns.text_encoder(torch.zeros(1, 1, dtype=torch.long) + cfg.tokenizer.bos_id, m.text)
+        emb = torch.cat([bos, img[None], ns.text_encoder(ids, m.text)], dim=1)
+        n = emb.shape[1]
+        hidden = ns.text_decoder(emb, m.text, m.attn_mask[:, :, :n, :n], torch.arange(n), cfg.text, None)
+        return ns.lm_head(hidden, m.text), hidden
+
+
+def _moondream(mt):
+    """Moondream 2 from its pinned code: the vision grid stays 27 x 27 (its projection views 729
+    patches, and its vision depth is read as the grid side) and the text head dim 32 (its rotary
+    width over half of a 64 wide head); every other width is small. Its parameters are created empty,
+    so all are drawn here."""
+    import sys as _sys
+    from transformers.dynamic_module_utils import get_class_from_dynamic_module
+    path = _remote_dir(mt)
+    ns = _sys.modules[get_class_from_dynamic_module("hf_moondream.HfMoondream", path).__module__]
+    conf = ns.MoondreamConfig.from_dict(dict(
+        text=dict(dim=128, ff_dim=96, n_layers=2, vocab_size=96, max_context=768, n_heads=2, n_kv_heads=2,
+                  prefix_attn=730),
+        vision=dict(enc_dim=16, enc_patch_size=2, enc_n_layers=27, enc_ff_dim=32, enc_n_heads=2, proj_out_dim=128,
+                    crop_size=54, max_crops=2, overlap_margin=4, proj_inner_dim=32),
+        region=dict(dim=128, coord_feat_dim=8, coord_out_dim=8, size_feat_dim=8, size_out_dim=8, inner_dim=16)))
+    model = ns.MoondreamModel(conf, dtype=torch.float32, setup_caches=False)
+    g = torch.Generator().manual_seed(0)
+    with torch.no_grad():
+        for p in model.parameters():
+            p.copy_(torch.randn(p.shape, generator=g) * 0.2)
+    return _MoondreamPrefill(ns, model, (1, 2))
+
+
+def _moondream_example(model, g):
+    vc = model.m.config.vision
+    crops = torch.randn(3, 3, vc.crop_size, vc.crop_size, generator=g)    # global + 1 x 2 local crops
+    return ["crops", "ids"], [crops, torch.randint(3, 40, (1, 6), generator=g)], {}
+
+
+class _DeepseekOCR(torch.nn.Module):
+    """DeepSeek OCR's forward with one local crop (crop shape 1 x 1), as DeepseekOCRModel.forward
+    writes it, without its prints and its hard coded .cuda(): SAM then CLIP on the local crop and on
+    the global view, their features concatenated and projected, a newline column added, the local,
+    global and separator rows scattered into the image tokens of the text, then the DeepSeek V2 text
+    model and the LM head."""
+
+    def __init__(self, model, base_cls):
+        super().__init__()
+        self.m, self.base_cls = model, base_cls
+
+    def _features(self, x):
+        inner = self.m.model
+        f1 = inner.sam_model(x)
+        f2 = inner.vision_model(x, f1)
+        return inner.projector(torch.cat((f2[:, 1:], f1.flatten(2).permute(0, 2, 1)), dim=-1))
+
+    def forward(self, input_ids, patches, image_ori, images_seq_mask):
+        inner = self.m.model
+        emb = inner.get_input_embeddings()(input_ids)
+        local, glob = self._features(patches), self._features(image_ori)
+        _, hw, n = glob.shape
+        h = int(hw ** 0.5)
+        _, hw2, n2 = local.shape
+        h2 = int(hw2 ** 0.5)
+        glob = torch.cat([glob.view(h, h, n), inner.image_newline[None, None, :].expand(h, 1, n)], dim=1).view(-1, n)
+        local = local.view(1, 1, h2, h2, n2).permute(0, 2, 1, 3, 4).reshape(h2, h2, n2)
+        local = torch.cat([local, inner.image_newline[None, None, :].expand(h2, 1, n2)], dim=1).view(-1, n2)
+        feats = torch.cat([local, glob, inner.view_seperator[None, :]], dim=0)
+        emb = emb.clone()
+        emb[0] = emb[0].masked_scatter(images_seq_mask[0].unsqueeze(-1), feats)
+        # its transformers (4.46) fills the causal mask with finfo(dtype).min in the default dtype:
+        # a float64 run needs float64 there (float32 overflows, in torch too)
+        prev = torch.get_default_dtype()
+        torch.set_default_dtype(emb.dtype)
+        try:
+            out = self.base_cls.forward(inner, input_ids=None, inputs_embeds=emb, use_cache=False, return_dict=True)
+        finally:
+            torch.set_default_dtype(prev)
+        return self.m.lm_head(out.last_hidden_state), out.last_hidden_state
+
+
+def _deepseek_ocr(mt):
+    """DeepSeek OCR from its pinned code. Its widths are constants in its code (text 1280, CLIP 1024,
+    the SAM neck 256 to 1024, the projector 2048 to 1280) and stay; depths and image sizes are small
+    with the native relations kept: the CLIP position grid matches the global view (2 x 2 here, 16 x
+    16 at 1024 px) and the local crop is smaller, so both position tables are resampled (bicubic with
+    antialias) as for the 640 px crops; SAM windows (3) do not divide its grid, so they pad."""
+    import sys as _sys
+    from functools import partial
+    from transformers.dynamic_module_utils import get_class_from_dynamic_module
+    path = _remote_dir(mt)
+    cls = get_class_from_dynamic_module("modeling_deepseekocr.DeepseekOCRForCausalLM", path)
+    ocr = _sys.modules[cls.__module__]
+    enc = _sys.modules[cls.__module__.rsplit(".", 1)[0] + ".deepencoder"]
+    cfg = AutoConfig.from_pretrained(path, trust_remote_code=True)
+    for k, v in dict(num_hidden_layers=2, intermediate_size=64, moe_intermediate_size=16, n_routed_experts=4,
+                     num_experts_per_tok=2, n_shared_experts=1, first_k_dense_replace=1, vocab_size=96,
+                     max_position_embeddings=64, pad_token_id=0).items():
+        setattr(cfg, k, v)
+    cfg._attn_implementation = "eager"
+
+    def sam():
+        return enc.ImageEncoderViT(depth=2, embed_dim=16, img_size=128, mlp_ratio=4, num_heads=2, patch_size=16,
+                                   norm_layer=partial(torch.nn.LayerNorm, eps=1e-6), qkv_bias=True,
+                                   use_rel_pos=True, global_attn_indexes=[1], window_size=3, out_chans=256)
+
+    def clip():
+        return enc.VitModel(cfg=enc.adict(enc.vit_model_cfg, num_layers=1, ffn_hidden_size=64, image_size=28),
+                            freeze_embed=False, freeze_pre_norm=False)
+    saved = ocr.build_sam_vit_b, ocr.build_clip_l
+    ocr.build_sam_vit_b, ocr.build_clip_l = sam, clip
+    try:
+        model = cls(cfg)
+    finally:
+        ocr.build_sam_vit_b, ocr.build_clip_l = saved
+    g = torch.Generator().manual_seed(0)
+    with torch.no_grad():
+        for p in model.parameters():
+            p.copy_(torch.randn(p.shape, generator=g) * 0.05)
+    base = _sys.modules[cls.__module__.rsplit(".", 1)[0] + ".modeling_deepseekv2"].DeepseekV2Model
+    return _DeepseekOCR(model, base)
+
+
+def _deepseek_ocr_example(model, g):
+    # 1 local crop: 1 feature + newline; global 2 x 2: 4 features + 2 newlines; 1 separator = 9 rows
+    ids = torch.randint(3, 40, (1, 13), generator=g)
+    mask = torch.zeros(1, 13, dtype=torch.bool)
+    mask[0, 2:11] = True
+    return (["input_ids", "patches", "image_ori", "images_seq_mask"],
+            [ids, torch.randn(1, 3, 64, 64, generator=g), torch.randn(1, 3, 128, 128, generator=g), mask], {})
+
+
+# Hub code that does not import on transformers 5 (DeepSeek OCR imports LlamaFlashAttention2, removed in
+# 5.0): its row runs on the transformers its config.json declares, and the row says so
+REMOTE_TF = {"deepseek_vl_v2": "4.46.3"}
+
+REMOTE_EXAMPLE = {"internvl_chat": _internvl_example, "moondream1": _moondream_example,
+                  "deepseek_vl_v2": _deepseek_ocr_example}
+REMOTE_MODEL = {"moondream1": _moondream, "deepseek_vl_v2": _deepseek_ocr}
+
 # per type: why the probe does not build it (a measured, written reason; still a row)
 TYPE_REASON = {
     "sam3_video": "Sam3VideoModel.forward takes an inference session (a stateful per frame tracker with a "
@@ -395,7 +623,11 @@ def run(mt, kind):
         torch.manual_seed(0)
         if mt in TYPE_REASON:
             raise RuntimeError(TYPE_REASON[mt])
-        if mt in TYPE_MODEL:
+        if mt in REMOTE_MODEL:
+            model = REMOTE_MODEL[mt](mt)
+        elif mt in REMOTE:
+            model = _remote(mt)
+        elif mt in TYPE_MODEL:
             model = TYPE_MODEL[mt](mt)
         elif kind == "lm":
             model = AutoModelForCausalLM.from_config(small_config(mt))
@@ -406,7 +638,10 @@ def run(mt, kind):
             except (TypeError, ValueError):
                 model = AutoModel.from_config(cfg)
         model = model.eval()
-        keys, xs, extra = example(model)
+        if mt in REMOTE_EXAMPLE:
+            keys, xs, extra = REMOTE_EXAMPLE[mt](model, torch.Generator().manual_seed(0))
+        else:
+            keys, xs, extra = example(model)
         w = Wrap(model, keys, extra).eval().double()
         xs = tuple(x.double() if x.is_floating_point() else x for x in xs)
         try:
@@ -428,6 +663,8 @@ def run(mt, kind):
             raise RuntimeError("no float tensor output")
         rec["params"] = sum(p.numel() for p in model.parameters())
     except Exception as e:  # noqa: BLE001
+        if os.environ.get("HFTOP_TRACE"):
+            traceback.print_exc(file=sys.stdout)
         rec["stage"] = "build"
         frames = [f for f in traceback.extract_tb(e.__traceback__) if "torch" + os.sep not in f.filename
                   and "/torch/" not in f.filename.replace(os.sep, "/")][-2:]
@@ -470,6 +707,7 @@ def _one(mt, kind, tiny):
         SMALL.update(TINY)
     rec = run(mt, kind)
     rec["config"] = "tiny" if tiny else "small"
+    rec["transformers"] = transformers.__version__
     print("ROW " + json.dumps(rec), flush=True)
 
 
@@ -485,7 +723,9 @@ def _child(mt, kind, tiny, mem_gb, timeout):
         except Exception:  # noqa: BLE001
             pass
     cmd = [sys.executable, os.path.abspath(__file__), "--one", mt, "--kind", kind] + (["--tiny"] if tiny else [])
-    if "--tf" in sys.argv:
+    if mt in REMOTE_TF:            # Hub code that declares an older transformers runs on that one
+        cmd += ["--tf", REMOTE_TF[mt]]
+    elif "--tf" in sys.argv:
         cmd += ["--tf", sys.argv[sys.argv.index("--tf") + 1]]
     try:
         p = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout,
@@ -522,13 +762,16 @@ def main():
     print(f"transformers {transformers.__version__} torch {torch.__version__}", flush=True)
     counts = {}
     for mt in types:
-        if mt not in CONFIG_MAPPING_NAMES or (mt not in M and mt not in TYPE_MODEL):
+        if mt in REMOTE:
+            _remote_deps(install=True)
+            rec = _child(mt, kind, False, mem, 600)
+        elif mt not in CONFIG_MAPPING_NAMES or (mt not in M and mt not in TYPE_MODEL):
             rec = {"type": mt, "kind": kind, "stage": "not in transformers" if mt not in CONFIG_MAPPING_NAMES
                    else "no base model class"}
         else:
             rec = _child(mt, kind, False, mem, 600)
-            if rec["stage"] in ("memory", "timeout"):
-                rec = _child(mt, kind, True, mem, 600)
+        if rec["stage"] in ("memory", "timeout"):
+            rec = _child(mt, kind, True, mem, 600)
         counts[rec["stage"]] = counts.get(rec["stage"], 0) + 1
         what = rec.get("ops") or rec.get("error") or (rec.get("lines") or [""])[0][:150] or rec.get("err", "")
         lines = rec.get("lines") or []
@@ -537,6 +780,8 @@ def main():
         traced = [ln for ln in lines if ln.startswith("A traced import")]
         if traced:                  # why the import without torch.export failed too
             what = f"{what} || {traced[0][:300]}"
+        if rec.get("transformers") not in (None, transformers.__version__):
+            what = f"[transformers {rec['transformers']}, the version its Hub code declares] {what}"
         print(f"ROWS {mt} {rec['stage']} {rec.get('config', '')} {what}", flush=True)
     print(" ".join(f"{v} {k.replace(' ', '_')}" for k, v in sorted(counts.items()))
           + f" ({counts.get('pass', 0)} passed)")

@@ -366,6 +366,9 @@ def add_parsers(sub) -> None:
     c.add_argument("--runs", type=int, default=2, help="runs to compare, at least 2 (default 2)")
     c.add_argument("-o", "--output", help="write the certificate here (default: print it)")
     c.add_argument("--verify", metavar="CERT", help="rerun once and compare with this certificate")
+    from .prreceipt import add_flag
+
+    add_flag(c)
 
 
 def _model_fn(a):
@@ -410,6 +413,14 @@ def run_cli(a) -> int:
         except (ValueError, TypeError, OSError) as e:
             print(f"error: {e}", file=sys.stderr)
             return 2
+        from .prreceipt import note
+
+        if a.verify:
+            note({"same_bits": doc["same_bits"], "digest": doc["digest"], "expected": doc["expected"],
+                  "differing_outputs": doc["differing_outputs"]})
+        else:
+            note({"bit_equal": doc["bit_equal"], "digest": doc["digest"], "runs": len(doc["runs"]),
+                  "first_difference": doc["first_difference"]})
     text = json.dumps(doc, indent=1, default=str)
     if a.output:
         with open(a.output, "w", encoding="utf-8") as f:

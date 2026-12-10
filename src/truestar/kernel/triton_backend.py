@@ -28,6 +28,7 @@ from typing import Dict, List, Optional, Sequence, Tuple
 
 from . import ir, triton_conv
 from . import checks as _checks
+from .. import _resident
 from .ir import (Axis, Binary, Const, Dim, Expr, Index, Kernel, Load, Placeholder, Reduce,
                  Unary, Where, free_axes, top_reduces, walk)
 
@@ -131,6 +132,30 @@ class TilePlan:
     transposed: bool = False
 
 
+def _cl_channel_row(k: Kernel, lane: Optional[Axis], rows: Tuple[Axis, ...]) -> Optional[Axis]:
+    """The row axis that indexes the channel dim of every channels last buffer a pointwise kernel
+    loads (ir.Buffer.cl, memory [N, H, W, C], indexed [N, C, H, W]) when the lane is another axis,
+    else None (no such load, or loads that disagree). The kernel's outputs are over other strides
+    (a plain [N, C, H, W] store), so a block of rows along the channels reads the buffer in runs
+    and the plain loads and stores stay along the lanes."""
+    if lane is None or not TRANSPOSE_CL:
+        return None
+    found = None
+    for o in k.outputs:
+        for n in ir.walk(o.expr):
+            if isinstance(n, Load) and getattr(n.buffer, "cl", False) and len(n.index) == 4:
+                c = n.index[1]
+                if not isinstance(c, Axis) or c == lane or c not in rows or (found is not None and c != found):
+                    return None
+                found = c
+    return found
+
+
+# pointwise kernels that load a channels last buffer walk their rows channel first (_cl_channel_row);
+# tests turn it off to compare against the plain row order
+TRANSPOSE_CL = True
+
+
 def _transposed_read(k: Kernel, lane: Optional[Axis]) -> bool:
     """True when some load of k's outputs has a row axis as its last index and the lane earlier."""
     if lane is None:
@@ -181,6 +206,17 @@ class ContractionPlan:
     # program, compiler/lower.py is_island): float64 operands, float64 dots and accumulator, one
     # program along K (the split K workspace holds float32 partials)
     f64: bool = False
+    # row sums of the left factor over K, as (output name, reduction): outputs over the rows alone
+    # (a linear layer's bias gradient next to its weight gradient, compiler/lower.py _rowsum_groups).
+    # Each is the product of the left factor with a column of ones, the same chain of tensor core
+    # steps over K as the product's own (_plan_rowsums), run by programs of their own after the tiles.
+    rsums: Tuple = ()
+    # row reductions over N of an epilogue value, as (output name, reduction, its body over this
+    # plan's n axis): a weight gradient's row sums of squares and row flags next to the gradient
+    # (compiler/lower.py _monitor_rows_in). Each tile reduces its block in fixed groups of
+    # RFOLD_CHUNK columns and stores the chunk values to the workspace; kern_rowfold reduces a
+    # row's chunks in the order 0, 1, 2, ... (_plan_rowfold).
+    rfold: Tuple = ()
 
 
 @dataclass
@@ -304,12 +340,24 @@ def plan(k: Kernel, fused: bool = True):
         if p is not None:
             return p
     if any(o.axes != axes0 for o in k.outputs[1:]):
+        p = _plan_rowsums(k, fused)
+        if p is not None:
+            return p
+        p = _plan_rowfold(k, fused)
+        if p is not None:
+            return p
         return _plan_tile_rows(k)
     reds = k.reduces()
     if not reds:
         lane = axes0[-1] if axes0 else None
-        return TilePlan(axes0, lane, tuple(a for a in axes0 if a != lane), [], None,
-                        transposed=_transposed_read(k, lane))
+        rows = tuple(a for a in axes0 if a != lane)
+        chan = _cl_channel_row(k, lane, rows)
+        if chan is not None:
+            # rows walked with the channel fastest: a block of BR rows reads BR consecutive
+            # channels of the [N, H, W, C] buffer, one contiguous run per lane (ir.Buffer.cl)
+            return TilePlan(axes0, lane, tuple(a for a in rows if a != chan) + (chan,), [], None,
+                            transposed=True)
+        return TilePlan(axes0, lane, rows, [], None, transposed=_transposed_read(k, lane))
     errors = []
     for fn in (_plan_attention, _plan_contraction, _plan_tile):
         try:
@@ -326,6 +374,139 @@ def plan(k: Kernel, fused: bool = True):
         except Unschedulable as e:
             errors.append(f"{fn.__name__[5:]}: {e}")
     raise Unschedulable("; ".join(errors))
+
+
+def rowsums_on() -> bool:
+    """TRUESTAR_ROWSUMS (default on): a contraction kernel may also store row sums of its left
+    factor over K (ContractionPlan.rsums). 0 plans such a kernel as before (as a row reduction,
+    which refuses it), so the lowering keeps each sum in a kernel of its own."""
+    return os.environ.get("TRUESTAR_ROWSUMS", "1").strip().lower() not in ("0", "off", "false", "no")
+
+
+RSUM_LANES = 16   # columns of the block of ones a row sum is dotted with (the narrowest tl.dot block)
+
+
+def _plan_rowsums(k: Kernel, fused: bool = True) -> Optional[ContractionPlan]:
+    """The plan of a contraction kernel that also stores row sums of its left factor, or None.
+
+    The outputs over the kernel's full axes make one contraction plan, as they would alone
+    (_plan_contraction), with no twins, row statistics, folded or batch axes. Every other output is
+    over the product's rows alone (then unit axes) and is exactly one sum over an axis of K's size
+    whose body is the left factor with that axis read as K. Such a sum is computed as the dot
+    product of the left factor's blocks with a block of ones: the same tensor core steps over K, in
+    the same order, as the product's own chain, so neither the K block (KBLOCK_GRID) nor the output
+    tile moves its bits, and its value is that of a contraction with a ones column (a sum of the
+    left factor's terms in fixed order, accumulated in float32). It runs in programs of its own,
+    one per row block, launched after the product's tiles (gen_contraction, prepare)."""
+    if not rowsums_on():
+        return None
+    axes0 = k.outputs[0].axes
+    if len(axes0) != 2:
+        return None
+    main = [o for o in k.outputs if o.axes == axes0]
+    rows = [o for o in k.outputs if o.axes != axes0]
+    try:
+        sub = ir.kernel(k.name, main)
+        reds = sub.reduces()
+        if not reds:
+            return None
+        p = _plan_contraction(sub, reds, fused)
+    except (Unschedulable, ir.IRError):
+        return None
+    if p.kind != "contraction" or p.twins or p.pre or p.fold or p.batch or p.m != axes0[0]             or getattr(p, "f64", False) or _dot_dtype(p.a, p.b) not in ("float16", "bfloat16"):
+        return None
+    sums = []
+    for o in rows:
+        if o.axes[:1] != (p.m,) or any(a.size != 1 for a in o.axes[1:]):
+            return None
+        tops = ir.top_reduces(o.expr)
+        if len(tops) != 1 or o.expr != tops[0]:
+            return None
+        r = tops[0]
+        if r.op != "sum" or r.axis.size != p.k.size or ir.contains_reduce(r.body):
+            return None
+        if ir.substitute(r.body, {r.axis: p.k}) != p.a or free_axes(r) != frozenset({p.m}):
+            return None
+        sums.append((o.name, r))
+    if not sums:
+        return None
+    p.rsums = tuple(sums)
+    return p
+
+
+def rowfold_on() -> bool:
+    """TRUESTAR_ROWFOLD (default on): a contraction kernel may also store row reductions over N of
+    its epilogue values (ContractionPlan.rfold). 0 plans such a kernel as before (as a row
+    reduction, which refuses it), so the lowering keeps each row reduction in a kernel of its own."""
+    return os.environ.get("TRUESTAR_ROWFOLD", "1").strip().lower() not in ("0", "off", "false", "no")
+
+
+RFOLD_CHUNK = 16   # columns one chunk value of a folded row reduction covers (the smallest BN)
+RFOLD_NEUTRAL = {"sum": "0.0", "max": "float('-inf')"}
+
+
+def _plan_rowfold(k: Kernel, fused: bool = True) -> Optional[ContractionPlan]:
+    """The plan of a contraction kernel that also stores row reductions over N of its epilogue
+    values, or None.
+
+    The outputs over the kernel's full two axes make a plan on their own (``plan`` of them alone:
+    a contraction with no batch, folded axes, twins or row statistics, N a multiple of
+    RFOLD_CHUNK). Every other output is over the product's rows alone (then unit axes) and holds
+    exactly one reduction, a sum or a max over an axis of N's size whose body, read with that axis
+    as N, is an expression of the rows, N and the product itself (no other reduction). In the
+    epilogue each tile reduces the body over each aligned group of RFOLD_CHUNK columns by a fixed
+    pairwise tree (adjacent columns first: the order never depends on BN, BM, warps or stages) and
+    stores the chunk values to the float32 workspace [outputs, rows, N / RFOLD_CHUNK]; the second
+    kernel ``kern_rowfold`` reduces a row's chunk values from the neutral value in the order
+    0, 1, 2, ... and applies the rest of the output's expression. The values are those of the
+    reduction in that fixed order: a bits change against the row kernel of its own, checked
+    against float64 with the output's own bound. One program along K (SPLIT_K 1)."""
+    if not rowfold_on():
+        return None
+    rank = max(len(o.axes) for o in k.outputs)
+    if rank != 2:
+        return None
+    axes0 = next(o.axes for o in k.outputs if len(o.axes) == rank)
+
+    def folded(o) -> bool:
+        """A row output reducing over N an expression that holds the product (another row output, a
+        row sum of the left factor, has no reduction inside its own)."""
+        t = ir.top_reduces(o.expr)
+        return o.axes != axes0 and len(t) == 1 and t[0].axis.size == axes0[1].size and ir.contains_reduce(t[0].body)
+
+    rows = [o for o in k.outputs if folded(o)]
+    rest = [o for o in k.outputs if not folded(o)]
+    if not rows or not any(o.axes == axes0 for o in rest):
+        return None
+    try:
+        p = plan(ir.kernel(k.name, rest), fused)
+    except (Unschedulable, ir.IRError):
+        return None
+    if getattr(p, "kind", None) != "contraction" or p.twins or p.pre or p.fold or p.batch or p.kchunk \
+            or getattr(p, "f64", False) or p.m != axes0[0] or p.n != axes0[1] \
+            or not isinstance(p.n.size, int) or p.n.size % RFOLD_CHUNK or p.n.size < RFOLD_CHUNK:
+        return None
+    known = {p.red} | {r for r, _ in getattr(p, "rsums", ())}
+    folds = []
+    for o in rows:
+        if o.axes[:1] != (p.m,) or any(a.size != 1 for a in o.axes[1:]):
+            return None
+        tops = ir.top_reduces(o.expr)
+        if len(tops) != 1:
+            return None
+        r = tops[0]
+        if r.op not in RFOLD_NEUTRAL or r.axis.size != p.n.size:
+            return None
+        body = ir.substitute(r.body, {r.axis: p.n})
+        if not free_axes(body) <= {p.m, p.n} or any(x not in known for x in ir.top_reduces(body)):
+            return None
+        if not free_axes(ir.substitute_reduces(o.expr, lambda x: ir.const(0.0) if x == r else x)) <= {p.m}:
+            return None
+        folds.append((o.name, r, body))
+    if not folds:
+        return None
+    p.rfold = tuple(folds)
+    return p
 
 
 def _plan_tile_rows(k: Kernel) -> TilePlan:
@@ -447,6 +628,12 @@ def _plan_tile(k: Kernel, reds: List[Reduce]) -> TilePlan:
     for lane in cands + [None]:
         if all(lane not in free_axes(r) for r in reds):
             rows = tuple(a for a in axes if a != lane)
+            if lane is not None and not rows:
+                # the output's one axis on the lanes and no row axis: the reductions give a [BR, 1]
+                # value, so the stored block is [BR, BC] while its addresses, with no row term, are
+                # [1, BC], which Triton refuses (ViT-B/16's step, a kernel over unit axes:
+                # DONE_05_ATTNBWD197.md). Such a kernel never compiled; it takes the row plan
+                continue
             return TilePlan(axes, lane, rows, reds, rsize)
     raise Unschedulable("no axis assignment fits")  # unreachable: lane None always fits
 
@@ -2234,9 +2421,84 @@ def _epilogue(em: Emitter, k: Kernel, p: ContractionPlan, base):
     for t, (r, _) in enumerate(p.twins):
         em.values[r] = f"acc{t + 1}"
     ce = Ctx({**base, p.m: (_mrow(p), "mm"), p.n: ("rn[None, :]", "mn")}, {})
-    vals = [em.ex(o.expr, ce) for o in k.outputs]
-    for o, val in zip(k.outputs, vals):
+    rnames = {name for name, _ in getattr(p, "rsums", ())} | {name for name, _, _ in getattr(p, "rfold", ())}
+    outs = [o for o in k.outputs if o.name not in rnames]
+    vals = [em.ex(o.expr, ce) for o in outs]
+    folds = [em.ex(body, ce) for _, _, body in getattr(p, "rfold", ())]
+    for o, val in zip(outs, vals):
         _store(em, o, ce, val, "(BM, BN)", "mm & mn", full={p.m, p.n} <= free_axes(o.expr))
+    for t, ((_, r, _), v) in enumerate(zip(getattr(p, "rfold", ()), folds)):
+        _rowfold_chunks(em, p, t, r.op, v)
+
+
+def _rowfold_ws(em: Emitter, p: ContractionPlan, t: int, rows: str, chunk: str) -> str:
+    """Offset of chunk values in the row fold workspace, laid out [outputs, M, N / RFOLD_CHUNK]."""
+    M = _rows_code(em, p)
+    return f"(({t}) * ({M}) + {rows}) * {p.n.size // RFOLD_CHUNK} + {chunk}"
+
+
+def _rowfold_chunks(em: Emitter, p: ContractionPlan, t: int, op: str, v: str) -> None:
+    """Reduce a (BM, BN) block over each aligned group of RFOLD_CHUNK columns by the pairwise tree
+    (adjacent columns first) and store the (BM, BN / RFOLD_CHUNK) chunk values."""
+    x = em.var(f"tl.where(mm & mn, ({v}).to(tl.float32), {RFOLD_NEUTRAL[op]})", "rf")
+    width = "BN"
+    c = RFOLD_CHUNK
+    while c > 1:
+        width = f"({width}) // 2"
+        lo, hi = em.fresh("rfl"), em.fresh("rfh")
+        em.line(f"{lo}, {hi} = tl.split(tl.reshape({x}, (BM, {width}, 2)))")
+        x = em.var(f"{lo} + {hi}" if op == "sum" else f"tl.maximum({lo}, {hi})", "rf")
+        c //= 2
+    q = em.var(f"pn * (BN // {RFOLD_CHUNK}) + tl.arange(0, BN // {RFOLD_CHUNK})", "rq")
+    em.line(f"tl.store(p_ws + {_rowfold_ws(em, p, t, 'rm[:, None]', q + '[None, :]')}, {x}, "
+            f"mask=mm & ({q}[None, :] < {p.n.size // RFOLD_CHUNK}))")
+
+
+def gen_rowfold(k: Kernel, p: ContractionPlan, opts, fuse: bool = False) -> str:
+    """``kern_rowfold``: one program per BM rows reduces each folded row output's chunk values from
+    the neutral value in the order 0, 1, 2, ... and stores the output (ContractionPlan.rfold)."""
+    em = Emitter(k, opts)
+    sig = _signature(k, bool(em.checks)) + (["tk_addr"] if fuse else []) + [
+        "p_ws", "BM: tl.constexpr", "BN: tl.constexpr", "GROUP: tl.constexpr", "SPLIT_K: tl.constexpr"]
+    head = [_jit_line(sig), f"def kern_rowfold({', '.join(sig)}):"]
+    M = _rows_code(em, p)
+    em.line("pid = tl.program_id(0)")
+    em.line("rm = pid * BM + tl.arange(0, BM)")
+    em.line(f"mm = rm[:, None] < {M}")
+    byname = {o.name: o for o in k.outputs}
+    for t, (name, r, _) in enumerate(p.rfold):
+        acc = em.fresh("ra")
+        em.line(f"{acc} = tl.full((BM, 1), {RFOLD_NEUTRAL[r.op]}, tl.float32)")
+        em.line(f"for q in range(0, {p.n.size // RFOLD_CHUNK}):")
+        em.push()
+        ld = f"tl.load(p_ws + {_rowfold_ws(em, p, t, 'rm[:, None]', 'q')}, mask=mm, other={RFOLD_NEUTRAL[r.op]})"
+        em.line(f"{acc} = {acc} + {ld}" if r.op == "sum" else f"{acc} = tl.maximum({acc}, {ld})")
+        em.pop()
+        em.values[r] = acc
+        o = byname[name]
+        ctx = Ctx({p.m: ("rm[:, None]", "mm"), **{a: ("0", None) for a in o.axes[1:]}}, {})
+        _store(em, o, ctx, em.ex(o.expr, ctx), "(BM, 1)", "mm", full=True)
+    return "\n".join(head + em.lines)
+
+
+def _rsum_names(p) -> List[str]:
+    """The accumulators of a contraction's row sums (ContractionPlan.rsums), one per sum."""
+    return [f"accr{t}" for t in range(len(getattr(p, "rsums", ())))]
+
+
+def _rsum_epilogue(em: Emitter, k: Kernel, p: ContractionPlan, base) -> None:
+    """The row sum outputs, stored by the row sum programs: each sum is column 0 of the
+    accumulator of the left factor's product with ones (every column holds the same chain)."""
+    if not getattr(p, "rsums", ()):
+        return
+    byname = {o.name: o for o in k.outputs}
+    em.line(f"rcol = tl.arange(0, {RSUM_LANES})[None, :] == 0")
+    for (name, r), accr in zip(p.rsums, _rsum_names(p)):
+        v = em.var(f"tl.sum(tl.where(rcol, {accr}, 0.0), axis=1, keep_dims=True)", "rs")
+        em.values[r] = v
+        o = byname[name]
+        ctx = Ctx({**base, p.m: (_mrow(p), "mm"), **{a: ("0", None) for a in o.axes[1:]}}, {})
+        _store(em, o, ctx, em.ex(o.expr, ctx), "(BM, 1)", "mm", full=True)
 
 
 def gen_contraction(k: Kernel, p: ContractionPlan, opts) -> str:
@@ -2263,116 +2525,163 @@ def gen_contraction(k: Kernel, p: ContractionPlan, opts) -> str:
     dt = "float64" if getattr(p, "f64", False) else _dot_dtype(p.a, p.b)
     # one accumulator per sum over K: "acc", then "acc1", ... for the twins
     _emit_row_stats(em, p, base)
-    accs = ["acc"] + [f"acc{t + 1}" for t in range(len(p.twins))]
-    tots = ["tot"] + [f"tot{t + 1}" for t in range(len(p.twins))]
+    accs0 = ["acc"] + [f"acc{t + 1}" for t in range(len(p.twins))]
+    tots0 = ["tot"] + [f"tot{t + 1}" for t in range(len(p.twins))]
     rights = [p.b] + [b for _, b in p.twins]
-    for acc in accs:
-        em.line(f"{acc} = {_acc_zero(opts, dt)}")
+    raccs = _rsum_names(p)
+    rzero = f"tl.zeros((BM, {RSUM_LANES}), tl.float32) + pid.to(tl.float32) * 0.0"
+    if raccs and (dt not in ("float16", "bfloat16") or _exact_tc(dt, opts)):
+        raise Unschedulable("row sums of a contraction run on half precision tensor core chains only")
 
-    def step(masked: bool):
-        """One BK slab of the contraction. Without a K mask the loads stay vectorized along K:
-        the mask's constancy along K is one element when K is a runtime size."""
-        em.line("rk = k0 + tl.arange(0, BK)")
-        ka = kb = None
-        if masked:
-            em.line("mka = rk[None, :] < k_hi")
-            em.line("mkb = rk[:, None] < k_hi")
-            ka, kb = "mka", "mkb"
-        ca = Ctx({**base, p.m: (_mrow(p), "mm"), p.k: ("rk[None, :]", ka)}, {})
-        cb = Ctx({**base, p.k: ("rk[:, None]", kb), p.n: ("rn[None, :]", "mn")}, {})
-        a = em.operand(p.a, ca, dt, ka)
-        a = em.full(a, p.a, (p.m, p.k), "(BM, BK)", _TL[dt])
-        for acc, right in zip(accs, rights):
-            b = em.operand(right, cb, dt, kb)
-            b = em.full(b, right, (p.k, p.n), "(BK, BN)", _TL[dt])
-            if _exact_tc(dt, opts):   # fixed K order: block results added one by one
-                em.line(f"{acc} = {acc} + {_exact_dot(a, b, 'BK', dt)}")
-            else:
-                em.line(f"{acc} = tl.dot({a}, {b}, {acc}{_precision_arg(dt, opts)})")
-
-    def k_loop():
-        # KTAIL (launch config): whole BK slabs without a K mask, then at most one masked tail
-        # slab. Faster for most tiles; 128 x 128 half precision tiles measured faster with one
-        # masked loop, so it is a switch the tuner tries.
-        em.line("if KTAIL:")
-        em.push()
-        em.line("k_full = k_lo + ((k_hi - k_lo) // BK) * BK")
-        em.line("for k0 in range(k_lo, k_full, BK):")
-        em.push()
-        step(False)
-        em.pop()
-        em.line("if k_full < k_hi:")
-        em.push()
-        em.line("k0 = k_full")
-        step(True)
-        em.pop()
-        em.pop()
-        em.line("else:")
-        em.push()
-        em.line("for k0 in range(k_lo, k_hi, BK):")
-        em.push()
-        step(True)
-        em.pop()
-        em.pop()
-
-    if p.kchunk:
-        # deterministic K split (det_k_chunk): chunk c sums [c * KCH, (c + 1) * KCH) from zero; a
-        # program runs a contiguous range of chunks and either adds their sums in order itself
-        # (SPLIT_K == 1) or stores each to the chunk's own workspace slot
-        nch = -(-p.k.size // p.kchunk)
-        for tot, acc in zip(tots, accs):
-            em.line(f"{tot} = {acc}")
-        em.line("if SPLIT_K == 1:")
-        em.push()
-        em.line("c_lo = 0")
-        em.line(f"c_hi = {nch}")
-        em.pop()
-        em.line("else:")
-        em.push()
-        em.line(f"c_per = tl.cdiv({nch}, SPLIT_K)")
-        em.line("c_lo = tl.program_id(2) * c_per")
-        em.line(f"c_hi = tl.minimum({nch}, c_lo + c_per)")
-        em.pop()
-        em.line("for c in range(c_lo, c_hi):")
-        em.push()
-        em.line(f"k_lo = tl.multiple_of(c * {p.kchunk}, {p.kchunk})")
-        em.line(f"k_hi = tl.minimum({K}, k_lo + {p.kchunk})")
+    def walk(main: bool, rs: bool):
+        """The K walk: the accumulators from zero, then every slab; main: the product's
+        accumulators, rs: the row sums."""
+        accs = accs0 if main else []
+        tots = tots0 if main else []
+        racc = raccs if rs else []
+        rtot = [f"totr{t}" for t in range(len(racc))]
         for acc in accs:
             em.line(f"{acc} = {_acc_zero(opts, dt)}")
-        k_loop()
-        em.line("if SPLIT_K == 1:")
+        for accr in racc:
+            em.line(f"{accr} = {rzero}")
+
+        def step(masked: bool):
+            """One BK slab of the contraction. Without a K mask the loads stay vectorized along K:
+            the mask's constancy along K is one element when K is a runtime size."""
+            em.line("rk = k0 + tl.arange(0, BK)")
+            ka = kb = None
+            if masked:
+                em.line("mka = rk[None, :] < k_hi")
+                em.line("mkb = rk[:, None] < k_hi")
+                ka, kb = "mka", "mkb"
+            ca = Ctx({**base, p.m: (_mrow(p), "mm"), p.k: ("rk[None, :]", ka)}, {})
+            cb = Ctx({**base, p.k: ("rk[:, None]", kb), p.n: ("rn[None, :]", "mn")}, {})
+            a = em.operand(p.a, ca, dt, ka)
+            a = em.full(a, p.a, (p.m, p.k), "(BM, BK)", _TL[dt])
+            for acc, right in zip(accs, rights):
+                b = em.operand(right, cb, dt, kb)
+                b = em.full(b, right, (p.k, p.n), "(BK, BN)", _TL[dt])
+                if _exact_tc(dt, opts):   # fixed K order: block results added one by one
+                    em.line(f"{acc} = {acc} + {_exact_dot(a, b, 'BK', dt)}")
+                else:
+                    em.line(f"{acc} = tl.dot({a}, {b}, {acc}{_precision_arg(dt, opts)})")
+            if racc:
+                # a masked tail slab: the left factor is zero outside K, so the ones need no mask
+                ones = em.var(f"tl.full((BK, {RSUM_LANES}), 1.0, {_TL[dt]})", "one")
+                for accr in racc:
+                    em.line(f"{accr} = tl.dot({a}, {ones}, {accr}{_precision_arg(dt, opts)})")
+
+        def k_loop():
+            # KTAIL (launch config): whole BK slabs without a K mask, then at most one masked tail
+            # slab. Faster for most tiles; 128 x 128 half precision tiles measured faster with one
+            # masked loop, so it is a switch the tuner tries.
+            em.line("if KTAIL:")
+            em.push()
+            em.line("k_full = k_lo + ((k_hi - k_lo) // BK) * BK")
+            em.line("for k0 in range(k_lo, k_full, BK):")
+            em.push()
+            step(False)
+            em.pop()
+            em.line("if k_full < k_hi:")
+            em.push()
+            em.line("k0 = k_full")
+            step(True)
+            em.pop()
+            em.pop()
+            em.line("else:")
+            em.push()
+            em.line("for k0 in range(k_lo, k_hi, BK):")
+            em.push()
+            step(True)
+            em.pop()
+            em.pop()
+
+        if p.kchunk:
+            # deterministic K split (det_k_chunk): chunk c sums [c * KCH, (c + 1) * KCH) from zero; a
+            # program runs a contiguous range of chunks and either adds their sums in order itself
+            # (SPLIT_K == 1) or stores each to the chunk's own workspace slot
+            nch = -(-p.k.size // p.kchunk)
+            for tot, acc in zip(tots + rtot, accs + racc):
+                em.line(f"{tot} = {acc}")
+            em.line("if SPLIT_K == 1:")
+            em.push()
+            em.line("c_lo = 0")
+            em.line(f"c_hi = {nch}")
+            em.pop()
+            em.line("else:")
+            em.push()
+            em.line(f"c_per = tl.cdiv({nch}, SPLIT_K)")
+            em.line("c_lo = tl.program_id(2) * c_per")
+            em.line(f"c_hi = tl.minimum({nch}, c_lo + c_per)")
+            em.pop()
+            em.line("for c in range(c_lo, c_hi):")
+            em.push()
+            em.line(f"k_lo = tl.multiple_of(c * {p.kchunk}, {p.kchunk})")
+            em.line(f"k_hi = tl.minimum({K}, k_lo + {p.kchunk})")
+            for acc in accs:
+                em.line(f"{acc} = {_acc_zero(opts, dt)}")
+            for accr in racc:
+                em.line(f"{accr} = {rzero}")
+            k_loop()
+            em.line("if SPLIT_K == 1:")
+            em.push()
+            for tot, acc in zip(tots + rtot, accs + racc):
+                em.line(f"{tot} = {tot} + {acc}")
+            em.pop()
+            em.line("else:")
+            em.push()
+            for t, acc in enumerate(accs):
+                em.line(f"tl.store(p_ws + {_ws_offset(em, p, 'c', t)}, {acc}, mask=mm & mn)")
+            if not accs:
+                em.line("pass")
+            em.pop()
+            em.pop()
+            for tot, acc in zip(tots + rtot, accs + racc):
+                em.line(f"{acc} = {tot}")
+        else:
+            # The K range of this program. SPLIT_K == 1 keeps every bound a plain size, so Triton
+            # still sees the loop start as 0 and the slab offsets as multiples of BK.
+            em.line("if SPLIT_K == 1:")
+            em.push()
+            em.line("k_lo = 0")
+            em.line(f"k_hi = {K}")
+            em.pop()
+            em.line("else:")
+            em.push()
+            em.line(f"k_chunk = tl.cdiv(tl.cdiv({K}, SPLIT_K), BK) * BK")
+            em.line("k_lo = tl.multiple_of(tl.program_id(2) * k_chunk, BK)")
+            em.line(f"k_hi = tl.minimum({K}, k_lo + k_chunk)")
+            em.pop()
+            k_loop()
+
+    if raccs:
+        # the row sums in programs of their own, one per row block after the product's tiles
+        # (prepare launches num_m more): each walks K over the left factor alone
+        M = _rows_code(em, p)
+        em.line("if pid >= num_m * num_n:")
         em.push()
-        for tot, acc in zip(tots, accs):
-            em.line(f"{tot} = {tot} + {acc}")
+        em.line("pm = pid - num_m * num_n")
+        em.line("rm = pm * BM + tl.arange(0, BM)")
+        em.line(f"mm = rm[:, None] < {M}")
+        walk(False, True)
+        _rsum_epilogue(em, k, p, base)
         em.pop()
         em.line("else:")
         em.push()
-        for t, acc in enumerate(accs):
-            em.line(f"tl.store(p_ws + {_ws_offset(em, p, 'c', t)}, {acc}, mask=mm & mn)")
+        walk(True, False)
+        em.line("if SPLIT_K == 1:")
+        em.push()
+        _epilogue(em, k, p, base)
         em.pop()
         em.pop()
-        for tot, acc in zip(tots, accs):
-            em.line(f"{acc} = {tot}")
     else:
-        # The K range of this program. SPLIT_K == 1 keeps every bound a plain size, so Triton
-        # still sees the loop start as 0 and the slab offsets as multiples of BK.
+        walk(True, False)
+    if not raccs:
         em.line("if SPLIT_K == 1:")
         em.push()
-        em.line("k_lo = 0")
-        em.line(f"k_hi = {K}")
+        _epilogue(em, k, p, base)
         em.pop()
-        em.line("else:")
-        em.push()
-        em.line(f"k_chunk = tl.cdiv(tl.cdiv({K}, SPLIT_K), BK) * BK")
-        em.line("k_lo = tl.multiple_of(tl.program_id(2) * k_chunk, BK)")
-        em.line(f"k_hi = tl.minimum({K}, k_lo + k_chunk)")
-        em.pop()
-        k_loop()
-    em.line("if SPLIT_K == 1:")
-    em.push()
-    _epilogue(em, k, p, base)
-    em.pop()
-    if not p.kchunk:
+    if not p.kchunk and not raccs:     # (row sums run one program along K: SPLIT_K is 1)
         em.line("else:")
         em.push()
         em.line(f"tl.store(p_ws + {_ws_offset(em, p, 'tl.program_id(2)')}, acc, mask=mm & mn)")
@@ -2400,6 +2709,8 @@ def gen_contraction(k: Kernel, p: ContractionPlan, opts) -> str:
         em.pop()
         em.pop()
     main = "\n".join(head + em.lines)
+    if getattr(p, "rfold", ()):
+        main = main + "\n\n\n" + gen_rowfold(k, p, opts, fuse)
     if p.twins and not p.kchunk:     # twins split only along deterministic K chunks (check_config)
         return main
 
@@ -3772,6 +4083,9 @@ def _bucket_config(p, env: Dict[str, int]) -> Optional[Dict]:
     if getattr(p, "fold", False):   # one tile whatever the rows (FOLDED_TILE)
         bm, bn, warps, stages = FOLDED_TILE[_contraction_class(p)]
         split = _decode_split(p, env, bm, bn)
+        dec = _decode_tile(p, env)
+        if dec is not None:
+            bm, bn, warps, stages, split = dec
         return _fit_walk(p, dict(_cfg(bm, bn, walk["BK"], warps, stages, ktail=walk["KTAIL"], split=split)))
     M = _msize(p, env)
     b = m_bucket(M)
@@ -3812,6 +4126,32 @@ def _bucket_config(p, env: Dict[str, int]) -> Optional[Dict]:
 # follow K alone), so the split may follow the rows and the SM count.
 DECODE_SPLIT_ROWS = 16
 DECODE_SPLIT_PER_SM = 2
+
+
+# Folded half precision decode rows (up to DECODE_SPLIT_ROWS) take a narrower tile than FOLDED_TILE:
+# 16 x 16 with two warps and three stages, one program per tile once the tiles alone give
+# DECODE_TILE_FILL programs per SM, else the K chunk split of `_decode_split`. BN, warps, stages and
+# the K chunk programs are order free (the K walk and the chunks follow K alone), so the bits are
+# FOLDED_TILE's. Measured 2026-12-09 on an L40S (142 SMs, clocks 1500 MHz, scripts/bench_decode_gap.py
+# decode block, graphed, bf16): batch 8 at 4096 keys 271.5 to 261.4 us, batch 1 at 16384 keys
+# 220.9 to 214.8 us; every block output equal bit for bit to FOLDED_TILE's. DECODE_TILE None
+# restores FOLDED_TILE (to time against).
+DECODE_TILE = (16, 16, 2, 3)      # BM, BN, warps, stages
+DECODE_TILE_FILL = 0.5
+
+
+def _decode_tile(p, env: Dict[str, int]) -> Optional[Tuple]:
+    """(BM, BN, warps, stages, split) of a folded half precision decode row contraction, or None."""
+    if DECODE_TILE is None or not getattr(p, "fold", False) or _contraction_class(p) != "half" \
+            or not getattr(p, "kchunk", 0):
+        return None
+    M = _msize(p, env)
+    if M > DECODE_SPLIT_ROWS:
+        return None
+    bm, bn, warps, stages = DECODE_TILE
+    tiles = _programs(M, _sz(p.n.size, env), bm, bn) * _prod(p.batch, env)
+    split = 1 if tiles >= DECODE_TILE_FILL * device_limits()[0] else _decode_split(p, env, bm, bn)
+    return bm, bn, warps, stages, split
 
 
 def _decode_split(p, env: Dict[str, int], bm: int, bn: int) -> int:
@@ -4198,7 +4538,10 @@ def portable_pin(p, cfg: Dict) -> Dict:
 
 def default_config(p, env: Dict[str, int]) -> Dict:
     """The fixed heuristic config (used when tuning is off or not worth it)."""
-    return portable_pin(p, _default_config(p, env))
+    c = portable_pin(p, _default_config(p, env))
+    if (getattr(p, "rsums", ()) or getattr(p, "rfold", ())) and c.get("SPLIT_K", 1) != 1:
+        c = dict(c, SPLIT_K=1)      # row sums and folded row reductions run one program along K (check_config)
+    return c
 
 
 def _default_config(p, env: Dict[str, int]) -> Dict:
@@ -4663,6 +5006,8 @@ def _candidates(p, env: Dict[str, int]) -> List[Dict]:
                     out.append(_cfg(bm, bn, bk, w, 3, split=sk))
         if cls == "half":
             out.append(_cfg(128, 128, 64, 4, 3, ktail=False))
+        if getattr(p, "rsums", ()):     # row sums run one program along K (check_config)
+            out = [c for c in out if c["SPLIT_K"] == 1]
         out = [out[0]] + [_fit_shared(p, c) for c in out[1:]]
     else:
         bd, bcs = _att_dims(p, env)
@@ -4787,8 +5132,12 @@ def check_config(p, env: Dict[str, int], cfg) -> Optional[str]:
             return "tl.dot blocks must be at least 16"
         if cfg["SPLIT_K"] > MAX_SPLIT_K:
             return f"SPLIT_K above {MAX_SPLIT_K}"
+        if getattr(p, "rfold", ()) and (cfg["SPLIT_K"] != 1 or cfg["BN"] % RFOLD_CHUNK):
+            return "folded row reductions run one program along K with whole chunks of columns per tile"
         if cfg["SPLIT_K"] > 1 and getattr(p, "f64", False):
             return "a float64 contraction runs one program along K (the split K workspace is float32)"
+        if cfg["SPLIT_K"] > 1 and getattr(p, "rsums", ()):
+            return "a contraction with row sums runs one program along K"
         if cfg["SPLIT_K"] > 1 and getattr(p, "twins", ()) and not getattr(p, "kchunk", 0):
             return "a twin contraction splits K only along deterministic K chunks"
         if cfg["SPLIT_K"] > 1 and getattr(p, "deterministic", False):
@@ -4877,15 +5226,17 @@ def kv_tickets(p, env: Dict[str, int], cfg: Dict) -> int:
 # program of each output tile to store its partials adds every slot in the fixed order and runs the
 # epilogue, so kern_splitk is not launched and the bits are the same. Measured 2026-12-06 on an L40S
 # (scripts/bench_decode_gap.py decode block, graphed): the six split K launches of a Llama style
-# block cost 1.6 to 2.2 us each plus a launch gap. TRUESTAR_SPLITK_MERGE=0 keeps two launches.
+# block cost 1.6 to 2.2 us each plus a launch gap. SPLITK_MERGE = False keeps two launches
+# (a measurement hook, not an environment switch since 2026-12-09: tests and benchmarks set it).
+SPLITK_MERGE = True
 SPLITK_TICKETS = 1 << 18      # int32 tickets per device (1 MiB), one per output tile and batch entry
 _KTICKETS: Dict = {}          # CUDA device index -> [int32 tensor of SPLITK_TICKETS zeros, next free, regions]
 
 
 def splitk_merge_on() -> bool:
-    """Whether a split K contraction merges its partial sums in the main kernel (TRUESTAR_SPLITK_MERGE,
-    default 1; 0 keeps the separate merge kernel)."""
-    return os.environ.get("TRUESTAR_SPLITK_MERGE", "1").strip() != "0"
+    """Whether a split K contraction merges its partial sums in the main kernel (``SPLITK_MERGE``,
+    default True; False keeps the separate merge kernel)."""
+    return SPLITK_MERGE
 
 
 def splitk_tickets(p, env: Dict[str, int], cfg: Dict, need: int) -> int:
@@ -4911,6 +5262,7 @@ def splitk_tickets(p, env: Dict[str, int], cfg: Dict, need: int) -> int:
             if torch.cuda.is_current_stream_capturing():
                 return 0
             ent = _KTICKETS[dev] = [torch.zeros(SPLITK_TICKETS, dtype=torch.int32, device=f"cuda:{dev}"), 0, {}]
+            _resident.register(ent[0])   # Truestar's own: the OOM report groups it
         key = (id(p), need)
         off = ent[2].get(key)
         if off is None:
@@ -4924,6 +5276,8 @@ def splitk_tickets(p, env: Dict[str, int], cfg: Dict, need: int) -> int:
 def launch_workspace_elems(p, env: Dict[str, int], cfg: Dict) -> int:
     """float32 workspace a launch needs: split K partials, split KV partials, or 0."""
     if p.kind == "contraction":
+        if getattr(p, "rfold", ()):          # one program along K: the workspace holds chunk values
+            return len(p.rfold) * _msize(p, env) * (_sz(p.n.size, env) // RFOLD_CHUNK)
         return k_slots(p, env, cfg) * workspace_elems(p, env)
     if p.kind == "attention":
         return kv_workspace_elems(p, env, cfg)
@@ -4976,6 +5330,9 @@ def _split_k_epilogue(module, p, env: Dict[str, int], cfg: Dict):
         meta = dict(BM=cfg["BM"], BD=bdc, BDW=bd, LPT=cfg["LPT"], KV_CHUNK=cfg["KV_CHUNK"],
                     KV_LEAF=kv_leaf(p, env, cfg), num_warps=4)
         return module.kern_splitkv, ((nb, nm, bd // bdc) if cfg["LPT"] else (nm, nb, bd // bdc)), meta
+    if p.kind == "contraction" and getattr(p, "rfold", ()):
+        meta = dict(BM=cfg["BM"], BN=cfg["BN"], GROUP=cfg["GROUP"], SPLIT_K=1, num_warps=4)
+        return module.kern_rowfold, (_cdiv(_msize(p, env), cfg["BM"]), 1), meta
     if p.kind != "contraction" or cfg.get("SPLIT_K", 1) == 1:
         return None
     import triton
@@ -5275,6 +5632,8 @@ def _prepare(module, k: Kernel, p, env: Dict[str, int], config: Optional[Dict] =
         M, N = _msize(p, env), sz(p.n.size)
         nb = _prod(p.batch, env)
         tiles = _cdiv(M, cfg["BM"]) * _cdiv(N, cfg["BN"])
+        if getattr(p, "rsums", ()):     # the row sum programs (gen_contraction)
+            tiles += _cdiv(M, cfg["BM"])
         split = cfg["SPLIT_K"]
         if getattr(p, "kchunk", 0) and getattr(p, "fuse_splitk", False):     # the kernel takes tk_addr and FUSE
             tk = splitk_tickets(p, env, cfg, tiles * nb) if tickets else 0

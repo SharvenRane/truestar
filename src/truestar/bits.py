@@ -7,7 +7,8 @@
 
 The gate. `record` runs the model file (the `truestar check` contract) and stores the sha256 of
 every output; with `--dump` it also saves the outputs and every module's output in execution order
-to a .pt file next to it. `check` reruns and compares bit for bit. A changed fingerprint fails the
+to a .safetensors file next to it (a .pt pickle before 0.5; `check --allow-pickle` reads such an old
+dump, docs/SAFE_LOADING.md). `check` reruns and compares bit for bit. A changed fingerprint fails the
 gate unless the acknowledgement file (default BITS_ACK.txt next to BITS.json) holds a line with the
 new fingerprint, so a pull request that changes numerics must say so in a reviewed file. With a
 dump on record, the check names the first module whose output changed (`truestar firstdiff`).
@@ -57,18 +58,19 @@ def _sha_tensors(ts) -> str:
     return h.hexdigest()
 
 
-def dump_sha(path: str) -> str:
+def dump_sha(path: str, *, allow_pickle: bool = False) -> str:
     """sha256 over every tensor of a dump file (names and bits, in file order).
 
     Args:
         path: a dump file readable by truestar.firstdiff.load_dump.
+        allow_pickle: keyword, see truestar.firstdiff.load_dump; default False.
 
     Returns:
         A hex digest.
     """
     from .firstdiff import load_dump
 
-    d = load_dump(path)
+    d = load_dump(path, allow_pickle=allow_pickle)
     h = hashlib.sha256()
     for k, v in d.items():
         h.update(k.encode())
@@ -143,7 +145,7 @@ def _run_model(model_file: str, device: str, engine: str, dump: bool):
 
 def record_bits(model_file: str, out: str, device: str = "cpu", engine: str = "truestar",
                 dump: bool = False) -> Dict[str, Any]:
-    """Fingerprint a model's outputs and write BITS.json (plus BITS.pt with `dump`).
+    """Fingerprint a model's outputs and write BITS.json (plus BITS.safetensors with `dump`).
 
     Args:
         model_file: the model file (get_model(), get_inputs()).
@@ -169,8 +171,10 @@ def record_bits(model_file: str, out: str, device: str = "cpu", engine: str = "t
                      "sha256": _sha_tensors([o])} for o in outs],
         "torch": torch.__version__, "toolchain": _toolchain(), "dump": None}
     if d is not None:
-        p = os.path.splitext(out)[0] + ".pt"
-        torch.save(d, p)
+        from .interop.safetensors import save_file
+
+        p = os.path.splitext(out)[0] + ".safetensors"
+        save_file({k: v.detach().contiguous() for k, v in d.items()}, p)
         doc["dump"] = os.path.basename(p)
     with open(out, "w", encoding="utf-8") as f:
         json.dump(doc, f, indent=1)
@@ -244,7 +248,7 @@ def recorded_model_path(rel: str, root: str) -> str:
 
 
 def check_bits(bits_path: str, model_file: Optional[str] = None, ack: Optional[str] = None,
-               device: Optional[str] = None) -> Dict[str, Any]:
+               device: Optional[str] = None, *, allow_pickle: bool = False) -> Dict[str, Any]:
     """Rerun and compare with BITS.json. status: unchanged, acknowledged or changed.
 
     Args:
@@ -252,6 +256,8 @@ def check_bits(bits_path: str, model_file: Optional[str] = None, ack: Optional[s
         model_file: the model file (default: the recorded relative path).
         ack: acknowledgement file (default BITS_ACK.txt next to BITS.json).
         device: default: the recorded device.
+        allow_pickle: keyword, True reads a BITS.pt dump recorded before 0.5 (pickle) in a separate
+            process; default False refuses it with TS1980 (record again to get BITS.safetensors).
 
     Returns:
         A dict with status, both fingerprints, and `first_divergent` when a dump exists.
@@ -290,13 +296,12 @@ def check_bits(bits_path: str, model_file: Optional[str] = None, ack: Optional[s
     res["status"] = "acknowledged" if acked else "changed"
     res["ack_file"] = os.path.abspath(ack)
     if d is not None:
-        import torch
+        from .firstdiff import first_divergence, load_dump
+        from .interop.safetensors import save_file
 
-        from .firstdiff import first_divergence
-
-        new = os.path.splitext(bits_path)[0] + ".current.pt"
-        torch.save(d, new)
-        old = torch.load(os.path.join(base, want["dump"]), weights_only=True)
+        new = os.path.splitext(bits_path)[0] + ".current.safetensors"
+        save_file({k: v.detach().contiguous() for k, v in d.items()}, new)
+        old = load_dump(os.path.join(base, want["dump"]), allow_pickle=allow_pickle)
         rep = first_divergence(old, d, path_a=want["dump"], path_b=os.path.basename(new))
         res["first_divergent"] = None if rep.first is None else rep.first.as_dict()
         res["current_dump"] = new
@@ -381,7 +386,8 @@ def bisect(cmd: Sequence[str], *, repo: Optional[str] = None, good: Optional[str
                 ok, err = _run_point(cmd, out, wt, None, timeout)
             finally:
                 _git(repo, "worktree", "remove", "--force", wt)
-        cache[i] = (dump_sha(out) if ok else None, err if not ok else out)
+        # the dump is written by the user's own command into a folder made for this run
+        cache[i] = (dump_sha(out, allow_pickle=True) if ok else None, err if not ok else out)
         log(f"point {i} {label[i][:12]}: " + (cache[i][0][:12] if ok else "FAILED " + err[:200]))
         return cache[i]
 
@@ -430,7 +436,7 @@ def bisect(cmd: Sequence[str], *, repo: Optional[str] = None, good: Optional[str
         res["note"] = (f"{len(between)} point(s) between the last good and the first bad one fail "
                        f"to run, so the change is somewhere in that range")
     s, info = cache[hi]
-    rep = compare_files(cache[lo][1], info)
+    rep = compare_files(cache[lo][1], info, allow_pickle=True)
     res["first_divergent"] = None if rep.first is None else rep.first.as_dict()
     if not pythons:
         res["subject"] = _git(repo, "log", "-1", "--format=%s", label[hi])
@@ -464,10 +470,17 @@ def run(a) -> int:
             dev = a.device or "cpu"
             res = record_bits(a.model, a.output, dev, a.engine, a.dump)
             code, status = 0, "ok"
+            _note_receipt({"fingerprint": res["fingerprint"], "engine": res["engine"], "device": res["device"],
+                           "outputs": res["outputs"]},
+                          [os.path.join(os.path.dirname(os.path.abspath(a.output)), res["dump"])] if res["dump"] else [])
         else:
-            res = check_bits(a.bits, a.model, a.ack, a.device)
+            res = check_bits(a.bits, a.model, a.ack, a.device, allow_pickle=getattr(a, "allow_pickle", False))
             code = 0 if res["status"] in ("unchanged", "acknowledged") else 1
             status = "ok" if code == 0 else "divergent"
+            _note_receipt({"bits_status": res["status"], "recorded": res["recorded"], "current": res["current"],
+                           "engine": res["engine"], "device": res["device"],
+                           "first_divergent": res.get("first_divergent")},
+                          [res["current_dump"]] if res.get("current_dump") else [])
     except Exception as exc:
         name = "bisect" if a.cmd == "bisect" else "bits"
         if agent:
@@ -490,6 +503,13 @@ def run(a) -> int:
         with open(a.json_path, "w", encoding="utf-8") as fh:
             fh.write(dumps(env))
     return code
+
+
+def _note_receipt(result: Dict[str, Any], written: Sequence[str]) -> None:
+    """Hand the verdict to a PR receipt (`--receipt`; nothing happens without it)."""
+    from .prreceipt import note
+
+    note(json.loads(json.dumps(result, default=str)), written)
 
 
 def _fd(f: Optional[Dict[str, Any]]) -> str:

@@ -10,7 +10,7 @@ Codes never change meaning once released. New findings get new codes. They appea
 report, in the full JSON report and in the agent JSON (docs/AGENT_INTERFACE.md).
 ```
 
-9 public names, 9 with a docstring.
+12 public names, 12 with a docstring.
 
 | name | kind | first line |
 |---|---|---|
@@ -19,6 +19,9 @@ report, in the full JSON report and in the agent JSON (docs/AGENT_INTERFACE.md).
 | [`fix`](#fix) | function | What to do about a code: the next command, flag or code change (src/truestar/code_fixes.py). |
 | [`normalize`](#normalize) | function | The registered spelling of a code as people type it: ``ts10``, ``10``, ``[TS010]:`` and the slug |
 | [`explain`](#explain) | function | Everything known about one code: code, severity, slug, meaning and fix (``truestar explain``). |
+| [`docs_url`](#docs_url) | function | The full URL of a code's row on the published Error codes page. |
+| [`doc_page_url`](#doc_page_url) | function | The full site URL of a page given as its repository path: ``docs/MEMORY.md`` gives |
+| [`with_doc_urls`](#with_doc_urls) | function | ``text`` with every ``docs/NAME.md`` path turned into the page's full site URL (doc_page_url). |
 | [`fix_line`](#fix_line) | function | For an error message that names a TS code (or for ``code``, when the error carries it apart from |
 | [`CodedError`](#codederror) | class | Mixin for exceptions: ``str(err)`` ends with the fix of the TS code the message names, or of the |
 | [`ts_code_of`](#ts_code_of) | function | The TS code an exception carries: its ``code`` attribute when that is a TS code, else the first |
@@ -128,7 +131,8 @@ Everything known about one code: code, severity, slug, meaning and fix (``truest
 Args:
     code: a TS code, a str; case, spaces, brackets and a trailing colon are ignored.
 Returns:
-    a dict with the keys "code", "severity", "slug", "meaning" and "fix".
+    a dict with the keys "code", "severity", "slug", "meaning", "fix" and "url" (the code's row on the
+    published Error codes page, ``docs_url``).
 Raises:
     KeyError: code is not in CODES.
 Example:
@@ -137,6 +141,64 @@ Example:
     info = codes.explain("[ts010]:")            # case, brackets and the colon are ignored
     assert info["code"] == "TS010" and info["slug"] == "divergence" and info["severity"] == "error"
     print(sorted(info))
+```
+
+## docs_url
+
+function: `docs_url(code)`
+
+```text
+The full URL of a code's row on the published Error codes page.
+
+Args:
+    code: a TS code, a str (any spelling ``normalize`` takes).
+Returns:
+    ``http<truestar>/ERRORS/#ts010`` for TS010, a str.
+Raises:
+    KeyError: code is not in CODES.
+Example:
+    from truestar import codes
+
+    assert codes.docs_url("TS010") == "http<truestar>/ERRORS/#ts010"
+    assert codes.docs_url("ts10") == codes.docs_url("TS010")
+```
+
+## doc_page_url
+
+function: `doc_page_url(path)`
+
+```text
+The full site URL of a page given as its repository path: ``docs/MEMORY.md`` gives
+``http<truestar>/MEMORY/``, ``docs/tutorials/index.md`` gives
+``.../tutorials/``. Pages under docs/upstream/ are not on the site and keep their path.
+
+Args:
+    path: a path such as ``docs/NAME.md`` (a leading ``docs/`` is optional), a str.
+Returns:
+    the URL, a str.
+Example:
+    from truestar import codes
+
+    assert codes.doc_page_url("docs/MEMORY.md") == codes.DOCS_URL + "MEMORY/"
+    assert codes.doc_page_url("docs/tutorials/index.md") == codes.DOCS_URL + "tutorials/"
+```
+
+## with_doc_urls
+
+function: `with_doc_urls(text)`
+
+```text
+``text`` with every ``docs/NAME.md`` path turned into the page's full site URL (doc_page_url).
+
+Args:
+    text: a message or fix text, a str.
+Returns:
+    the text with full URLs, a str.
+Example:
+    from truestar import codes
+
+    out = codes.with_doc_urls("see docs/MEMORY.md section 2")
+    assert out == "see " + codes.DOCS_URL + "MEMORY/ section 2"
 ```
 
 ## fix_line
@@ -185,6 +247,32 @@ Example:
     text = str(MyError("[TS010] the output diverged"))
     assert text.startswith("[TS010] the output diverged") and "fix (TS010)" in text
     print(text.splitlines()[1][:40])
+```
+
+### CodedError.to_dict
+
+method: `to_dict(self)`
+
+```text
+The error as one agent error contract v2 object (docs/ERROR_CONTRACT.md): code, slug, severity,
+category, message, diagnosis, location, expected, actual, fix (text, applicability, edits,
+commands), retryable, doc_url, doc_path and exception.
+
+Returns:
+    a JSON ready dict matching ``truestar.errcontract.ERROR_SCHEMA``. An error that names no TS code
+    is reported as TS021.
+```
+
+### CodedError.render
+
+method: `render(self)`
+
+```text
+The framed text form of the error: title bar with slug and code, message, location, expected
+against actual, fix and docs link (``str(err)`` under TRUESTAR_ERROR_STYLE=framed).
+
+Returns:
+    the text, a str.
 ```
 
 ## ts_code_of

@@ -1,0 +1,32 @@
+{
+  "schema": "truestar.errcert",
+  "version": 1,
+  "id": "ibp_sum",
+  "title": "bounds/verifier.py interval certification: the error term of one layer's sum, exact and generic models",
+  "claim": "One layer's y = W x + b, K products: in the exact model a float64 sum of the exact products and the bias (K roundings of 2^-53), in the generic model float32 products and adds in any order (K + 1 roundings of 2^-24 per term, each product possibly below the float32 normal range), is within cA A + c0 of z = W x + b, the coefficients bounds/verifier.sum_error_coeffs gives, for every A at least |W| |x| + |b|.",
+  "assumptions": [
+    "the standard model with gradual underflow in float32 (|e| <= 2^-150 per product), none in float64 (float32 products are far above its range limit)",
+    "no overflow",
+    "A, as propagate computes it in float64, is at least |W| |x| + |b| over the box (its own float64 rounding is not certified here)"
+  ],
+  "basis": ["proofs/lean-analysis/TruestarAnalysis/TreeBound.lean: tree_bound, pow_sub_one_le_gamma"],
+  "grid": {"case": ["exact", "generic"], "K": {"union": [{"range": [1, 256]}, {"geom": [256, 4194304, 8]}]}},
+  "cases": {
+    "exact": {"nr": "K", "uu": "pow2(-53)", "eta_t": "0"},
+    "generic": {"nr": "K + 1", "uu": "pow2(-24)", "eta_t": "pow2(-150)"}
+  },
+  "let": [["g", "gamma(nr, uu)"]],
+  "scales": {"P": "|W| |x| + |b|, exact", "AC": "A, the bound propagate computes"},
+  "model": [
+    {"name": "z", "op": "exact"},
+    {"name": "y", "op": "sum_rounded", "of": "z", "n": "nr", "u": "uu", "scale": "P", "eta": "eta_t", "count": "K"}
+  ],
+  "hypotheses": [{"id": "h_A", "fact": ["le", "P"], "bound": {"AC": 1}, "why": "A bounds |W| |x| + |b|"}],
+  "steps": [
+    {"id": "acc", "rule": "sum_any_order", "args": {"def": "y"}, "fact": ["dist", "y", "z"],
+     "bound": {"P": "g", "1": "(1 + g) * K * eta_t"}},
+    {"id": "err", "rule": "substitute", "uses": ["acc", "h_A"], "fact": ["dist", "y", "z"],
+     "bound": {"AC": "g", "1": "(1 + g) * K * eta_t"}}
+  ],
+  "conclusion": {"fact": ["dist", "y", "z"], "link": "bounds.ibp_sum", "cover": "dominate"}
+}

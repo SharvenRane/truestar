@@ -80,7 +80,10 @@ def test_decode_rows_run_along_the_k_chunks(sms, dtype):
                     c = tb.default_config(p, {"s0": M})
                     assert tb.check_config(p, {"s0": M}, c) is None, (N, Kd, M, c)
                     tiles = tb._programs(M, N, c["BM"], c["BN"])
-                    if tiles < PER_SM * sms:         # too few tiles to fill the SMs: run along K
+                    if tb._decode_tile(p, {"s0": M}) is not None and tiles >= tb.DECODE_TILE_FILL * sms:
+                        # the narrow decode tile (DECODE_TILE) alone gives enough programs
+                        assert c["SPLIT_K"] == 1, (N, Kd, M, sms, c)
+                    elif tiles < PER_SM * sms:         # too few tiles to fill the SMs: run along K
                         assert c["SPLIT_K"] > 1, (N, Kd, M, sms, c)
                         assert c["SPLIT_K"] <= nch and tb.k_slots(p, {"s0": M}, c) == nch
                     # no more programs than the rule asks for, unless one split already gave them
@@ -89,7 +92,9 @@ def test_decode_rows_run_along_the_k_chunks(sms, dtype):
                     assert tb.default_config(p, {"s0": M})["SPLIT_K"] == 1
 
 
-def test_a_twin_splits_along_the_k_chunks_with_a_partial_per_sum():
+def test_a_twin_splits_along_the_k_chunks_with_a_partial_per_sum(monkeypatch):
+    # FOLDED_TILE's 16 x 64 tile, whose few tiles split along K (DECODE_TILE gives enough tiles here)
+    monkeypatch.setattr(tb, "DECODE_TILE", None)
     (_, kern), = swiglu(5632, 2048, "bfloat16")
     src, p = tb.generate(ir.canonicalize(kern)[0], {"deterministic": True})
     assert len(p.twins) == 1 and p.kchunk == HALF

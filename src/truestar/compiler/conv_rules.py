@@ -132,6 +132,8 @@ def _conv_lv(L, node, x, w, b, xshape, wshape, out_shape, geo, widx=None):
     OCg = O // groups
     lid = len(L.lvs)
     xcl = L.opts.device == "cuda" and groups == 1 and channels_last_input(xshape, (sh, sw), KH * KW)
+    if groups == 1 and act_channels_last(L, x, xshape):
+        xcl = False             # read at its own index: the buffer itself is channels last
     if xcl:
         x = _relayout(L, x, (0, 2, 3, 1), node)
     xat = (lambda n, c, h, w_: (n, h, w_, c)) if xcl else (lambda n, c, h, w_: (n, c, h, w_))
@@ -151,6 +153,39 @@ def _conv_lv(L, node, x, w, b, xshape, wshape, out_shape, geo, widx=None):
     lv = L.new(out_shape, "f", fn, (x, w) + (() if b is None else (b,)), heavy=True, node=node)
     lv.contract = True
     return lv
+
+
+def act_channels_last(L, x, xshape) -> bool:
+    """True when the forward convolution's input ``x`` is to be stored channels last: a 16 bit
+    activation over fixed channels and image sizes, computed by a kernel (not a leaf, a product or a
+    reduction), on CUDA, over images larger than SMALL_IMAGE. The value is marked (``LV.cl_store``):
+    its kernel iterates and stores [N, H, W, C] (Lowering._kernel_for, runtime.PermKernelStep) and
+    every reader sees the [N, C, H, W] view of that buffer, so the tap conv's A operand is the
+    channels last tile it wants without a relayout kernel and the weight gradient reads x in that
+    layout too. runtime.cl_conflicts lowers the program again with the plain layout for a value that
+    a reducing kernel loads (a reduction's tree follows the layout Triton picks from its loads'
+    strides), that a step other than a kernel or a convolution gradient reads, or that the program
+    returns; the convolution is then a read in place, the same sums either way
+    (tests/test_act_channels_last.py).
+    TRUESTAR_FUSE_SKIP=actcl keeps every activation in the plain order."""
+    if L.opts.device != "cuda" or L._skip("actcl"):
+        return False
+    if x.leaf or x.fn is None or x.kind != "f" or x.contract or x.heavy or len(xshape) != 4:
+        return False
+    if not _fixed_image(xshape) or xshape[1] < 16 or xshape[1] % 8:
+        return False
+    if xshape[2] * xshape[3] <= SMALL_IMAGE:
+        # a small image's conv tiles read it channels last through channels_last_input already;
+        # stored that way the tap conv's tuned configs lose (resnet18 l3/l4, measured)
+        return False
+    if (x.fdtype or L.opts.dtype) not in ("bfloat16", "float16"):
+        return False
+    if x.value is None or x.value.name in L.cl_refused:
+        return False
+    if not x.cl_store:
+        x.cl_store = True
+        L.marks.append((len(L.lvs), x, "cl_store", False))
+    return True
 
 
 SMALL_IMAGE = 16 * 16     # pixels per channel at or below which a GEMM operand image is read channels last

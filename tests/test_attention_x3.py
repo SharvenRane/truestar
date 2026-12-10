@@ -233,9 +233,11 @@ def test_x3_compiled_forward_outside_the_float16_range(monkeypatch, mag):
 def test_x3_one_sign_gradients_stay_near_ieee(monkeypatch, D):
     """One sign q, k, v and dO (every product positive): the tensor core truncates its chained
     partial sums, and the cancellation in ds = p (dp - delta) amplifies a drift toward zero. The head
-    dim long products are summed over parts of 16 and joined by IEEE adds (_kdot), which keeps the
-    largest error within 2x of the IEEE kernels' (measured 1.6x at D 64 and 128; before: 2.7x and
-    5.3x in dq). Random signs stay at or below IEEE (see the backward test above)."""
+    dim long products are summed over parts of 16 and joined by IEEE adds (_kdot), and dp and delta
+    are taken against the head's first value row (attention_bwd._vctr), so dp's split product sums
+    terms of both signs: its mean drift of about -1.8e-7 relative against an unbiased delta made dq
+    2.5x and 2.2x the IEEE kernels' error at D 64 and 128 on an L40S and an A10G; centered, 0.29x and
+    0.39x (2026-12-09). Random signs stay at or below IEEE (see the backward test above)."""
     g = torch.Generator().manual_seed(0)
     q, k, v, do = (torch.randn((1, 2, 2048, D), generator=g, dtype=torch.float64).abs() for _ in range(4))
     scale = D ** -0.5

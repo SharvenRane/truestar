@@ -216,7 +216,8 @@ def _to(tree, dev):
 
 
 class TsArm:
-    def __init__(self, a, dev, comm, order_comm, overlap, accumulate=1, whole=False, shard=0, layered=False):
+    def __init__(self, a, dev, comm, order_comm, overlap, accumulate=1, whole=False, shard=0, layered=False,
+                 canonical=False):
         import truestar
         from truestar import optim
 
@@ -239,7 +240,7 @@ class TsArm:
             kw.update(shard=shard, shard_gradients=True)
             if shard == 2 and layered:
                 kw["layers"] = layers
-        if shard or layered:     # the norm a sharded step computes, so every sharded arm has the same program
+        if shard or layered or canonical:     # the norm a sharded step computes, so every sharded arm has the same program
             kw["canonical_norm"] = True
         ex = "cuda" if dev.type == "cuda" else "cpu"
         self.step = truestar.train_step(loss, optim.AdamW(lr=3e-4, weight_decay=0.01), clip=1.0, executor=ex, **kw)
@@ -361,6 +362,10 @@ def _progress(out_path, rank, what):
         pass
 
 
+# the arms whose parameters after --check-steps steps are compared with one GPU (accumulate = W)
+BITWISE_ARMS = ("ts", "ts_shard1", "ts_shard2")
+
+
 def rank_main(rank, world, init, a, out_path):
     _progress(out_path, rank, "start")
     _det()
@@ -373,7 +378,9 @@ def rank_main(rank, world, init, a, out_path):
         dev = torch.device("cpu")
         torch.set_num_threads(a.threads)
     else:
-        dev = torch.device(f"cuda:{rank if a.device == 'cuda' else 0}")
+        # multi host: the GPU index on this rank's own machine (scripts/multinode_ranks.py)
+        local = rank if getattr(a, "local", -1) < 0 else a.local
+        dev = torch.device(f"cuda:{local if a.device == 'cuda' else 0}")
     backend = "nccl" if (a.device == "cuda" and world > 1) else ("gloo" if world > 1 else "auto")
     # a first call's float64 checks can take one rank much longer than the other (one check on the GPU,
     # the same on the CPU): the collectives wait for the slower rank, so their timeout is the job's
@@ -462,7 +469,7 @@ def rank_main(rank, world, init, a, out_path):
                     # when each gradient bucket could start, as a fraction of the pieces in (last step)
                     r["buckets"] = len(sums.buckets)
                     r["bucket_start_points"] = [round(x, 3) for x in sums.start_points()]
-                if name == "ts" and rnd == a.rounds - 1 and world > 1 and a.check_steps:
+                if name in BITWISE_ARMS and rnd == a.rounds - 1 and world > 1 and a.check_steps:
                     arm.reset()
                     for b in shard[:a.check_steps]:
                         arm(b)
@@ -493,18 +500,30 @@ def rank_main(rank, world, init, a, out_path):
                              "steady_peak_mb_per_gpu": max(m[4] for m in meds),
                              "first_call_s": r.get("first_call_s"), "errors": [m[2] for m in meds if m[2]],
                              "buckets": r.get("buckets"), "bucket_start_points": r.get("bucket_start_points")}
-    if world > 1 and "ts" in res and a.check_steps:
-        if rank == 0 and "final" in res["ts"]:
-            try:
-                ref = TsArm(a, dev, None, None, True, accumulate=world, whole=True)
-                for b in wholeb[:a.check_steps]:
-                    ref(b)
-                p_ref, p_dp = ref.params().cpu(), res["ts"]["final"]
-                summary["bitwise_vs_one_gpu_accumulate"] = bool(torch.equal(p_ref, p_dp))
-                summary["max_abs_diff"] = float((p_ref - p_dp).abs().max())
-                del ref
-            except Exception as exc:  # noqa: BLE001
-                summary["bitwise_error"] = f"{type(exc).__name__}: {exc}"[:600]
+    if world > 1 and a.check_steps and any(n in res for n in BITWISE_ARMS):
+        if rank == 0:
+            refs = {}
+            for name in BITWISE_ARMS:
+                if "final" not in res.get(name, {}):
+                    continue
+                # ts: the replicated step's own norm; the sharded arms compute the canonical norm, so their
+                # one GPU reference does too (the same program at every W)
+                canon = name != "ts"
+                key = "" if name == "ts" else f"_{name}"
+                try:
+                    if canon not in refs:
+                        ref = TsArm(a, dev, None, None, True, accumulate=world, whole=True, canonical=canon)
+                        for b in wholeb[:a.check_steps]:
+                            ref(b)
+                        refs[canon] = ref.params().cpu()
+                        del ref
+                    p_ref, p_dp = refs[canon], res[name]["final"]
+                    summary["bitwise_vs_one_gpu_accumulate" + key] = bool(torch.equal(p_ref, p_dp))
+                    summary["max_abs_diff" + key] = float((p_ref - p_dp).abs().max())
+                    import hashlib
+                    summary["params_sha256" + key] = hashlib.sha256(p_dp.numpy().tobytes()).hexdigest()
+                except Exception as exc:  # noqa: BLE001
+                    summary["bitwise_error" + key] = f"{type(exc).__name__}: {exc}"[:600]
         dist.barrier()
     if rank == 0:
         tokens = a.batch * (a.ctx if a.model == "gpt" else 1)
@@ -539,29 +558,71 @@ def main(argv=None):
     ap.add_argument("--collective-timeout", type=float, default=1200,
                     help="seconds a collective waits for the other ranks (a first call's checks can take long)")
     ap.add_argument("--rounds", type=int, default=2, choices=(1, 2), help="1: one round of every arm (no ABBA)")
-    a = ap.parse_args(argv)
+    ap.add_argument("--hosts", default="", help="multi host: the machines' addresses, the first one runs this "
+                    "parent and rank 0 (scripts/multinode_ranks.py: node major)")
+    ap.add_argument("--gpus-per-node", default="", help="multi host: GPUs per machine, one count or one per host (4,1,1,1,1); empty: this machine's count on every host")
+    ap.add_argument("--port", type=int, default=29660, help="multi host: rendezvous port base (plus W)")
+    ap.add_argument("--remote-shell", default=None, help="multi host: the command prefix that runs a line on {host}")
+    ap.add_argument("--rank-main", type=int, default=-1, help=argparse.SUPPRESS)
+    ap.add_argument("--world", type=int, default=1, help=argparse.SUPPRESS)
+    ap.add_argument("--init", default="", help=argparse.SUPPRESS)
+    ap.add_argument("--part", default="", help=argparse.SUPPRESS)
+    ap.add_argument("--local", type=int, default=-1, help=argparse.SUPPRESS)
+    raw = list(sys.argv[1:] if argv is None else argv)
+    a = ap.parse_args(raw)
+    if a.rank_main >= 0:        # one rank of a multi host job, started by the parent below
+        return rank_main(a.rank_main, a.world, a.init, a, a.part)
     import torch
     import torch.multiprocessing as mp
 
     from truestar.parallel.comm import file_init_method
 
+    import multinode_ranks as MN
+
+    hosts = MN.parse_hosts(a.hosts)
+    shell = a.remote_shell or MN.REMOTE_SHELL
+    gpn = a.gpus_per_node or torch.cuda.device_count()
+    capacity = MN.capacity(hosts, gpn) if hosts else torch.cuda.device_count()
     allres = {"args": vars(a), "torch": torch.__version__}
+    if hosts:
+        allres["hosts"] = {"count": len(hosts), "gpus_per_node": gpn,
+                           "placement": "node major: the first host's GPUs, then the next host's (a job that fits the first host stays there)"}
     for w in [int(x) for x in a.worlds.split(",")]:
-        if a.device == "cuda" and w > torch.cuda.device_count():
-            allres[f"w{w}"] = {"skipped": f"{torch.cuda.device_count()} GPUs"}
+        if a.device == "cuda" and w > capacity:
+            allres[f"w{w}"] = {"skipped": f"{capacity} GPUs"}
             continue
         with tempfile.TemporaryDirectory() as d:
             part = os.path.join(d, "out.json")
-            ps = [mp.get_context("spawn").Process(target=rank_main, args=(r, w, file_init_method(os.path.join(d, "init")), a, part))
-                  for r in range(w)]
             t0 = time.time()
-            for p in ps:
-                p.start()
-            for p in ps:
-                p.join(max(1.0, a.join_timeout - (time.time() - t0)))
-            for p in ps:
-                if p.is_alive():            # a hung rank: report it instead of waiting forever
-                    p.kill()
+            if hosts:
+                env = dict(os.environ)
+                env["PYTHONPATH"] = os.pathsep.join(os.path.abspath(x) for x in
+                                                    env.get("PYTHONPATH", "src").split(os.pathsep) if x)
+                init = MN.init_url(hosts, a.port + w)
+                base = [sys.executable, os.path.abspath(__file__)] + raw + ["--world", str(w), "--init", init,
+                                                                           "--part", part]
+                nodes = MN.nodes_used(w, hosts, gpn)
+                remote = [MN.remote_gpu_state(h, shell) for h in hosts[1:nodes]]
+                ps = MN.start_ranks(w, lambda r, local: base + ["--rank-main", str(r), "--local", str(local)],
+                                    hosts=hosts, gpus_per_node=gpn, env=env, cwd=os.getcwd(), shell=shell)
+                while time.time() - t0 < a.join_timeout and any(p.poll() is None for p in ps):
+                    time.sleep(1.0)
+                for p in ps:
+                    if p.poll() is None:    # a hung rank: report it instead of waiting forever
+                        p.kill()
+                ps_codes = [p.wait() for p in ps]
+            else:
+                nodes, remote = 1, []
+                ps = [mp.get_context("spawn").Process(target=rank_main, args=(r, w, file_init_method(os.path.join(d, "init")), a, part))
+                      for r in range(w)]
+                for p in ps:
+                    p.start()
+                for p in ps:
+                    p.join(max(1.0, a.join_timeout - (time.time() - t0)))
+                for p in ps:
+                    if p.is_alive():            # a hung rank: report it instead of waiting forever
+                        p.kill()
+                ps_codes = [p.exitcode for p in ps]
             if os.path.exists(part):
                 allres[f"w{w}"] = json.load(open(part))
             else:
@@ -571,13 +632,16 @@ def main(argv=None):
                         last[r] = open(f"{part}.rank{r}", encoding="utf-8").read().strip().splitlines()[-1]
                     except (OSError, IndexError):
                         last[r] = None
-                allres[f"w{w}"] = {"error": [p.exitcode for p in ps], "last_phase": last}
+                allres[f"w{w}"] = {"error": ps_codes, "last_phase": last}
             allres[f"w{w}"]["wall_s"] = time.time() - t0
+            allres[f"w{w}"]["nodes"] = nodes
+            if remote:
+                allres[f"w{w}"]["remote_preflight"] = remote
         print(json.dumps({f"w{w}": allres[f"w{w}"]}, indent=1, default=str), flush=True)
     one = allres.get("w1", {})
     for k, v in allres.items():
         if k.startswith("w") and k != "w1" and isinstance(v, dict):
-            for arm in ("ts", "ts_nooverlap", "ts_overlap", "ts_scatter", "ts_native"):
+            for arm in ("ts", "ts_nooverlap", "ts_overlap", "ts_scatter", "ts_native", "ts_shard1", "ts_shard2"):
                 if arm in v and "ts_single" in one:
                     v[arm]["speedup_vs_ts_single"] = one["ts_single"]["ms"] / v[arm]["ms"]
             for arm in ("ddp", "fsdp2"):

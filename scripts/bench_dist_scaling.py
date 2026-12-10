@@ -323,10 +323,11 @@ def worker(a):
     os.environ.setdefault("CUBLAS_WORKSPACE_CONFIG", ":4096:8")   # before CUDA starts (deterministic_kernels)
     pinned = BS.pin_fp32()               # a fresh interpreter: TF32 off as in the harness's own process
     torch.set_num_threads(a.threads)    # every side, every rank: 4 ranks do not oversubscribe the cores
-    dev = torch.device("cuda", rank)
+    dev = torch.device("cuda", rank if a.local < 0 else a.local)   # multi host: the GPU index on its machine
     torch.cuda.set_device(dev)
     import datetime
-    dist.init_process_group("nccl", init_method=file_init_method(os.path.join(a.dir, "store")), rank=rank,
+    init = a.init or file_init_method(os.path.join(a.dir, "store"))
+    dist.init_process_group("nccl", init_method=init, rank=rank,
                             world_size=world, timeout=datetime.timedelta(seconds=1800), device_id=dev)
     out = {"world": world, "rank": rank, "threads": torch.get_num_threads(), "tf32_pinned_off": pinned is not None}
     try:
@@ -556,13 +557,23 @@ def profile_rank(cfg, base, data, rank, world, dev, steps):
 
 # the parent ------------------------------------------------------------------------------------------
 
-def run_world_size(a, world, cfg, d, profile=False):
+def run_world_size(a, world, cfg, d, profile=False, sides=None):
+    import multinode_ranks as MN
     cmd = [sys.executable, os.path.abspath(__file__), "--worker", "--world", str(world), "--dir", d,
-           "--cfg", json.dumps(cfg), "--sides", a.sides, "--rounds", str(a.rounds), "--steps", str(a.steps),
+           "--cfg", json.dumps(cfg), "--sides", sides or a.sides, "--rounds", str(a.rounds), "--steps", str(a.steps),
            "--warmup", str(a.warmup), "--threads", str(a.threads)] + (["--profile"] if profile else [])
     env = dict(os.environ)
     env.setdefault("PYTHONPATH", os.path.join(HERE, "..", "src"))
-    procs = [subprocess.Popen(cmd + ["--rank", str(r)], env=env) for r in range(world)]
+    hosts = MN.parse_hosts(a.hosts)
+    if hosts:
+        # one rendezvous at the first host; a port per world size so a closing job's socket never collides
+        env["PYTHONPATH"] = os.pathsep.join(os.path.abspath(x) for x in env["PYTHONPATH"].split(os.pathsep) if x)
+        cmd += ["--init", MN.init_url(hosts, a.port + world)]
+        procs = MN.start_ranks(world, lambda r, local: cmd + ["--rank", str(r), "--local", str(local)],
+                               hosts=hosts, gpus_per_node=a.gpus_per_node, env=env, cwd=os.getcwd(),
+                               shell=a.remote_shell)
+    else:
+        procs = [subprocess.Popen(cmd + ["--rank", str(r)], env=env) for r in range(world)]
     t0 = time.time()
     codes = [None] * world
     while any(c is None for c in codes):
@@ -594,6 +605,12 @@ def run_world_size(a, world, cfg, d, profile=False):
         res["error"] = f"rank exit codes {codes}"
     res["wall_s"] = round(time.time() - t0, 1)
     return res
+
+
+def side_set(sides, world):
+    """The sides that run at ``world``: a side with a fixed unit count runs where its units split over the
+    ranks (units 4 sits W = 8 out); DDP, FSDP and units = W run at every W."""
+    return [s for s in sides if not (isinstance(parse_side(s)[1], int) and parse_side(s)[1] % world)]
 
 
 def summarize(rows, sides):
@@ -648,7 +665,15 @@ def main(argv=None):
     ap.add_argument("--threads", type=int, default=4, help="intra op CPU threads per rank process")
     ap.add_argument("--timeout", type=float, default=7200.0, help="seconds per world size before its ranks are killed")
     ap.add_argument("--profile", action="store_true", help="the phase profile at the largest world size (a study)")
+    ap.add_argument("--hosts", default="", help="multi host: the machines' addresses, the first one runs this "
+                    "parent and rank 0 (scripts/multinode_ranks.py: node major)")
+    ap.add_argument("--gpus-per-node", default="", help="multi host: GPUs per machine, one count or one per host (4,1,1,1,1); empty: this machine's count on every host")
+    ap.add_argument("--port", type=int, default=29560, help="multi host: rendezvous port base (plus W)")
+    ap.add_argument("--remote-shell", default=None, help="multi host: the command prefix that runs a line on "
+                    "{host} (default: ssh in batch mode)")
     ap.add_argument("--worker", action="store_true", help=argparse.SUPPRESS)
+    ap.add_argument("--local", type=int, default=-1, help=argparse.SUPPRESS)
+    ap.add_argument("--init", default="", help=argparse.SUPPRESS)
     ap.add_argument("--rank", type=int, default=0, help=argparse.SUPPRESS)
     ap.add_argument("--world", type=int, default=1, help=argparse.SUPPRESS)
     ap.add_argument("--dir", help=argparse.SUPPRESS)
@@ -660,14 +685,24 @@ def main(argv=None):
     import torch
     cfg = {"d": a.d, "layers": a.layers, "heads": a.heads, "vocab": a.vocab, "seq": a.seq, "batch": a.batch,
            "dropout": a.dropout}
+    import multinode_ranks as MN
+    if a.remote_shell is None:
+        a.remote_shell = MN.REMOTE_SHELL
     worlds = [int(w) for w in a.worlds.split(",")]
+    hosts = MN.parse_hosts(a.hosts)
     ngpu = torch.cuda.device_count()
+    if not a.gpus_per_node:  # every host has as many GPUs as this one
+        a.gpus_per_node = ngpu
+    capacity = MN.capacity(hosts, a.gpus_per_node) if hosts else ngpu
     sides = [s for s in a.sides.split(",") if s]
     doc = {"bench": "dist_scaling", "workload": dict(cfg, model="GPT decoder LM, tied head, float32, TF32 off",
                                                      optimizer="AdamW lr 3e-4 betas (0.9, 0.95) wd 0.1",
                                                      tokens_per_step=a.batch * a.seq),
            "gpus": ngpu, "gpu": torch.cuda.get_device_name(0) if ngpu else None,
            "rounds": a.rounds, "steps_per_round": a.steps, "warmup_steps": a.warmup, "sides": sides, "rows": []}
+    if hosts:
+        doc["hosts"] = {"count": len(hosts), "gpus_per_node": a.gpus_per_node,
+                        "placement": "node major: the first host's GPUs, then the next host's (a job that fits the first host stays there)"}
     if a.profile:
         w = max(worlds)
         with tempfile.TemporaryDirectory(prefix="ts_dist_") as d:
@@ -676,19 +711,27 @@ def main(argv=None):
         print(json.dumps(res.get("profile", res), indent=1))
     else:
         for w in worlds:
-            if w > ngpu:
-                doc["rows"].append({"world": w, "skipped": f"{ngpu} GPU(s) here"})
+            if w > capacity:
+                doc["rows"].append({"world": w, "skipped": f"{capacity} GPU(s) here"})
                 continue
-            units = [parse_side(s)[1] for s in sides]
-            if a.batch % w or any(isinstance(u, int) and u % w for u in units):
-                doc["rows"].append({"world": w, "skipped": f"global batch {a.batch} or a unit count does not split over {w}"})
+            # a side whose unit count does not split over W (units 4 at W = 8) sits this W out; the others run
+            sides_w = side_set(sides, w)
+            left_out = [s for s in sides if s not in sides_w]
+            if a.batch % w or not sides_w:
+                doc["rows"].append({"world": w, "skipped": f"global batch {a.batch} or every unit count does not split over {w}"})
                 continue
+            nodes = MN.nodes_used(w, hosts, a.gpus_per_node) if hosts else 1
             pre = BS.gate_case(f"dist scaling W={w}")     # inside the gate: before this W's ranks start
+            remote = [MN.remote_gpu_state(h, a.remote_shell) for h in hosts[1:nodes]]
             with tempfile.TemporaryDirectory(prefix="ts_dist_") as d:
-                res = run_world_size(a, w, cfg, d)
-            row = {"case": f"gpt d{a.d} L{a.layers} seq{a.seq} global batch {a.batch}", "world": w, **res}
+                res = run_world_size(a, w, cfg, d, sides=",".join(sides_w))
+            row = {"case": f"gpt d{a.d} L{a.layers} seq{a.seq} global batch {a.batch}", "world": w, "nodes": nodes, **res}
+            if left_out:
+                row["sides_left_out"] = {s: f"units do not split over W={w}" for s in left_out}
             if pre is not None:
                 row["preflight"] = pre
+            if remote:
+                row["remote_preflight"] = remote
             # the raw samples per side, grouped for benchspec (side groups need every required side)
             row["raw"] = {s: v["raw"] for s, v in (res.get("sides") or {}).items() if isinstance(v, dict) and "raw" in v}
             for s, v in (res.get("sides") or {}).items():

@@ -494,9 +494,15 @@ def test_a_sentinel_program_is_freed_without_the_garbage_collector(read):
         del cp, lib
         assert ref() is None                 # freed by reference counting alone
         # real device tensors only: the fake tensors a torch.compile elsewhere in the process left
-        # in its graphs report a CUDA device but own no memory (their data pointer raises)
+        # in its graphs report a CUDA device but own no memory (their data pointer raises). Weak
+        # proxies are skipped: numba keeps a weakref.proxy to every code library on the module its JIT
+        # engine holds for the process (numba/core/codegen.py, `_final_module.__library`), so after any
+        # dropped CPU program (test_compile_cache's dropped program test, one process on both GPU
+        # boxes 2026-12-09) dead proxies stay listed and isinstance on one raises ReferenceError. A
+        # proxy owns no storage, and a live tensor it points at is listed itself.
+        proxies = (weakref.ProxyType, weakref.CallableProxyType)
         live = {o.untyped_storage().data_ptr() for o in gc.get_objects()
-                if isinstance(o, torch.Tensor) and o.is_cuda and not is_fake(o)}
+                if type(o) not in proxies and isinstance(o, torch.Tensor) and o.is_cuda and not is_fake(o)}
         assert not (ptrs & live)
     finally:
         gc.enable()

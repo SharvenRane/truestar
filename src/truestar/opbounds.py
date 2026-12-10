@@ -110,6 +110,25 @@ class LocalVerdict:
         return dict(self.__dict__)
 
 
+def worst_terms(g, u_out, mean_u=0):
+    """``(cS, cY)``: the worst case bound is ``cS S + cY |y|`` (S the absolute sum, y the exact result).
+
+    A sum within ``g S`` of exact, then (a mean) divided by n with one rounding of unit ``mean_u``, then
+    stored with one rounding of unit ``u_out``: the store rounds the computed value, whose size is up to
+    ``|y| + g S``, so its error is ``u_out (|y| + g S)``, not ``u_out |y|`` (until 2026-12-09 the second
+    order ``u_out g S`` was missing; proofs/certs/opbounds_*.json). With ``g`` the code's ``gamma_n``
+    (``gamma_n / n`` for a mean), ``mean_u (1 + u_out)`` covers the division's rounding of the sum,
+    as ``gamma_n >= gamma_(n-1) (1 + u)`` leaves room for it. Plain arithmetic: floats here, exact
+    fractions from the certificate checker.
+
+    Args:
+        g: the accumulation factor of S.
+        u_out: the unit roundoff of the output format, 0 for none.
+        mean_u: the unit of the division of a mean, 0 for none.
+    """
+    return g * (1 + u_out), mean_u * (1 + u_out) + u_out
+
+
 def _out_round(y: torch.Tensor, out_dtype) -> torch.Tensor:
     return y.abs() * _u(out_dtype) if out_dtype is not None else torch.zeros_like(y)
 
@@ -126,7 +145,8 @@ def bound_matmul(a, b, bias=None, acc="float32", out_dtype=None, confidence=0.99
         n += 1
     u = _u(acc)
     r = _out_round(y, out_dtype)
-    return LocalBound(gamma(n, u) * S + r, gamma_probable(n, u, confidence) * S + r, confidence, n)
+    cs, cy = worst_terms(gamma(n, u), _u(out_dtype) if out_dtype is not None else 0.0)
+    return LocalBound(cs * S + cy * y.abs(), gamma_probable(n, u, confidence) * S + r, confidence, n)
 
 
 def bound_sum(x, dim, acc="float32", out_dtype=None, mean=False, confidence=0.999) -> LocalBound:
@@ -148,11 +168,12 @@ def bound_sum(x, dim, acc="float32", out_dtype=None, mean=False, confidence=0.99
     S = x64.abs().sum(dim)
     y = x64.sum(dim)
     u = _u(acc)
-    w, p = gamma(n, u) * S, gamma_probable(n, u, confidence) * S
+    g, p = gamma(n, u), gamma_probable(n, u, confidence) * S
     if mean:
-        w, p, y = w / n + y.abs() / n * u, p / n + y.abs() / n * u, y / n
+        g, p, y = g / n, p / n + y.abs() / n * u, y / n
+    cs, cy = worst_terms(g, _u(out_dtype) if out_dtype is not None else 0.0, u if mean else 0.0)
     r = _out_round(y, out_dtype)
-    return LocalBound(w + r, p + r, confidence, n)
+    return LocalBound(cs * S + cy * y.abs(), p + r, confidence, n)
 
 
 def bound_softmax(x, dim, acc="float32", out_dtype=None, exp_ulps=2.0, confidence=0.999) -> LocalBound:

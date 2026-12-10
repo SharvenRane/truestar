@@ -20,15 +20,17 @@ Everything else stays refused with a precise reason:
 * a layer class with no entry here (lightning attention, mLSTM, the layers of Qwen3.5 MoE and
   Granite 4 hybrids, which were not measured);
 * a transformers whose module has no such function (4.x computes the scan inline in the layer);
-* TS1150 at export time: a call the lowering does not cover (a one step update with a per channel
-  decay, which no lowered layer makes).
+* TS1150 at export time: a call the lowering does not cover (a one token SSD update whose decay is
+  not one value per head, a Kimi Delta call whose decay is not one per key channel).
 
 Generation with a cache (docs/LINEAR_ATTENTION.md section 13) is lowered too: a call with an
 initial recurrent state or a request for the final state becomes
 ``torch.ops.truestar.linear_attention_state`` (two results, the output and the state after the last
 step), and the one token functions the layers call when they hold a state
 (``mamba2_selective_state_update``, ``torch_recurrent_gated_delta_rule``) are replaced the same
-way, so a decode step is the same verified recurrence with T = 1. Mamba 2 keeps its state as
+way, so a decode step is the same verified recurrence with T = 1. Kimi Delta Attention (Kimi Linear,
+GLM 5 next) takes its per key channel decay through the same state op, its chunked and token by token
+functions both (``recurrent_kimi_delta_attention``; row 05-21). Mamba 2 keeps its state as
 ``[B, H, head_dim, state_size]``, the transpose of the op's ``[B, H, dk, dv]``: the lowering
 transposes it on the way in and out. ``truestar.ir.hf_cache`` exports the model with its cache as
 tensor inputs and outputs.
@@ -55,6 +57,7 @@ KDA_FN = "chunk_kimi_delta_attention"
 # the one token functions a layer calls instead when its cache holds a recurrent state
 SSD_STEP_FN = "mamba2_selective_state_update"
 GDN_STEP_FN = "torch_recurrent_gated_delta_rule"
+KDA_STEP_FN = "recurrent_kimi_delta_attention"
 # the short causal convolution before the recurrence: the prompt or a chunk (after the cache's
 # update_conv_state) and the one token update from the convolution state
 CONV_FN = "causal_conv1d_fn"
@@ -86,7 +89,13 @@ SPECS["Qwen3_5MoeGatedDeltaNet"] = (GDN_FN, SPECS["Qwen3_5GatedDeltaNet"][1])   
 # module functions with the same parameters (transformers 5.24); the float64 match is measured by
 # scripts/hf_top_coverage.py
 SPECS["Qwen4ExpTextGatedDeltaNet"] = (GDN_FN, SPECS["Qwen3_5GatedDeltaNet"][1])
+# row 05-21: Qwen4 and Qwen4 MoE (transformers 5.26) call the same Gated DeltaNet functions
+for _c in ("Qwen4TextGatedDeltaNet", "Qwen4MoeTextGatedDeltaNet"):
+    SPECS[_c] = (GDN_FN, SPECS["Qwen3_5GatedDeltaNet"][1])
 SPECS["Glm5NextTextLinearAttention"] = (KDA_FN, SPECS["KimiLinearDeltaAttention"][1])
+# row 05-21: Bailing Hybrid (Ling 3.0 and 3.1) calls its own copy of the Kimi Delta functions, the
+# decay from its forget gate (one log decay per key channel)
+SPECS["BailingHybridDeltaAttention"] = (KDA_FN, SPECS["KimiLinearDeltaAttention"][1])
 
 
 # class name: (the one token function, the parameters it must take). A layer whose module lacks it
@@ -97,6 +106,13 @@ STEP_SPECS: Dict[str, Tuple[str, Tuple[str, ...]]] = {
 }
 STEP_SPECS["Qwen3_5MoeGatedDeltaNet"] = STEP_SPECS["Qwen3_5GatedDeltaNet"]
 STEP_SPECS["Qwen3NextGatedDeltaNet"] = STEP_SPECS["Qwen3_5GatedDeltaNet"]
+STEP_SPECS["Qwen4TextGatedDeltaNet"] = STEP_SPECS["Qwen3_5GatedDeltaNet"]
+STEP_SPECS["Qwen4MoeTextGatedDeltaNet"] = STEP_SPECS["Qwen3_5GatedDeltaNet"]
+# Kimi Delta Attention (row 05-21): the token by token function with a state, per key channel decay
+STEP_SPECS["KimiLinearDeltaAttention"] = (KDA_STEP_FN, ("query", "key", "value", "g", "beta", "initial_state",
+                                                        "output_final_state", "use_qk_l2norm_in_kernel"))
+STEP_SPECS["Glm5NextTextLinearAttention"] = STEP_SPECS["KimiLinearDeltaAttention"]
+STEP_SPECS["BailingHybridDeltaAttention"] = STEP_SPECS["KimiLinearDeltaAttention"]
 for _c in ("Mamba2Mixer", "FalconH1Mixer", "BambaMixer", "Zamba2MambaMixer"):
     STEP_SPECS[_c] = (SSD_STEP_FN, ("state", "hidden_states", "dt", "A", "B", "C", "D", "dt_bias", "dt_softplus",
                                     "z"))
@@ -274,18 +290,34 @@ def kda_chunk(query, key, value, g, beta, chunk_size=64, initial_state=None, out
               use_qk_l2norm_in_kernel=False, **kwargs):
     """transformers' ``chunk_kimi_delta_attention`` as ``linear_attention`` (rule delta, one log
     decay per key channel g [B, T, H, dk], write strength beta, scale 1/sqrt(dk)), with its float32
-    casts and its own l2 norm (x / sqrt(sum x^2 + eps), not the rsqrt form of Gated DeltaNet)."""
-    if initial_state is not None:
-        _refuse(KDA_FN, "an initial recurrent state")
-    if output_final_state:
-        _refuse(KDA_FN, "a request for the final recurrent state")
+    casts and its own l2 norm (x / sqrt(sum x^2 + eps), not the rsqrt form of Gated DeltaNet).
+
+    With ``initial_state`` or ``output_final_state`` (a cache) it is ``linear_attention_state`` with
+    the per channel decay; transformers' state is the op's ``[B, H, dk, dv]`` in float32 and enters
+    before the first step's decay, as the op's ``s0`` does (row 05-21)."""
+    if g is None or g.dim() != 4 or g.shape[-1] != key.shape[-1]:
+        _refuse(KDA_FN, f"a decay of shape {None if g is None else tuple(g.shape)}, not one log decay per key "
+                        "channel [B, T, H, dk]")
     initial_dtype = query.dtype
     query, key, value, beta, g = (x.to(torch.float32) for x in (query, key, value, beta, g))
     if use_qk_l2norm_in_kernel:
         query = query / torch.sqrt((query * query).sum(dim=-1, keepdim=True) + 1e-6)
         key = key / torch.sqrt((key * key).sum(dim=-1, keepdim=True) + 1e-6)
-    out = _op()(query, key, value, g, beta, "delta", query.shape[-1] ** -0.5)
-    return out.to(initial_dtype), None
+    scale = query.shape[-1] ** -0.5
+    if initial_state is None and not output_final_state:
+        return _op()(query, key, value, g, beta, "delta", scale).to(initial_dtype), None
+    s0 = None if initial_state is None else initial_state.to(value.dtype)
+    out, state = _state_call(KDA_FN, query, key, value, g, beta, s0, "delta", scale)
+    return out.to(initial_dtype), (state if output_final_state else None)
+
+
+def kda_step(query, key, value, g, beta, initial_state=None, output_final_state=False,
+             use_qk_l2norm_in_kernel=False, **kwargs):
+    """transformers' ``recurrent_kimi_delta_attention`` (the token by token form a Kimi Delta layer
+    calls for one token from a state, and for the last tokens of a prompt whose intermediate states
+    a cache keeps): the same recurrence, so the same lowering (row 05-21)."""
+    return kda_chunk(query, key, value, g, beta, initial_state=initial_state,
+                     output_final_state=output_final_state, use_qk_l2norm_in_kernel=use_qk_l2norm_in_kernel)
 
 
 def gdn_step(query, key, value, g, beta, initial_state=None, output_final_state=False,
@@ -394,7 +426,7 @@ def pending_updates() -> int:
 
 
 REPLACEMENTS = {SSD_FN: ssd_chunk_scan, GDN_FN: gdn_chunk, KDA_FN: kda_chunk, SSD_STEP_FN: ssd_state_update,
-                GDN_STEP_FN: gdn_step, CONV_FN: conv_fn, CONV_STEP_FN: conv_update}
+                GDN_STEP_FN: gdn_step, KDA_STEP_FN: kda_step, CONV_FN: conv_fn, CONV_STEP_FN: conv_update}
 
 
 def _params(target) -> set:

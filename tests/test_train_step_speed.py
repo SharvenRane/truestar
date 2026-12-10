@@ -276,9 +276,21 @@ def _copies(fn):
 @gpu
 def test_gpu_a_batch_passed_as_the_same_memory_is_not_copied_per_replay():
     """The graphed step reads a batch the caller keeps passing as the same tensors where it is: a
-    replay launches no copy, reads what the caller wrote into those tensors since, and gives the
-    plain call's bits; other tensors for that input record the step again with copies and never
-    write the caller's tensors."""
+    replay launches no copy of it (the only device to device copies left are the documented copy
+    backs, ``copied_back``: the step count, a scalar the plan makes anew), reads what the caller
+    wrote into those tensors since, and gives the plain call's bits; other tensors for that input
+    record the step again with copies (one per batch input, counted the same way) and never write
+    the caller's tensors.
+
+    The count was [] before 2026-12-09 and passed only where the profiler missed the replay's
+    memcpy nodes: in a process's first profiler session a graph instantiated before it shows its
+    kernels and its device to host copy but no device to device copy (measured on an L40S, torch
+    2.15.0: the same replay read [cast, DtoH] first and [DtoD, cast, DtoH, DtoD] in any later
+    session), and at 0dbf2d33 a CPU only session earlier in the worker left every later session
+    without CUDA events (6f6ccb40). The replay always held two: the 0 dim step count copied back,
+    and torch.stack of the one index check flag (now read where it is, compiler/runtime.py
+    raise_pending). The profiler is started once before the graph is made, so the count sees them."""
+    _copies(lambda: torch.zeros(4, device="cuda").clone())
     plain, graph = _graph_pair()
     g = torch.Generator().manual_seed(1)
     x, y = torch.randn(128, 32, generator=g).cuda(), torch.randint(0, 10, (128,), generator=g).cuda()
@@ -286,7 +298,8 @@ def test_gpu_a_batch_passed_as_the_same_memory_is_not_copied_per_replay():
         a, b = plain(x, y, lr=1e-2), graph(x, y, lr=1e-2)
         assert all(torch.equal(p, q) for p, q in zip(a, b)), k
     got = _copies(lambda: graph(x, y, lr=1e-2))          # (casts inside the graph are kernels)
-    assert graph._g is not None and [q for q in got if "Device -> Device" in q] == [], got
+    assert graph._g is not None and set(graph.copied_back) <= {"step"}, graph.copied_back
+    assert len([q for q in got if "Device -> Device" in q]) == len(graph.copied_back), got
     assert sorted(graph.bound_batch) == sorted(graph.step_def.batch_inputs)
     plain(x, y, lr=1e-2)
     for k in range(3):                       # the loader fills the same buffers in place
@@ -303,3 +316,6 @@ def test_gpu_a_batch_passed_as_the_same_memory_is_not_copied_per_replay():
     assert graph.recaptures == 1 and graph.bound_batch == [] and torch.equal(x, keep)
     for n, t in plain.carried_state().items():
         assert torch.equal(t, graph.carried_state()[n]), n
+    got = _copies(lambda: graph(x2, y2, lr=1e-2))        # the copying recording: one copy per batch input
+    want = len(graph.copied_back) + len(graph.step_def.batch_inputs)
+    assert len([q for q in got if "Device -> Device" in q]) == want, got

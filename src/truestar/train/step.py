@@ -156,7 +156,7 @@ def build_train_step(model: Program, loss: Loss, optimizer: Optimizer,
                      amp: Optional[AutocastPolicy] = None, scaler: Union[LossScaler, None, str] = "auto",
                      data_parallel: bool = False, name: Optional[str] = None, param_group: bool = False,
                      weights: str = "float32", sr_seed: int = 0,
-                     weight_copies: bool = False, monitor: bool = True) -> TrainStep:
+                     weight_copies: Optional[bool] = None, monitor: bool = True) -> TrainStep:
     """Compose forward, loss, gradient and update into one program.
 
     Args:
@@ -184,9 +184,14 @@ def build_train_step(model: Program, loss: Loss, optimizer: Optimizer,
           (``_weight_copies``): the next step reads it and casts nothing. The copy is the same number the
           cast would give, so every value has the bits of a step without copies; the end to end check
           requires each copy to be, bit for bit, the rounding to nearest even of the new float32 weight
-          that passed its own float64 bar. Needs a policy with float32 master weights and no param group
-          or data parallel average. Off by default while a step with copies cannot always be replayed
-          from a CUDA graph (TS780: a copy moved to another buffer during capture, 2026-11-29).
+          that was accepted end to end. None (the default) keeps copies whenever the step can
+          (``weight_copies_auto``: a bfloat16 policy with float32 master weights, no
+          ``bfloat16_sr`` weights, no param group, no data parallel average; TRUESTAR_WEIGHT_COPIES=0
+          turns the default off); True asks for them (TS2230 where the step cannot), False never keeps
+          them. Measured on an L40S (2026-12-08, scripts/bench_train_amp.py rows, graph side): the
+          weight casts of the forward were 0.21 ms of the mlp step's 1.47 ms, and each copy is written
+          by the kernel that updates its weight. A checkpoint keeps the layout of its step: one saved
+          without copies resumes in a step built with weight_copies=False (TS1388 names it).
         monitor: True (default) computes ``grad_norm`` and the non finite flag over every gradient.
           False (no loss scaler, no clipping: they read both) checks the loss alone for the flag and
           returns ``grad_norm`` as NaN (not computed). Nothing then reads a weight gradient but its
@@ -226,6 +231,8 @@ def build_train_step(model: Program, loss: Loss, optimizer: Optimizer,
 
     g, target_names, n_fwd = loss_and_grad(model, loss, names, amp, scaled=scaler is not None)
     copies: Dict[str, str] = {}
+    if weight_copies is None:
+        weight_copies = weight_copies_auto(amp, sr, param_group, data_parallel)
     if weight_copies:
         if amp is None or sr or param_group or data_parallel:
             raise IRError("weight_copies needs a mixed precision policy with float32 master weights, without "
@@ -360,6 +367,32 @@ def build_train_step(model: Program, loss: Loss, optimizer: Optimizer,
 
 
 WEIGHT_COPY_SUFFIX = ".lowp"
+
+
+def weight_copies_auto(amp: Optional[AutocastPolicy], sr: bool = False, param_group: bool = False,
+                       data_parallel: bool = False) -> bool:
+    """Whether ``build_train_step(weight_copies=None)`` keeps 16 bit weight copies: with a bfloat16
+    policy over float32 master weights, without ``bfloat16_sr`` weights, a param group or a data
+    parallel average (the options copies do not combine with), unless TRUESTAR_WEIGHT_COPIES is 0.
+    The copies change no bit of any value (``_weight_copies``); they save the forward's casts. Not
+    with float16 by default: its loss scaler's overflow flag keeps the update out of the weight
+    gradient kernel, so each copy became a kernel of its own, and the L40S Llama float16 steps were
+    slower with copies (2026-12-08: SGD 1.583 to 1.609 ms, AdamW 1.695 to 1.713 ms);
+    weight_copies=True still keeps them.
+
+    Args:
+        amp: the step's mixed precision policy, or None.
+        sr: the step stores bfloat16 weights rounded stochastically.
+        param_group: the step keeps its params in one flat buffer.
+        data_parallel: the step averages across ranks.
+    Returns:
+        True when the default step keeps copies.
+    """
+    import os
+    if os.environ.get("TRUESTAR_WEIGHT_COPIES", "auto").strip().lower() in ("0", "off", "false"):
+        return False
+    return amp is not None and amp.dtype == torch.bfloat16 and not sr \
+        and not param_group and not data_parallel
 
 
 def _weight_copies(prog: Program, names: Sequence[str], dtype: torch.dtype) -> Tuple[Program, Dict[str, str]]:

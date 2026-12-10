@@ -14,9 +14,11 @@ An experts module is covered when all of these hold, checked on the instance:
   ``_apply_gate`` (gpt-oss's clamped SwiGLU);
 * or Llama 4's dense block (``DENSE_EXPERTS``);
 * an optional norm after each expert: the module's own ``post_expert_norm`` when the class declares
-  ``has_post_expert_norm`` (Muse Spark), or an RMSNorm with one weight row per expert in a subclass
-  listed in ``PER_EXPERT_NORM`` (Ergo). Any other subclass that replaces the experts forward with
-  steps of its own is refused: the static form would run the parent's forward without them.
+  ``has_post_expert_norm`` (Muse Spark), or an RMSNorm with one weight row per expert in a class
+  listed in ``PER_EXPERT_NORM`` (Ergo: a subclass over the decorated projections in transformers
+  5.25, the decorated class itself with ``has_post_expert_norm`` from 5.26). Any other subclass that
+  replaces the experts forward with steps of its own is refused: the static form would run the
+  parent's forward without them.
 
 Lowering is per instance: ``lowered(model)`` replaces each covered experts module's forward by one
 ``torch.ops.truestar.moe_experts`` call (the IR op ``moe_experts``, run routed when compiled; the
@@ -161,8 +163,16 @@ def _post_norm(m: torch.nn.Module, E: int, H: int) -> Tuple[Optional[str], Optio
         return None, (f"its experts class {cls.__name__} replaces the experts forward with steps of its own, "
                       "which the lowering does not read")
     if getattr(m, "has_post_expert_norm", False):
-        if not isinstance(getattr(m, "post_expert_norm", None), torch.nn.Module):
+        norm = getattr(m, "post_expert_norm", None)
+        if not isinstance(norm, torch.nn.Module):
             return None, "its experts apply a norm after each expert, but have no post_expert_norm module"
+        # transformers 5.26 and later (row 05-21): the decorator's flag reaches the class's
+        # ``_apply_post_expert_norm(proj_out, expert_ids)``, and Ergo's experts class is the decorated
+        # class itself with its RMSNorm of one weight row per expert, read with the route's expert id
+        w = getattr(norm, "weight", None)
+        if (PER_EXPERT_NORM.get(cls.__name__) == cls.__module__ and isinstance(w, torch.Tensor)
+                and tuple(w.shape) == (E, H) and isinstance(getattr(norm, "eps", None), float)):
+            return "per_expert", None
         return "module", None
     return "", None
 
@@ -223,7 +233,10 @@ def experts_reason(m: torch.nn.Module, check: bool = False) -> Optional[str]:
     run the float64 check of the static form (moe/known.py; cached)."""
     from .known import float64_reason, forward_reason
     cls = type(m)
-    why = forward_reason(m, listed=PER_EXPERT_NORM.get(cls.__name__) == cls.__module__)
+    # listed: the 5.25 layout, a subclass with its own forward over the decorated projections; from
+    # 5.26 the listed class is decorated itself (has_post_expert_norm) and has one forward
+    listed = PER_EXPERT_NORM.get(cls.__name__) == cls.__module__ and not getattr(m, "has_post_expert_norm", False)
+    why = forward_reason(m, listed=listed)
     if why is not None:
         return why
     if cls.__name__ in DENSE_EXPERTS:
@@ -403,17 +416,51 @@ def _legacy_gptoss_forward(self, hidden_states, router_indices=None, routing_wei
 # expert). ``_legacy_block_forward`` runs the same ops in the same order, with the per expert loop
 # over the tokens each expert got replaced by the static form (every expert on every token, the
 # unrouted ones adding an exact zero), which torch.export traces without a data dependent size.
-LEGACY_BLOCKS = {"Qwen3NextSparseMoeBlock": "transformers.models.qwen3_next.modeling_qwen3_next"}
+# DeepSeek V2's MoE as its Hub code writes it (DeepSeek V2, V2.5, VL2 and OCR, modeling_deepseek or
+# modeling_deepseekv2 under transformers_modules): a MoEGate router returning (indices, weights,
+# aux), a list of MLP experts dispatched by moe_infer (a sort of the routes and a Python loop over
+# the counts), a shared expert added after. ``_legacy_deepseek_forward`` keeps the router as written
+# and replaces moe_infer by the static form. Listed as "hub:" and the code file names it ships in.
+LEGACY_BLOCKS = {"Qwen3NextSparseMoeBlock": "transformers.models.qwen3_next.modeling_qwen3_next",
+                 "DeepseekV2MoE": "hub:modeling_deepseek,modeling_deepseekv2"}
+
+
+def _listed_block(cls: type) -> bool:
+    want = LEGACY_BLOCKS.get(cls.__name__)
+    if want is None:
+        return False
+    if want.startswith("hub:"):     # Hub code: transformers_modules.<repo or revision>.<file>
+        mod = cls.__module__
+        return mod.startswith("transformers_modules.") and mod.rsplit(".", 1)[-1] in want[4:].split(",")
+    return want == cls.__module__
+
+
+def _deepseek_hub_reason(b: torch.nn.Module) -> Optional[str]:
+    if b.training:
+        return "in training mode its block adds an auxiliary loss through the routing, which the static form does not"
+    if getattr(b, "ep_size", 1) != 1:
+        return "its experts are split across ranks (ep_size > 1)"
+    ex, gate, cfg = getattr(b, "experts", None), getattr(b, "gate", None), getattr(b, "config", None)
+    n = getattr(cfg, "n_routed_experts", None)
+    if not isinstance(ex, torch.nn.ModuleList) or len(ex) != n or any(e is None for e in ex):
+        return "its experts are not a full list of n_routed_experts modules"
+    if type(gate).__name__ != "MoEGate" or not isinstance(getattr(gate, "top_k", None), int):
+        return "its router is not a MoEGate with an integer top_k"
+    if (getattr(cfg, "n_shared_experts", None) is not None) != hasattr(b, "shared_experts"):
+        return "its shared expert does not match n_shared_experts"
+    return None
 
 
 def _legacy_block_reason(b: torch.nn.Module) -> Optional[str]:
     cls = type(b)
-    if LEGACY_BLOCKS.get(cls.__name__) != cls.__module__:
+    if not _listed_block(cls):
         return "not a listed 4.x MoE block"
     from .known import forward_reason
     why = forward_reason(b)
     if why is not None:
         return why
+    if cls.__name__ == "DeepseekV2MoE":
+        return _deepseek_hub_reason(b)
     ex = getattr(b, "experts", None)
     if not isinstance(ex, torch.nn.ModuleList) or len(ex) != getattr(b, "num_experts", -1):
         return "its experts are not a list of num_experts modules"
@@ -436,6 +483,20 @@ def _legacy_block_forward(self, hidden_states):
     out = static_experts_fn(x, idx, w, len(self.experts), lambda t, e: self.experts[e](t))
     shared = torch.sigmoid(self.shared_expert_gate(x)) * self.shared_expert(x)
     return (out + shared).reshape(batch, seq, hdim), logits
+
+
+def _legacy_deepseek_forward(self, hidden_states):
+    """DeepSeek V2's Hub MoE block in eval: the router as written, then moe_infer's sum over each
+    token's routes (expert outputs weighted in the weights' dtype) in the static form, then the
+    shared expert."""
+    shape = hidden_states.shape
+    idx, w, _ = self.gate(hidden_states)
+    x = hidden_states.view(-1, shape[-1])
+    y = static_experts_fn(x, idx, w, len(self.experts), lambda t, e: self.experts[e](t), w.dtype)
+    y = y.to(x.dtype).view(*shape)
+    if self.config.n_shared_experts is not None:
+        y = y + self.shared_experts(hidden_states)
+    return y
 
 
 def _grouped_forward(self, hidden_states, top_k_index, top_k_weights):
@@ -482,7 +543,8 @@ def lowered(model: torch.nn.Module) -> Iterator[Dict[str, object]]:
         m = mods[c]
         if type(m).__name__ in LEGACY_BLOCKS:
             saved.append((m, m.__dict__.get("forward")))
-            m.forward = types.MethodType(_legacy_block_forward, m)
+            f = _legacy_deepseek_forward if type(m).__name__ == "DeepseekV2MoE" else _legacy_block_forward
+            m.forward = types.MethodType(f, m)
             continue
         if _is_legacy_gptoss(m):
             saved.append((m, m.__dict__.get("forward")))

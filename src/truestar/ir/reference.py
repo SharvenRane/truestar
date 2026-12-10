@@ -888,6 +888,22 @@ def device_peak_bytes(prog: Program, inputs, known=None) -> int:
     return peak
 
 
+def all_values_bytes(prog: Program, inputs, known=None) -> int:
+    """The bytes ``run(prog, *inputs, return_all=True)`` holds once it has run: every input, param and
+    node result at once (floats as float64), since return_all frees nothing. The branch flip diagnosis
+    of the end to end check (runtime ``_branch_flips``) asks it before such a run."""
+    bindings = bind_symbols(prog, inputs, known)
+    total = 0
+    values = list(prog.inputs) + list(prog.params) + [o for n in prog.nodes for o in n.outputs if o is not None]
+    for v in values:
+        n = 1
+        for d in v.type.shape:
+            n *= int(eval_dim(d, bindings))
+        total += n * (8 if v.type.dtype.is_floating_point
+                      else max(1, torch.empty((), dtype=v.type.dtype).element_size()))
+    return total
+
+
 def _run_on_device(prog: Program, inputs, known, return_all: bool, dev: torch.device, overrides=None,
                    capture=None, keep_patches: bool = False):
     bindings = bind_symbols(prog, inputs, known)

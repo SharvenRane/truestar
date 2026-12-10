@@ -23,6 +23,7 @@ import torch.multiprocessing as mp
 
 import truestar
 from truestar import Tensor, nn, optim
+from truestar.interop.safeload import load_structured, save_structured
 
 D, C, WORLD, B, STEPS = 12, 3, 2, 16, 4
 net = nn.Sequential(nn.Linear(D, 32), nn.GELU(), nn.Linear(32, C))
@@ -60,7 +61,8 @@ def rank_main(rank, port, out_dir):
     for i in range(STEPS):
         x, y = batch(i)
         ts, r = step(ts, x[rows], y[rows])
-    torch.save({"params": ts.params, "loss": r.loss}, os.path.join(out_dir, f"rank{rank}.pt"))
+    save_structured({"params": ts.params, "loss": r.loss}, os.path.join(out_dir, f"rank{rank}.safetensors"),
+                    scalars=True)
     torch.distributed.destroy_process_group()
 
 
@@ -85,7 +87,7 @@ def leaves(tree, prefix=""):
 if __name__ == "__main__":
     out = tempfile.mkdtemp()
     mp.spawn(rank_main, args=(free_port(), out), nprocs=WORLD, join=True)
-    ranks = [torch.load(os.path.join(out, f"rank{r}.pt"), weights_only=True) for r in range(WORLD)]
+    ranks = [load_structured(os.path.join(out, f"rank{r}.safetensors")) for r in range(WORLD)]
 
     single = make_step(accumulate=WORLD)
     ts = single.init(net.init(seed=0))

@@ -91,7 +91,7 @@ Args:
 
 ## replay
 
-function: `replay(run_dir, step, spec_path=None, rows_top=3)`
+function: `replay(run_dir, step, spec_path=None, rows_top=3, *, allow_pickle=False)`
 
 ```text
 Rerun `step` of a `SpikeWatch` run from the last checkpoint before it and classify the spike.
@@ -101,6 +101,9 @@ Args:
     step: the step to replay.
     spec_path: the spec file (default: the one recorded in the run's meta.json).
     rows_top: for a data verdict, the most rows to name.
+    allow_pickle: keyword, True reads ``.pt`` checkpoints and batches (run folders written before
+        0.5) in a separate process; default False refuses them with TS1980. Use it only on a
+        folder you wrote: reading a pickle can run code.
 
 Returns:
     A `ReplayReport`.
@@ -108,6 +111,9 @@ Returns:
 Raises:
     ReplayError: the directory is not a run, the step is not logged, no checkpoint precedes it, a batch was not saved or no finite
         loss was logged before it.
+    SafeLoadError: TS1980 for a ``.pt`` file without ``allow_pickle``; TS1985 for a file whose
+        sha256 is not the one recorded when it was written; TS1983 when a loaded value is not the
+        stored one.
 ```
 
 ## Shadow

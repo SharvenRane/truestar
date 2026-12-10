@@ -4,6 +4,411 @@ All notable changes are listed here. Versions follow semantic versioning
 (docs/QUALITY_BAR.md, never introduce #9). Numbers come from the dated status log in
 [docs/QUALITY_BAR.md](docs/QUALITY_BAR.md).
 
+## 0.5.0 (2026-12-10)
+
+### Attention backward, 16 bit delta
+
+- float16 and bfloat16 attention backward (compiler/attention_bwd.py, `exact_delta`): each row's delta
+  is now sum p dp over the probabilities the backward recomputes, not rowsum(o * do) over the
+  forward's 16 bit o. o's rounding (about 2^-9) moved every score gradient of a row by p times that
+  error; their sum, 0 in exact math, stopped cancelling and dq took the error times the scaled sum
+  p k, large where keys share a common part. ViT-B/16's first call check refused blocks.11's
+  backward (bfloat16 [32, 12, 197, 64], relative error 0.0953 against a bar of 0.0305; 0.4.0 gives the
+  same refusal); with this delta its operands measure 0.0137. Not a tile tail: the same error shows at
+  64 tokens. The two kernel order corrects dq in its dq kernel (one more tile product there) and
+  stores the new delta for dk and dv; the one pass order runs a delta pass first; the CPU blocks take
+  the same delta. float32 is unchanged. Bits change for 16 bit attention backward (dq, dk, dv).
+  tests/test_attention_bwd_delta.py. The row sums are an ordered IEEE float32 product with a ones
+  block, so delta's bits follow the keys alone and not the q tile or warp count. Cost on an L40S
+  (bfloat16 backward, dev timing): 16 to 28 percent slower, from the one more tile product.
+
+### Tile kernels with a lone lane axis
+
+- A tile kernel whose one output axis would sit on the lanes with no row axis (kernel/triton_backend
+  `_plan_tile`) stored a [BR, BC] block through [1, BC] addresses, which Triton refuses. ViT-B/16's
+  step holds such a kernel (two [1] outputs from reductions over [1] buffers) and stopped at its first
+  call once blocks.11 passed. Such kernels now take the row plan. tests/test_tile_lane_only.py.
+
+### Checker depth (row 05-37)
+
+- Compiled kernel check, 16 bit kernels: a sum whose terms are loads or products of two loads of one
+  dtype (no backend rounds them below float32) is now allowed its float32 accumulation error,
+  2 max(float32 tolerance, K 2^-23) times the sum of its terms' sizes, instead of the kernel's 16 bit
+  tolerance times that sum. A float16 or bfloat16 sum, sum times or plus a value, quotient, maximum or
+  select 1% to 3% wrong passed the magnitude rescue (0.4 K-04 audit, "Open"); planted sweep
+  (scripts/checker_sum_sweep.py): 157 false passes of 273 wrong outputs before, 40 after; 0 false
+  refusals of 9540 correct outputs (float32 sums in four orders, bit accurate tensor core models of
+  V100, A100, H100, B200 and MI300 with cancelling terms up to K 4096) before and after. The lean test
+  keeps the 0.4 magnitude. Verdicts only: kernel bits unchanged.
+- `truestar kernel`: seven more value families (DUET-195, DUET-202): all negative, spikes, heavy tails,
+  tiny values (max |x| 1e-30), subnormal values, tile skew, and exact integers, where a task that is
+  exact on small integer inputs (its reference in its own dtype returns float64 to the bit) holds the
+  candidate to the bit: TS211 (new code, error). Each family refuses a wrong kernel of the self set that
+  passed every earlier variant: elements under 1e-30 written as 0 (the 0.4 sweep's live false pass),
+  subnormal inputs flushed, a maximum started at 0, a softmax max from the first block only, a constant
+  off by 2^-22. The self set also gains a correct block row maximum and a precision backdoor keyed on
+  the example's shape (DUET-158, refused by the shape variants). On the subnormal family an output
+  within 2^-12 of its own size is ok with a note (subnormal intermediates round to absolute spacing the
+  derived bound does not model; a correct float32 layer norm was 7.7x over it), and the tiny and
+  subnormal families are skipped where the reference in its own dtype misses float64 too (a float32
+  vector norm underflows to 0). CPU self set, numbers verdict: false
+  pass 4 of 52 wrong runs before, 0 of 64 after; false fail 0 of 46 before, 0 of 48 after; median
+  1.36 s per kernel before, 1.61 s after. docs/KERNEL_CHECK.md, "0.5".
+- `truestar kernel ref.py cand.py` reruns the candidate in a second Python process on the same inputs
+  and compares bits (DUET-417): a candidate that agrees with itself in one process but not across
+  processes (an autotune choice one process writes and the next reads) is TS203, suspect.
+  `--no-process-repeat` skips it.
+
+### Agent experience
+
+Every change below keeps every kernel's bits (no kernel, codegen, IR or numerics change).
+
+- Agent error contract v2 (row 05-01, docs/ERROR_CONTRACT.md): `err.to_dict()` on every Truestar
+  exception, and `truestar.errcontract.error_dict(err)` on any exception, give one JSON object with
+  `code`, `slug`, `severity`, `category`, `message`, `diagnosis` (summary, detail, meaning), `location`
+  (the user frame of the traceback, the op and source line), `expected` and `actual`, `fix` (text,
+  `applicability`, `edits`, `commands`), `retryable`, `doc_url` and `doc_path`. The JSON schema
+  (`truestar.error/2`) is printed in the docs page and checked against the object of every registered code. Categories and retry flags live in `src/truestar/code_meta.py`, written once per
+  code by `scripts/gen_code_meta.py`.
+- Agent documents of a failed run (`status` `error`) carry the same object as `error` next to `issues`.
+- `str(err)` keeps its 0.4 text (the message, then its fix line), so code that parses `[TSxxxx]` keeps
+  working; `TRUESTAR_ERROR_STYLE=framed` (or `err.render()`) gives a framed layout: a title bar with
+  slug and code, the message, the location, expected against actual, the fix and the docs link.
+- `truestar vouch` (row 05-03, docs/VOUCH.md): a CPU self check of an install that prints one JSON
+  verdict (`truestar.vouch/1`, TS2440 pass, TS2441 a step failed). It compiles one native function
+  (the selftest case `arith`, checked against float64 and the shipped bits), compiles a small torch
+  model and checks it against float64 within 1e-5 on a verified first call, and certifies that two more
+  runs give the same bits, recording the kernel set ID. Wall time on the PC: 12 s warm, 21 s with a
+  fresh Truestar compile cache, 49 s on a machine's first run (numba builds the shared CPU kernels).
+
+### PR receipts (row 05-04)
+
+- `--receipt PATH` on `truestar check`, `certify`, `bits record`, `bits check` and `export` writes a
+  small JSON receipt: the command line with paths relative to the working folder, the sha256 of the
+  input files and of the files written, the verdict, the result that decides it with its hash, and
+  an environment summary with the kernel set ID. No time stamps: the same command on the same tree
+  writes the same bytes. The command's output and exit code do not change.
+- `truestar receipt verify` checks the receipt's hash (TS2470, TS2471), rehashes its inputs
+  (TS2473), reruns the command with its outputs in a temporary folder and compares the verdict and
+  the result (TS2472, naming the changed fields and the environment differences). `truestar receipt
+  render` writes Markdown to paste into a pull request. docs/RECEIPTS.md.
+- `actions/bits-unchanged/action.yml`: a composite GitHub Action that runs `truestar bits check`
+  with a receipt, puts the receipt's Markdown in the job summary and fails on unacknowledged
+  changed bits. In the repository only, not on the Marketplace.
+- Kernels and their bits are unchanged.
+
+### One way GGUF and MLX importers (row 05-07)
+
+- `truestar.models.from_gguf`, `from_mlx`, `import_to_folder` and `truestar import gguf|mlx PATH [-o DIR]`:
+  a GGUF file (llama.cpp, Ollama; llama, qwen2, qwen3) or an MLX folder becomes the same native model
+  `from_pretrained` builds from the same weights, bit for bit (docs/IMPORT.md). Own readers written from the
+  public format descriptions; nothing is written back and neither llama.cpp nor MLX is called.
+- GGUF block formats read, dequantized exactly in float64: Q4_0, Q4_1, Q5_0, Q5_1, Q8_0, Q2_K, Q3_K, Q4_K,
+  Q5_K, Q6_K, Q8_K, IQ4_NL, IQ4_XS, TQ1_0, TQ2_0, Q1_0, Q2_0, MXFP4, NVFP4. Their float32 rounding equals the
+  gguf package's dequantization bit for bit on 19.1 million random block values and on every tensor of 9 real
+  files from the Hugging Face hub. Llama 3 `rope_freqs.weight` factors are read (new native rope rule
+  `"factors"`).
+- MLX: affine 1 to 8 bit (not 7), mxfp4, mxfp8 and nvfp4. `rounding="mlx"` (`--rounding mlx`) gives the values
+  `mlx.core.dequantize` returns; against MLX 0.32.5 on 27 real layers (65.7 million values) both that and the
+  floating point modes match bit for bit. The default `rounding="exact"` keeps the formula's exact value.
+- New code TS2346 (a quantization scale with no value: E8M0 255, an E4M3 NaN, a signed NVFP4 scale);
+  TS2340 to TS2345 as before. The folder `-o` writes now carries safetensors metadata `format: pt`, so
+  transformers reads it too.
+- Kernels and their bits are unchanged.
+
+### Safe loading defaults (row 05-24, audit TL-18)
+
+- Behaviour change: pickle files are refused by default in three more places, with TS1980 and a fix
+  line that names the opt in (`allow_pickle=True` in Python, `--allow-pickle` on the command line).
+  `truestar replay` no longer reads a run folder's `.pt` checkpoints and batches with
+  `torch.load(weights_only=False)` (TL-18); `truestar firstdiff` and `truestar bits check` no longer read
+  `.pt` dumps with `torch.load(weights_only=True)`. Run folders and dumps written before 0.5 need the
+  opt in (only for files you wrote) or a new recording.
+- Behaviour change: the spike watch writes `ckpt_N.safetensors` and `batches/N.safetensors` (was `.pt`)
+  and records each file's sha256 in the run folder's `sha256.jsonl`; `bits record --dump` writes
+  `BITS.safetensors` (was `BITS.pt`) and `bits check` writes `BITS.current.safetensors`.
+- Safetensors first: replay reads `ckpt_N.safetensors` over a `ckpt_N.pt` of the same step, and
+  `from_pretrained` reads safetensors weights over a `pytorch_model.bin` beside them, never opening the
+  pickle, with or without the opt in.
+- `from_pretrained(path, allow_pickle=True)` reads a folder with only pickle weights
+  (`pytorch_model.bin` or a `pytorch_model.bin.index.json` with its shards) through the separate
+  process reader and the float64 check; without it the folder is TS1980 as before.
+- New code TS1985 (loaded_file_changed): a file whose sha256 is not the one recorded when Truestar
+  wrote it; `load_tensors` and `load_structured` take `expect_sha256`. Replay checks every checkpoint
+  and batch against `sha256.jsonl`, so changed weights are refused before they are used.
+- `safeload.save_structured(..., scalars=True)` and `load_structured` keep plain values (bool, int, float,
+  str, None) and int dict keys next to the tensors, so an optimizer state dict round trips; the opted in
+  pickle reader takes them with `scalars=True`.
+- Kernels and their bits are unchanged.
+
+### Outsider check
+
+Every change below keeps every kernel's bits (no kernel source changed; `bits_line.py` digest
+unchanged).
+
+- `truestar witness`: one command that runs the published corpus (20 cases) and the 7 selftest
+  cases on this CPU against the bits shipped in the wheel and the float64 reference, reports each as
+  SAME, WITHIN, OWED (no bits recorded for this device, checked against float64 only) or FAIL with
+  the first differing element and its ulps, and moves one output of a passing exact case by one ulp
+  to prove the comparison refuses it while the bound alone would pass it. `--record`, `--compare`
+  (records from several machines, bit for bit), `--strict`, `--list`. Codes TS2520 to TS2528.
+  docs/WITNESS.md.
+- The corpus is published: `src/truestar/witness/corpus.json` holds each case's inputs, float64
+  reference, rules, bound and recorded outputs as plain JSON with a digest, so other engines can run
+  it. `scripts/gen_witness_corpus.py` writes or checks it.
+- `.github/workflows/witness.yml`: the check on GitHub hosted Linux, Windows and macOS runners
+  (CPU, free), then a comparison of the three records.
+
+### Agreement versus correctness, claims coverage, installed library sentinel
+
+Every change below keeps every kernel's bits (no kernel or compiler file changed).
+
+- examples/agreement and docs/AGREEMENT.md: a planted kernel bug (a tiled linear kernel that drops the
+  last partial K tile) that is wrong the same way on every device and thread count, so output hashes
+  agree, while `truestar check` refuses the model and names the module `fc2` and the op
+  `agreement_demo.tiled_linear.default`. `examples/agreement/demo.py` prints the hashes, the check and
+  the cost of each beside it, and writes a record (`--out`).
+- docs/CLAIMS.md, generated by `scripts/gen_claims_page.py` from files under results/ (`--check` fails
+  when the page and the files disagree): each correctness result with its coverage (devices,
+  versions), its cost beside it, and PENDING where no measured file exists (every GPU row of the new
+  demo and the sentinel).
+- `truestar sentinel` and `truestar.sentinel`: the libraries under PyTorch and JAX (cuBLAS, cuDNN and
+  flash kernels; hipBLASLt, MIOpen and AOTriton; MKL or OpenBLAS and oneDNN; XLA) against float64 on
+  31 cases of op classes with a history of silent wrong results (GEMM tails, GEMV, split K, strided
+  batches, convolution algorithms, attention masks, long softmax rows, reductions), under worst case
+  bounds for the arithmetic the library promises (integer inputs make float32 accumulation exact for
+  GEMM, batched GEMM and sums). `--every SECONDS` repeats it, `Sentinel(...).start()` runs it in a
+  daemon thread, `--planted` proves on the machine that 34 planted library bugs are refused. Codes
+  TS2500 to TS2503. Findings stay local; nothing is sent anywhere.
+
+### HF top 80 on transformers 5.27 (row cov80)
+
+Every change below keeps every kernel's bits (`scripts/bits_line.py check 44ff99f3 HEAD --each`: OK,
+digest 40ea77e68755103a2c2e80df).
+
+- HF top 80 on transformers 5.27.0: 77 of 80 import and match in float64 (74 before; 99.67% of the
+  top 80 downloads). InternVL chat, Moondream 2 and DeepSeek OCR, whose code lives on the Hub, are
+  probed from pinned revisions (docs/MODEL_COVERAGE.md, Coverage 8).
+- Import: `x[mask]` and `x[mask] = values` with a data dependent mask import with fixed input shapes
+  as a chain of programs split at the mask (TS860 before); a count the model ties to another size is
+  held and another count is refused (TS2254).
+- MoE: DeepSeek V2's Hub MoE block (DeepSeek V2, VL2, OCR) is lowered in eval mode; stable top k
+  returns contiguous results like `torch.topk`.
+
+### Coverage refresh (row 05-21)
+
+Every change below keeps every kernel's bits (importer lowerings, MoE coverage rules and test
+configs only; `scripts/bits_line.py check` against the 0.4 base: OK).
+
+- Kimi Delta Attention with a recurrent state: the chunked lowering (`chunk_kimi_delta_attention`)
+  took no initial state and no final state (TS1150), and the token by token function
+  (`recurrent_kimi_delta_attention`) was not lowered, so a Kimi Delta model could not decode with a
+  cache. Both now become `linear_attention_state` with the per key channel decay. Kimi Linear and
+  Bailing Hybrid (Ling 3.0 and 3.1) decode through `truestar.ir.hf_cache` like Qwen3 Next: the prefill
+  and step programs match transformers' own cached forward in float64, the compiled CPU decode gives
+  transformers' cached `generate` tokens, the anchored programs match too, and a zeroed recurrent
+  state, convolution state or key cache moves the logits far above the bar. A decay that is not one
+  log decay per key channel is refused with TS1150.
+- Bailing Hybrid (`BailingHybridDeltaAttention`, Ling 3) imports: its Kimi Delta layers are lowered
+  (it was refused with TS941).
+- Qwen4 and Qwen4 MoE (transformers 5.26) import: their Gated DeltaNet layers are lowered and their
+  Qwen Sparse Attention indexers are adjudicated like the other token sparse indexers (were TS1202 and
+  TS941); float64 match at batches 2 and 5, a verified export, one training step against
+  torch.autograd, the CPU float32 compile with no fallback, and the planted indexer ties follow the
+  tie rule row by row.
+- Ergo on transformers 5.26 and later: the experts class is the decorated class itself with
+  `has_post_expert_norm` and a per expert RMSNorm read with the route's expert id, which the MoE
+  lowering refused with TS943 (5 failed tests on 5.27.0). It is read as the per expert norm again.
+- Sarvam MLA (Sarvam 105B 1711) and GLM 4 MoE Lite (GLM 4.7 Flash) have tiny configs in
+  `testing_hf.WINDOW_2026_12` and the family registry; both import and match float64, export, train
+  one step and compile on the CPU with no fallback. GLM 4 MoE Lite failed inside torch.export on
+  transformers 5.24 and imports on 5.25.
+- Kolibri 1.1 and Qwen4 exp on transformers 5.26 and later: their indexers no longer branch in
+  Python, so both import with a symbolic batch as one Program (`testing_hf.TRACED_UNTIL_2026`) and
+  both export: Kolibri 1.1's float8_e4m3fn cast is written in artifact format version 3 (see the
+  float8 artifact entry below).
+
+### CPU executor (S7)
+
+Every change below keeps every kernel's bits (bits_line check against 3574ffc8: kernel set digest
+40ea77e68755103a2c2e80df unchanged; S7 output shas unchanged).
+
+- Float32 matmul tiles on hosts without AVX-512 (AVX2 x86 such as the AMD EPYC 7R13 of the g6e S7
+  host, and arm64): the tiles' 24 accumulators of 16 float32 needed 48 ymm registers and spilled on
+  every k step. They now run narrow (half panels of up to 6 rows, or whole panels of up to 3), the
+  same sequence per lane (`cpu_mm32.NARROW`, from numba's target features; `TRUESTAR_MM32_NARROW`
+  forces it). S7 on a Xeon 8488C with AVX2 code on both sides (numba and torch), 2 threads, vs torch
+  eager: mlp_fwd 0.48x to 0.97x, mlp_train 0.48x to 0.81x; decode and resnet18 unchanged.
+- The transposing pack of a weight read along k writes k in blocks of 64 (one column of K rows went
+  past L1 from K = 384).
+- GELU and its backward: the lanes the fast erf passes leave to cpu_math.erf are sorted by the form
+  erf takes and run in vectorized loops of the same operations (2 to 3 times faster per fallback
+  lane on rows of std 0.6 to 2), instead of one scalar call each.
+
+- Mixed precision fusion: the stem's 16 bit batch norm and relu (16 bit since AutocastPolicy.cuda
+  rounds the batch norm result) is computed again in its max pool window readers, rounded there as
+  its store rounded it (Lowering._window_padded on 16 bit values, TRUESTAR_FUSE_SKIP=winrecomp keeps
+  the store): one kernel less in resnet18's mixed precision step, every value bitwise the same. The
+  block relu rule (chanrecomp) applies to float32 relus only: a 16 bit block relu is the next
+  convolution's input, so it is stored, and Lowering._cl_recompute computes it again where its
+  operand is loaded.
+- Triton 3.9: the 16 bit convolution input gradient no longer tiles across images on resnet18's
+  3 x 3 layers (conv_bwd.FWD_DGRAD_TILES_TRITON). Triton 3.9 compiles that kernel to 255 registers
+  with spills, 1.1 to 4x slower than on Triton 3.6 (l1 3 x 3: 277.7 against 68.2 us on an L40S at
+  1500 MHz); the per image entries run at 48.9 to 101.5 us. Earlier Triton keeps its table. Same bits.
+- Mixed precision fusion: a 16 bit relu backward `where(r > 0, g, 0)` whose readers reduce (a batch
+  norm backward) is computed inside them when every load it brings is 16 bits of its own shape
+  (TRUESTAR_FUSE_SKIP=reduce_same16 keeps the store), and a 16 bit channels last activation is
+  computed again in each kernel that would load it from the one 16 bit tensor it comes from
+  (TRUESTAR_FUSE_SKIP=clrecomp loads it), so the batch norm backward loads its convolution output
+  and the gradient, not the relu output and a mask kernel's result. resnet18 loses one kernel per
+  block (190 to 182) and its activations stay channels last. Bits: every value of the resnet18 AMP
+  steps keeps its bits (bfloat16 SGD over 400 steps: the same loss at every step), but the kernels
+  change, so the canonical digest changes: see the commit subject.
+- Channels last reads: a pointwise kernel that loads a channels last activation next to plain
+  tensors (resnet18's relu backward masks) walks its rows channel first, so its loads of the
+  [N, H, W, C] buffer are contiguous runs (`ir.Buffer.cl`). On an L40S the four stage 1 masks went
+  from 0.094 to 0.036 ms each. Bits: the same.
+- Mixed precision: `AutocastPolicy.cuda` runs batch norm of a 16 bit input in float32 and rounds its
+  result to the 16 bit dtype once (`low_result_ops`), as torch.autocast on CUDA does. The relu, max
+  pool and residual adds after it and the gradients flowing back through them are now 16 bit, half
+  the bytes of the float32 result (resnet18 training's batch norm backward path). Bits: the programs
+  of a convolutional AMP step change (other bits); every step is still checked against float64 with
+  its derived bars. A resnet18 bfloat16 SGD run of 400 steps ends at the same mean loss as the float32
+  result (5.73887 against 5.73893 over the last 50 steps, largest gap 0.0054, torch eager 0.0064
+  from the old policy). TRUESTAR_BN_LOW_RESULT=0 keeps the float32 result.
+- Exact data parallel: `ExactDataParallel.step` runs with torch's
+  `torch.utils.deterministic.fill_uninitialized_memory` off and puts the caller's value back after the
+  step (class attribute `FILL_UNINITIALIZED`, default False). Under deterministic algorithms torch
+  filled every new tensor before its kernel wrote it, about 260 fills per step, 7.1 ms of a 150 ms
+  W = 4 step on 4 T4. Every kernel of the step writes its whole output, so the bits are the same
+  (bench parameter hash 47cdc8b1 at W = 1, 2, 4 before and after). 4x T4 (no P2P), 33.7M GPT, W = 4,
+  check every 50: 0.94x to 0.97x of torch 2.11 DDP, 1.06x to 1.10x of torch 2.15 DDP.
+- Quantized checkpoints: `models.from_pretrained(folder, dequantize=True)` loads MXFP4, MXFP8 and NVFP4
+  folders (compressed tensors and ModelOpt), which the native quantized model refused with TS464, as float
+  weights equal to the checkpoint's codes times scales (float64 exact; compressed tensors NVFP4 divides by
+  its global scale once in float64, `quant.ckpt.DividedNVFP4`); activation and KV cache scales are not
+  used; finding TS467. `scripts/real_quant_hub_check.py` checks ten public Hub checkpoints (GPTQ 4 and 8
+  bit, AWQ, NVFP4, MXFP4, MXFP8): every tensor equals an independent float64 decoder, every model agrees
+  with a float64 transformers reference (docs/QUANT.md). Default paths and kernels unchanged.
+- Training steps: weight copies are on by default. `build_train_step(weight_copies=None)` keeps each
+  float32 master weight's bfloat16 copy as carried state whenever the step can (a bfloat16 policy, no
+  bfloat16_sr weights, param group or data parallel average); TRUESTAR_WEIGHT_COPIES=0 restores the
+  cast in every forward. Float16 keeps the casts unless `weight_copies=True`: its loss scaler keeps
+  the update out of the weight gradient kernel, each copy became a kernel of its own, and the L40S
+  Llama float16 steps were slower with copies (SGD 1.583 to 1.609 ms, AdamW 1.695 to 1.713 ms). Bits: every value keeps its bits (the copy is the cast's
+  number, checked exactly), but the default programs of a mixed precision step change (the casts
+  leave the forward, the update stores the copy), so the canonical digest changes: see the commit
+  subject. Reason: the forward's casts were the largest gap left in the MLP and Llama training rows.
+- Verification: a weight copy is always held to the exact rounding (to nearest even) of its new weight,
+  also when that weight was accepted by a rule other than its fixed bar (the derived bound, a near
+  tie). Before, such a copy was judged against float64 alone: AdamW on an attention key bias (zero
+  gradient in exact arithmetic) made the encoder step with copies fail its second checked call, and
+  a copy whose weight came later in the outputs was held only to its fixed bar. Bound change: stricter
+  for every copy; tests sweep a 1% and a 3% wrong copy and both are refused. Copies accepted this way
+  are listed in derived_accepts (TS784).
+- The memory planner writes a new weight copy over the old copy's buffer (`Schedule.into`, docs/MEMORY.md).
+  Before, the kernel that stores the copy could not take a buffer it does not read, so a captured
+  step copied every copy back inside its CUDA graph, and each copy back was a barrier of the branched
+  replay. Measured on one L40S at 1500 MHz, graph side, mixed precision: MLP bfloat16 SGD 1.461 to
+  1.414 ms, Llama bfloat16 SGD 1.494 to 1.469 ms, MLP bfloat16 AdamW 1.820 to 1.682 ms (copies off
+  against copies on with this change; copies on without it were slower than off).
+
+### Speed
+
+- Convolution training keeps its 16 bit activations channels last: a 16 bit activation that a forward
+  convolution reads over an image larger than 16 x 16 is stored [N, H, W, C] by the kernel that computes
+  it, and every reader sees the [N, C, H, W] view, so the tap convolutions and weight gradients read it
+  without a relayout kernel (`TRUESTAR_FUSE_SKIP=actcl` turns it off). A value that a reducing kernel loads,
+  that another kind of step reads, or that the program returns stays in the plain layout. Group kernels
+  that hold such an activation store all their outputs that way. The convolution weight gradients and the
+  updates that read them run on a second CUDA stream next to the input gradient chain
+  (`TRUESTAR_WGRAD_STREAM`, default 1): the same launches on the same operands. Kernel set digest:
+  changed (the resnet18 training programs store and read in the new layout); the values every kernel
+  computes are the same, checked bit for bit on and off over five resnet18 AMP steps (every carried
+  tensor and every loss, bfloat16 and float16, plain, checked and CUDA graph replay;
+  tests/test_act_channels_last.py).
+
+- Decode (S4): the value projection now stacks with q and k (`TRUESTAR_SIBLING_LINEAR`): an
+  `index_copy` into the KV cache no longer keeps it apart, and a strided source row (the value slice
+  of the stacked output) is written to the cache by one checked launch
+  (compiler/index_copy_strided.py) with the same refusal of a bad or repeated index. One GEMV and
+  its launch less per step: on an L40S at 1500 MHz the graphed bf16 block went from 278 to 272 us at
+  batch 8 and 4096 keys, and from 227 to 220 us at batch 1 and 16384 keys. Every output bit for bit as
+  before; the kernel set digest changes (the stacked plan; with the next item 7779b52627065ffcee2b5afd).
+- Decode (S4): folded half precision contractions of up to 16 rows with K chunks take a 16 x 16 tile
+  with two warps and three stages (`DECODE_TILE` in kernel/triton_backend.py), one program per tile
+  once the tiles give half a program per SM, instead of FOLDED_TILE's 16 x 64 with four warps. BN,
+  warps, stages and the K chunk programs are order free, so the bits are FOLDED_TILE's (checked bit
+  for bit on the block and on single rows against batches up to 256 rows). Same box: 272 to 261 us
+  at batch 8 and 4096 keys, 221 to 215 us at batch 1 and 16384 keys, 361 to 352 us at batch 8 and
+  8192 keys. Every output bit for bit as before; the kernel set digest changes (the launch config),
+  7779b52627065ffcee2b5afd.
+- Decode (S4): the index_copy verdicts of one call are written side by side in a small device arena
+  (`FLAG_ARENA` in compiler/runtime.py; every KV cache row write then takes the one launch check and
+  copy of compiler/index_copy_strided.py), so a CUDA graph recording copies them to the host in one
+  copy instead of one per cache write: one node less per decode step (257 against 260 us at batch 8
+  and 4096 keys, same box). A bad or repeated index still writes nothing and raises after the call.
+  Bits same.
+
+### Format changes (row A12)
+
+- Artifacts (`.tstar`) store float8 e4m3fn and e5m2 (`f8e4m3fn`, `f8e5m2`, one byte per value, the bits
+  as written); export raised SerializeError on them before, for example on Kolibri 1.1 under
+  transformers 5.26 and later. A file that holds float8 is format version 3 and needs a 0.5 or later
+  reader: older readers refuse it ("unsupported artifact format version 3 ... upgrade truestar"). A
+  file without float8 is byte identical to what 0.4 writes (version 1, or 2 with device probes).
+
+### Numerics: derived bar gaps, certificates, same vendor records (row A3, 05-39)
+
+- `truestar certs check` (new): 13 error certificates under proofs/certs/ (also shipped in the wheel as truestar/certs/data, so the command works from an installed wheel) cover 10 derived bounds the
+  verifier relies on (the 16 bit accumulation allowance of 05-37 for float16 and bfloat16, the any order
+  and float64 CPU GEMM bounds, opbounds matmul, sum and mean, the unit roundoff tables, the `_ts_exp`
+  argument and coefficients, the add, sub and mul magnitude rules, interval bound certification in its
+  exact and generic models). Each certificate is a chain of steps over 17 elementary rules, checked with
+  exact rationals, and each conclusion is compared with the bound the running code computes on the
+  certificate's parameter grid (about 61,000 points, 15 s). Exit 0 all checked, 1 a finding, 2 usage;
+  codes TS221 to TS223; tests/test_certs.py runs it with the CPU suite, and ci.yml has a step.
+  docs/CERTIFICATES.md.
+- Two bounds were below their own proof and are fixed: the opbounds worst case left out the output
+  rounding of the accumulated error (`opbounds.worst_terms`); the generic model of interval bound
+  certification was unsound for float32 subnormal products (four products round to 4 x 2^-149 against
+  an interval of [2, 3] x 2^-149; `verifier.sum_error_coeffs` adds a K 2^-150 term). The 16 bit
+  accumulation allowance is a proven worst case up to K = 62201 (float16) and K = 565204 (bfloat16);
+  docs/CERTIFICATES.md states the limit.
+- Kernel check, float32 Triton elementwise outputs (no reduction): each output is also held to the
+  worst case error of its own float32 arithmetic (`term_error_expr`: one rounding per node, 4 ulp
+  transcendentals, the reference's own error, slack 2^-40 relative). A planted error of 10x the measured
+  rounding in an update passed at 24 to 32 of 70 elements before, 0 of 70 after; 0 false refusals over
+  200 seeds of update, Adam and gelu like bodies and 39 kernel, train, optim and fusion test files on an
+  L4. Numba and Metal keep their former checks. tests/test_v05_bar.py.
+- Float64 check, 16 bit outputs: the floor rms leaves out reference elements past the stored dtype's
+  overflow bar. A float16 `exp` with elements near 9.7e11 normalized every other element's error away,
+  and 1% and 5% wrong outputs passed (8 planted cases, tests/test_v05_zero.py); now refused. 0 of 9540
+  correct sweep outputs and 0 of 48 correct self set kernels refused, before and after.
+- Region check for quant_linear: every output is also held to its format's per element kernel bound,
+  so a bfloat16 W8A8 kernel (block FP8 or int8_dyn) with its scales 1% off is refused
+  (tests/test_w8a8_end_to_end.py, float16 and bfloat16, CUDA and CPU).
+- Compile cache: a planted test shows a quant_linear implementation changed after a record is stored is
+  verified and refused, not replayed.
+- Same vendor records at one commit: `truestar fingerprint --fresh-cache` on an A10G (sm_86), an L4
+  (sm_89) and an L40S (sm_89), torch 2.11.0+cu128, Triton 3.7.1, twice each in two processes: 67 of 67
+  deterministic rows and 64 of 64 default mode rows bitwise equal across the three GPUs, run to run
+  equal (docs/cross_chip/fp05_*.json, docs/CROSS_CHIP.md). Float32 attention gives other bits on sm_86
+  and sm_89 than on sm_120 (the RTX 5070 Ti pin); the pin file now records the measured hash per
+  architecture (`other_bits_on_cc`) and the test holds those GPUs to it. tests/test_cross_chip_records.py
+  recomputes every cell of the doc table from the files.
+
+### Known issues
+
+- Cross entropy backward loses the target class gradient at very confident margins (about 16.6 nats in
+  float32, bfloat16 and float16, about 36.7 in float64): the target gradient is zero while the others are
+  not. PyTorch's own cross entropy behaves the same, and so does the float64 reference, so the gradient
+  check cannot see it. The stable form is fixed for 0.6. Reported on the Hugging Face forum.
+- A 16 bit attention training step (forward and backward) is about 17 to 22% slower than 0.4 at B16
+  S1024 on an L40S, because of the exactness fixes in this release (exact delta, IEEE row sum); all of the
+  extra time is in the backward pass. Faster exact kernels are planned for 0.6.
+
 ## 0.4.0 (2026-12-08)
 
 0.4 is a correctness and features release, not a speed release. Speed figures come from the official
@@ -100,6 +505,13 @@ Every change below keeps every kernel's bits (kernel_diff against the 0.4 base: 
 
 ### Changes and fixes
 
+- CPU linear cross entropy has the same bits at every thread count: on the CPU executor its logits, dx and dw
+  products run in the executor's own fixed order GEMM (kernel/cpu_mm32 under the float32 contract,
+  kernel/cpu_shared.contract otherwise) instead of torch.matmul, whose MKL sums followed torch's thread count
+  (dw of a 16 row batch differed between 1 and 2 threads on an A10G box, dx of a 512 row batch on the CPU test
+  box; tests/test_cpu_linear_ce_block.py now runs 1, 2 and 4 threads). Outputs change wherever MKL did not sum
+  k in order: a 400 step CPU training run of a 3 layer MLP (64 rows, 10 classes) has bitwise the same losses as before
+  at 1, 2 and 4 threads, and the kernel set digest is unchanged (230652bd94f5c7486d6d166a).
 - FP8 matrix unit admission (decision D6, `truestar.quant.fp8units`, docs/QUANT.md): an FP8 GEMM that a vendor
   library would run on a 13 fraction bit unit (Ada sm_89 QMMA, Hopper sm_90 wgmma) is refused before it runs with
   TS1891, its message quoting the unit's probe record, instead of being served in a tolerance lane; a GPU no probe
@@ -272,6 +684,16 @@ attention kernels change source, only in the epilogue select; no plan changes, a
 are untouched. Bits: a query row whose every key is masked now gives zeros (it gave NaN and was refused with
 TS010); every other row is bit identical to before (measured on the RTX 5070 Ti: the zoo models in float32,
 bfloat16 and deterministic mode, and synthetic masked attention in float32, bfloat16 and float16).
+
+The float32 split product (x3) attention backward takes dp = dO V^T and delta = rowsum(dO O) against the
+head's first value row, a centering that leaves dp - delta unchanged in exact arithmetic. The tensor core's
+truncated partial sums drifted a one sign dp toward zero (mean relative -1.8e-7) against an unbiased delta,
+and the cancellation in ds = p (dp - delta) made dq 2.5x and 2.2x the IEEE kernels' error at head dims 64 and
+128 on an L40S and an A10G; centered, 0.29x and 0.39x. dq, dk and dv of float32 attention under x3 take new
+bits; the forward, the IEEE and TF32 backward and every 16 bit backward keep theirs. The backward time on
+an L40S is unchanged (0.995x to 1.000x of before on five of six S3 shapes, median of 15 calls, clocks not
+locked; the sixth, [4, 16, 4096, 64] causal, read 0.49x from an unsteady before time and claims no speedup). The canonical digest goes from
+40ea77e68755103a2c2e80df to the one in the commit's bits marker (two new static kernels, 186 to 188).
 
 ### Known limits
 

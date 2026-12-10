@@ -11,6 +11,7 @@ from torch import nn
 from truestar import codes
 from truestar.quant import ckpt
 from truestar.quant import formats as F
+from gpucaps import fp8, fp8_or_refused
 from truestar.quant import verify as V
 
 cuda = pytest.mark.skipif(not torch.cuda.is_available(), reason="quantized kernels need CUDA")
@@ -353,7 +354,8 @@ def test_int8_dyn_quantizer_exact_and_planted_truncation_is_ts461():
          * torch.logspace(-6, 1, 256, device="cuda")[:, None]).half()
     x[5] = 0
     assert V.check_quantizer(x, Q.quant_act_i8(x)) == (0, 0)
-    assert V.check_quantizer(x, Q.quant_act_fp8_groups(x)) == (0, 0)
+    act = fp8_or_refused(lambda: Q.quant_act_fp8_groups(x))     # FP8: sm_89 or newer, else TS1890
+    assert act is None or V.check_quantizer(x, act) == (0, 0)
     qw = F.quantize_weight(torch.randn(64, 512, device="cuda") * 0.05, "int8_dyn")
     chk = V.verify_kernel(x, qw, inject="act_truncate")
     assert chk.code == "TS461" and chk.quantizer_mismatches > 1000
@@ -365,7 +367,7 @@ def test_int8_dyn_quantizer_exact_and_planted_truncation_is_ts461():
     ("int4:g128:zp", "zero_off_by_one", "the zero point is off by one", 10),
     ("int4:g128:zp", "group_scale_shift", "got the scale of group 1", 100),
     ("int8_dyn", "channel_scale_shift", "a wrong scale", 100),
-    ("fp8_e4m3:b128", "weight_block_row_shift", "a wrong scale", 100),
+    pytest.param("fp8_e4m3:b128", "weight_block_row_shift", "a wrong scale", 100, marks=fp8),
 ])
 def test_injected_bugs_in_new_kernels_are_named(spec, bug, named, min_ratio):
     x, w = _xw(64, 1024, 256)
@@ -383,9 +385,9 @@ def test_planted_small_bugs_fail_the_derived_bars():
     x, w = _xw(64, 1024, 256)
     chk = V.verify_kernel(x, F.quantize_weight(w, "int8_dyn"), inject="scale_bf16")
     assert chk.code == "TS460" and chk.ratio > 1.5, chk.ratio
-    chk = V.verify_kernel(x, F.quantize_weight(w, "fp8_e4m3:b128"), inject="act_group_shift",
-                          diagnose_on_fail=False)
-    assert chk.code == "TS460" and chk.ratio > 100
+    chk = fp8_or_refused(lambda: V.verify_kernel(x, F.quantize_weight(w, "fp8_e4m3:b128"),
+                                                 inject="act_group_shift", diagnose_on_fail=False))
+    assert chk is None or (chk.code == "TS460" and chk.ratio > 100)
 
 
 @cuda
@@ -421,6 +423,9 @@ def test_load_into_model_runs_and_checks_its_first_call():
     m = Tiny().cuda().half()
     ckpt.load_into(m, {k: v.cuda() for k, v in sd.items()}, cfg)
     x = torch.randn(3, 5, 256, device="cuda").half()
-    y = m.down(m.up(m.norm(x)))
-    assert y.shape == (3, 5, 256) and torch.isfinite(y).all()
-    assert m.up.checks and m.up.checks[0].ok and m.down.checks[0].ok
+    h = m.up(m.norm(x))                              # int4: every GPU
+    assert m.up.checks and m.up.checks[0].ok
+    y = fp8_or_refused(lambda: m.down(h))            # FP8: sm_89 or newer, else TS1890
+    if y is not None:
+        assert y.shape == (3, 5, 256) and torch.isfinite(y).all()
+        assert m.down.checks[0].ok

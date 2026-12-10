@@ -732,3 +732,61 @@ value is a division a float32 tensor scale cannot hold; a divisor tensor scale w
 NVFP4 is gated on the Hub and was not read; its ModelOpt tag says the same layout as Nemotron
 (assumption). The compressed tensors MXFP8 fixture's scales follow none of the three MX scale rules
 (185 of 1024 blocks differ from `floor`); the reader does not depend on the rule.
+
+## Real Hub checkpoints as float weights (0.5, 12-09)
+
+The native quantized model runs int4, int8, FP8, NF4 and affine linears. A public MXFP4, MXFP8 or NVFP4
+folder was therefore refused with TS464 at load, even though `truestar.quant.ckpt` reads every one of
+those layouts exactly. `models.from_pretrained(folder, dequantize=True)` now loads such a folder: each
+quantized linear becomes a float weight equal to the checkpoint's codes times scales, computed in
+float64 and then held in the model dtype ("f32" by default, "f64" keeps every value exact). Activation
+and KV cache scales (`input_scale`, `input_global_scale`, `k_scale`, `v_scale`) are not used and are
+listed in `lm.info.ignored`; finding TS467 says what was dequantized. Without `dequantize` nothing
+changes.
+
+compressed tensors NVFP4 divides by a float32 global scale g whose reciprocal is not a float32 (every
+real checkpoint read so far). The kernel path still refuses it (TS464); the float path keeps the exact
+product E2M1 times E4M3 and divides by g once in float64 (`ckpt.DividedNVFP4`, correctly rounded; the
+tests compare each value with exact rational arithmetic).
+
+Proof on synthetic folders (tests/test_quant_dequant_load.py): in float64 the logits of a dequantized
+compressed tensors MXFP4, MXFP8, NVFP4 and ModelOpt NVFP4 folder are bitwise those of a plain float64
+folder whose weights come from the independent decoders of tests/test_quant_mx_ckpt.py; a block scale
+one step off changes them.
+
+Proof on real files (`scripts/real_quant_hub_check.py`, one L40S box, torch 2.11.0, transformers
+5.26.0, compressed-tensors 0.20.1; records in the research repo, reports/a5quant/). Each checkpoint is
+pinned by revision. Tensors: every quantized linear through `import_linears` against an independent
+float64 decoder written in the script (no value and no bit differs, signed zeros included). Model:
+`from_pretrained` in float64 on the reference interpreter against a transformers model in float64
+whose weights are the independent decoder's, 16 prompt positions; transformers keeps its attention
+softmax and RoPE frequencies in float32 even in a float64 model, so the bar is 1e-5 relative (a layout
+error gives about 1). Producer: transformers with compressed tensors' own decompression
+(`run_compressed=False`). GPU: the compiled model on CUDA with the float64 checks on.
+
+| checkpoint | load | linears, values | tensors | model rel. diff, argmax | producer rel. diff | GPU |
+|---|---|---|---|---|---|---|
+| Qwen/Qwen2.5-0.5B-Instruct-GPTQ-Int4 | native int4:g128:zp | 168, 357.8M | equal | 1.25e-06, 16/16 | | f16 passes, 7.2e-03 |
+| Qwen/Qwen2.5-0.5B-Instruct-GPTQ-Int8 | native affine8:g128 | 168, 357.8M | equal | 1.79e-06, 16/16 | | f16 passes, 7.6e-03 |
+| Qwen/Qwen2.5-0.5B-Instruct-AWQ | native int4:g128:zp | 168, 357.8M | equal | 1.19e-06, 16/16 | | f16 passes, 1.9e-02 |
+| nm-testing/TinyLlama-1.1B-Chat-v1.0-NVFP4 | dequantize, divided | 154, 968.9M | equal | 1.67e-07, 16/16 | 4.3e-03, 16/16 | f32 passes, 3.3e-06 |
+| nm-testing/TinyLlama-1.1B-Chat-v1.0-NVFP4A16 | dequantize, divided | 154, 968.9M | equal | 1.67e-07, 16/16 | 4.3e-03, 16/16 | f32 passes, 3.3e-06 |
+| nm-testing/TinyLlama-1.1B-Chat-v1.0-MXFP4 | dequantize | 154, 968.9M | equal | 1.51e-07, 16/16 | 6.4e-07, 16/16 | f32 passes, 3.8e-06 |
+| nm-testing/TinyLlama-1.1B-Chat-v1.0-MXFP8 | dequantize | 154, 968.9M | equal | 3.49e-07, 16/16 | 6.2e-07, 16/16 | f32 refused (below) |
+| nm-testing/Qwen3-0.6B-MXFP8 | dequantize | 196, 440.4M | equal | 3.24e-07, 16/16 | 8.9e-07, 16/16 | f32 passes, 2.6e-06 |
+| NVFP4/Qwen3-0.6B-FP4 (ModelOpt) | dequantize | 196, 440.4M | equal | 3.56e-07, 16/16 | | f32 passes, 2.7e-06 |
+| mgoin/Qwen3-0.6B-MXFP8 (ModelOpt) | dequantize | 196, 440.4M | equal | 2.71e-07, 16/16 | | f32 passes, 2.6e-06 |
+
+GPU column: relative difference of the compiled logits from the float64 reference model's. The NVFP4
+producer difference (4.3e-03 with every argmax equal) is about one bfloat16 rounding; the likely cause
+is compressed tensors rounding its scale over g to the model's bfloat16 while decompressing (assumption,
+not checked in its code). The MXFP4 and MXFP8 producer values are powers of two times codes, exact in
+bfloat16, and agree to 1e-6.
+
+Not done: the TinyLlama MXFP8 model compiled in float32 on the L40S is refused by its float64 check
+(ProgramMismatchError in a fused linear, residual add and cast region, relative error 1.56e-4 at one
+element over its tolerance, whose value the record cuts off at "6.23e-0"; every op of the region
+passes alone). Truestar refuses rather
+than returns the numbers; the bound of that fused region needs a look by the verifier owner. MXFP4,
+MXFP8 and NVFP4 folders run as float weights, not on the FP4 and MX kernels (the native model has no MX
+or NVFP4 linear yet). gpt-oss and other mixture of experts checkpoints were not run end to end here.

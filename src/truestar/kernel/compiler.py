@@ -221,6 +221,11 @@ def _key_text(ck: ir.Kernel, be: str, opts: Dict) -> str:
     text = f"v{CODEGEN_VERSION}\n{be}\n{_opts_text(opts)}\n{ck.to_text()}"
     if be == "triton" and len(ck.outputs) > 1:
         text += f"\nmulti_output=v{MULTI_OUTPUT_VERSION}"
+    if be == "triton" and any(getattr(b, "cl", False) for b in ck.inputs):
+        # a pointwise reader of a channels last buffer walks its rows channel first
+        # (triton_backend._cl_channel_row): the order is part of the program, so of its key
+        from . import triton_backend
+        text += f"\ncl_rows={int(triton_backend.TRANSPOSE_CL)}"
     if be == "metal":
         from . import metal_backend
         text += f"\nmetal=v{metal_backend.SOURCE_VERSION}"
@@ -1804,6 +1809,50 @@ class CompiledKernel:
             return self._into_slow(js, args, _chk, multi)
         return go(args, _chk)
 
+    def run_targets_args(self, targets, args, _chk=None, _env=None):
+        """``call_into`` with targets that are not inputs (a training step's new weight copy written over
+        the old copy, compiler/runtime.py ``_into_targets``): ``targets`` is a tensor (one output) or a
+        list with a tensor or None per output; ``args`` the positional inputs. A signature already
+        planned and verified, while no check runs on this call, launches through a bound launch of that
+        signature (``_bind_targets``), the launch ``call_into`` issues with the same targets, so the same
+        bits; each target's shape, dtype, device and layout, and that no two share a storage, are
+        checked on every call, since the signature does not fix them. Anything else is ``call_into``.
+
+        Args:
+            targets: a tensor, or a list with a tensor or None per output.
+            args: the positional input tensors.
+            _chk: the int32 check flag buffer, or None.
+            _env: the call environment read by the caller, or None.
+        """
+        T = _TORCH_TENSOR[0] if _TORCH_TENSOR else _torch_tensor()
+        names = self.__dict__.get("_in_names_cached") or self._in_names
+        if not _LEAN[0] or self.art.backend != "triton" or T is None or len(args) != len(names):
+            return self.call_into(targets, *args, _chk=_chk)
+        try:
+            sig = tuple([(v.shape, v.stride(), v.dtype, v.device) for v in args])
+        except AttributeError:
+            return self.call_into(targets, *args, _chk=_chk)
+        L = self._fast.get(sig)
+        if L is None or not L.verified or (_chk is None and (_m[1] if (_m := self.__dict__.get("_checks_memo")) is not None else self.checks)) or \
+                getattr(_tls, "collect", None) is not None or \
+                ((verify.verify_mode() == "all" or _later_checks()) if _env is None else (_env[0] == "all" or _env[2])) or \
+                any([type(v) is not T for v in args]):
+            return self.call_into(targets, *args, _chk=_chk)
+        multi = targets.__class__ is list
+        mask = tuple([t is not None for t in targets]) if multi else True
+        into = L.into
+        if into is None:
+            into = L.into = {}
+        go = into.get(("targets", mask))
+        if go is None:
+            go = into[("targets", mask)] = _bind_targets(self, L, mask)
+        if go is False:
+            return self.call_into(targets, *args, _chk=_chk)
+        got = go(targets, args, _chk)
+        if got is None:      # a target this signature's launch cannot take: call_into decides
+            return self.call_into(targets, *args, _chk=_chk)
+        return got
+
     def _into_slow(self, js, args, _chk, multi):
         """``run_into_args`` through ``call_into`` (targets as the compiled program passed them)."""
         if multi:
@@ -1968,6 +2017,66 @@ class CompiledKernel:
                 projcheck.record_total(lambda tt: setattr(tt, "full_seconds", tt.full_seconds + dt))
         return full(inputs, outs, env)
 
+    def _witness_product(self, inputs: Dict, outs: Dict, pname: str):
+        """The float32 product a fused update kernel summed but did not store, or None.
+
+        A weight gradient that only its update reads is never written (compiler/lower.py
+        _wgrad_groups, a step with monitor=False), so its value is not there to check the two halves
+        on. The witness is the same kernel with the product as one more output: the same plan and
+        K walk, launched with the checked launch's config, on the inputs the check reads. Its
+        product is used only when every output it shares with the checked kernel has the checked
+        kernel's bits, so the product is the one the update was computed from; otherwise None (the
+        caller then checks the whole kernel as one formula, which can refuse but never accept more).
+        The witness itself is not verified on its own: its product is checked by the caller."""
+        import torch
+        k = self.kernel
+        if self.art.backend != "triton" or getattr(self, "_chk_cfg", None) is None:
+            return None
+        if any(not isinstance(v, torch.Tensor) for v in outs.values()):
+            return None
+        dev = next(iter(outs.values())).device
+        if dev.type != "cuda":
+            return None
+        split = verify.split_product_epilogue(k)
+        red = split[0].outputs[0].expr if split is not None else None
+        prod = split[0].outputs[0] if split is not None else None
+        if prod is None or prod.name != pname or not isinstance(red, ir.Reduce):
+            return None
+        wk = ir.Kernel(f"{k.name}:witness", [prod] + list(k.outputs))
+        for a in ("derived",):
+            if getattr(k, a, None) is not None:
+                setattr(wk, a, getattr(k, a))
+        wk.wgrad_update = True
+        opts = {n: v for n, v in self.opts.items() if n not in ("checks", "check_loads")}
+        try:
+            ck, in_map, out_map = ir.canonicalize(wk)
+            key = hashlib.sha256(_key_text(ck, self.art.backend, opts).encode()).hexdigest()[:32]
+            with _lock:
+                art = _memory.get(key)
+                if art is None:
+                    art = _build(ck, self.art.backend, opts, key)
+                    _memory[key] = art
+            w = CompiledKernel(wk, self.backend, art, ck, in_map, out_map, opts, tune_mode=False,
+                               force_config=dict(self._chk_cfg), library=False)
+            got = {n: (v.to(dev) if isinstance(v, torch.Tensor) and v.device != dev else v)
+                   for n, v in inputs.items() if n in {b.name for b in wk.inputs}}
+            got = {n: (v.clone() if isinstance(v, torch.Tensor) else v) for n, v in got.items()}
+            sig = w._signature(got)
+            L = w._prepare(got, sig)
+            wout = w._run_triton(got, L)
+        except Exception as e:  # noqa: BLE001 (no witness: the whole formula check decides)
+            self.witness_error = f"{type(e).__name__}: {e}"
+            return None
+        for o in k.outputs:
+            a, b = wout.get(o.name), outs[o.name]
+            if a is None or a.shape != b.shape or a.dtype != b.dtype or not torch.equal(
+                    a.detach().contiguous().view(-1).view(torch.uint8) if a.numel() else a,
+                    b.detach().to(dev).contiguous().view(-1).view(torch.uint8) if b.numel() else b):
+                self.witness_error = f"output {o.name}: the witness bits differ from the checked launch"
+                return None
+        self.witness_checks = getattr(self, "witness_checks", 0) + 1
+        return wout[pname]
+
     def _check_full(self, inputs: Dict, outs: Dict, env: Optional[Dict[str, int]] = None):
         """``check`` without the projection prefilter: the kernel's own float64 reference."""
         k = getattr(self, "kernel", None)
@@ -1975,10 +2084,22 @@ class CompiledKernel:
         if split is not None:
             # the optimizer update in the weight gradient kernel: checked as the separate kernels
             # are, the product alone, then the update reading the product the kernel stored
+            pname = split[2]
+            if pname not in outs:
+                # the kernel does not store its product (nothing but the update reads the gradient):
+                # the product comes from a witness launch of the same kernel that also stores it,
+                # accepted only when its update outputs are the checked kernel's bits
+                prod = self._witness_product(inputs, outs, pname)
+                if prod is None:
+                    split = None        # no witness: the whole kernel as one float64 formula, below
+                else:
+                    outs = dict(outs)
+                    outs[pname] = prod
+        if split is not None:
             import copy as _copy
             pk, ek, pname, bname = split
             for sub, sub_in, sub_out in (
-                    (pk, {b.name: inputs[b.name] for b in pk.inputs}, {pname: outs[pname]}),
+                    (pk, {b.name: inputs[b.name] for b in pk.inputs}, {o.name: outs[o.name] for o in pk.outputs}),
                     (ek, {b.name: (outs[pname] if b.name == bname else inputs[b.name]) for b in ek.inputs},
                      {o.name: outs[o.name] for o in ek.outputs})):
                 part = _copy.copy(self)
@@ -2055,8 +2176,11 @@ class CompiledKernel:
                 # the GPU raised a GPT step's first call peak from 552 MiB (eager) to 1243 MiB
                 sk = verify.chunked_sumsq_kernel(self.kernel, lens)
                 return None if sk is None else reference.run_reference_torch(sk, inputs, "cpu")
+            def eb():
+                ek = verify.elementwise_bound_kernel(self.kernel)
+                return None if ek is None else reference.run_reference_torch(ek, inputs, dev)
             self.checked_error = verify.check_outputs(self.kernel, self.backend, dict(outs), refs, self.tolerances(env), mag,
-                                 bool(self.opts.get("allow_tf32")), rounded, sq, lens)
+                                 bool(self.opts.get("allow_tf32")), rounded, sq, lens, eb)
             return
         np_in = {n: _to_f64(v) for n, v in inputs.items()}
         refs = reference.run_reference(self.kernel, np_in)
@@ -2073,8 +2197,11 @@ class CompiledKernel:
         def sq_np():
             sk = verify.chunked_sumsq_kernel(self.kernel, lens)
             return None if sk is None else reference.run_reference(sk, np_in)
+        def eb_np():
+            ek = verify.elementwise_bound_kernel(self.kernel)
+            return None if ek is None else reference.run_reference(ek, np_in)
         self.checked_error = verify.check_outputs(self.kernel, self.backend, np_out, refs, self.tolerances(env), mag_np,
-                             bool(self.opts.get("allow_tf32")), rounded_np, sq_np, lens)
+                             bool(self.opts.get("allow_tf32")), rounded_np, sq_np, lens, eb_np)
 
     def _run_triton(self, got, L: "_Launch", outs=None, chk=None):
         import torch
@@ -2459,7 +2586,12 @@ def _no_hook(h) -> bool:
 # profile allocator set it asks the driver for a default profile scratch, None at size 0 as before.
 # Without the direct launch its call adds Python frames on every launch (an A10G plain
 # f32 AdamW step on Triton 3.8.0 went over the test_plain_step_host bar, 586 calls for 24 plan steps).
-DIRECT_LAUNCH_VERSIONS = ("3.7.1", "3.8.0")
+# 3.9.0's call (read on the L40S box, 2026-12-09) is 3.8.0's: with both scratch sizes 0 the global
+# scratch is None and the profile scratch is None from either branch (a profile allocator set or the
+# driver's default, both asked for size 0), with gsan_enabled off the arguments go as they are, and it
+# passes the same 16 values to the C launch; it also reads driver.active, which has no side effect once
+# the driver exists (an L40S plain f32 AdamW step went over the bar without it, 621 calls for 24 steps).
+DIRECT_LAUNCH_VERSIONS = ("3.7.1", "3.8.0", "3.9.0")
 _LAUNCHER_PARAMS = ("self", "gridX", "gridY", "gridZ", "stream", "function", "kernel_metadata",
                     "launch_metadata", "launch_enter_hook", "launch_exit_hook", "args")
 _DIRECT_OK: list = []     # [bool]: decided once per process (_direct_allowed)
@@ -2739,6 +2871,69 @@ def _bind_into(ck: "CompiledKernel", L: "_Launch", js, sig: tuple):
                 return ck._into_slow(js, args, chk, True)
         outs = [empty(shape, dtype=dt, device=dev) if j < 0 else (args[j].reshape(1) if unit else args[j])
                 for j, unit, shape, dt in flat]
+        issue([args[i] for i in pos], outs if chk is None else outs + [chk])
+        return dict(zip(out_names, outs))
+    return go_multi
+
+
+def _bind_targets(ck: "CompiledKernel", L: "_Launch", mask):
+    """The launch of one planned and verified signature writing into targets that are not inputs, as a
+    closure ``go(targets, args, chk)`` (``run_targets_args``; ``mask`` is True for one output, else
+    per output whether a target is given), or False when ``call_into`` must take every call (a library
+    slot launch, a routed kernel, an output stored in another layout). ``go`` returns None for a target
+    this launch cannot take (shape, dtype, device, layout, or two targets on one storage): ``call_into``
+    then plans, checks or raises as before. Same launch as ``call_into`` and ``_bind_into``, same bits."""
+    import torch
+    if type(ck)._run_triton is not CompiledKernel._run_triton or L.lib is not None:
+        return False
+    names = ck._in_names
+    try:
+        pos = tuple(names.index(n) for n in L.in_order)
+    except ValueError:
+        return False
+    specs = []
+    for (_, _, shape, _), dt in zip(L.out_specs, L.torch_dtypes):
+        if getattr(shape, "order", None) is not None:
+            return False
+        specs.append((tuple(shape), dt))
+    multi = mask is not True
+    if (len(mask) if multi else 1) != len(specs):
+        return False
+    dev = L.device
+    dev_index = dev.index
+    launch = CompiledKernel._launch
+    empty = torch.empty
+
+    def issue(ins, ptrs):
+        if dev_index is not None and dev_index != (_GET_DEVICE() if _GET_DEVICE is not None else _cuda_device()):
+            with torch.cuda.device(dev):
+                launch(L, ins, ptrs)
+        else:
+            launch(L, ins, ptrs)
+
+    if not multi:
+        (shape0, dt0), = specs
+
+        def go(t, args, chk):
+            if tuple(t.shape) != shape0 or t.dtype != dt0 or t.device != dev or not t.is_contiguous():
+                return None
+            issue([args[i] for i in pos], [t] if chk is None else [t, chk])
+            return t
+        return go
+    out_names = [spec[0] for spec in L.out_specs]
+    given = [k for k, m in enumerate(mask) if m]
+
+    def go_multi(targets, args, chk):
+        for k in given:
+            t = targets[k]
+            shape, dt = specs[k]
+            if tuple(t.shape) != shape or t.dtype != dt or t.device != dev or not t.is_contiguous():
+                return None
+        if len(given) > 1:
+            ptrs = [targets[k].untyped_storage().data_ptr() for k in given]
+            if len(set(ptrs)) != len(ptrs):
+                return None
+        outs = [empty(shape, dtype=dt, device=dev) if t is None else t for t, (shape, dt) in zip(targets, specs)]
         issue([args[i] for i in pos], outs if chk is None else outs + [chk])
         return dict(zip(out_names, outs))
     return go_multi

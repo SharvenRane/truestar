@@ -808,6 +808,10 @@ def tree_over_tiles(partials: Sequence[torch.Tensor], lay: ContextLayout, links:
 
 def run_threads(cp: int, fn, *, jitter: float = 0.0, seed: int = 0, timeout: float = 600.0):
     """Run ``fn(links)`` on cp ranks that are threads of this process; returns the results in rank order.
+    torch's intra op thread count is the caller's again afterwards: a rank job sets it to 1 for its
+    process (context_train.rank_job, memory_job), and with ranks as threads that process is this one,
+    for the rest of its life (on an A10G suite worker the compiled CPU training step of a later test
+    then ran its MKL matmuls on 1 thread instead of 2, tests/test_dp_memory.py, 2026-12-09).
 
     Args:
         cp: ranks.
@@ -816,6 +820,15 @@ def run_threads(cp: int, fn, *, jitter: float = 0.0, seed: int = 0, timeout: flo
         seed: seed of the delays.
         timeout: seconds to wait for every rank.
     """
+    threads = torch.get_num_threads()
+    try:
+        return _run_threads(cp, fn, jitter=jitter, seed=seed, timeout=timeout)
+    finally:
+        if torch.get_num_threads() != threads:
+            torch.set_num_threads(threads)
+
+
+def _run_threads(cp: int, fn, *, jitter: float = 0.0, seed: int = 0, timeout: float = 600.0):
     if cp == 1:
         return [fn(SoloLinks())]
     hub = ThreadHub(cp, jitter, seed)

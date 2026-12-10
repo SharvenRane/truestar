@@ -28,6 +28,7 @@ Two separate passes:
 
 from __future__ import annotations
 
+import os
 from dataclasses import asdict, dataclass, field
 from typing import Callable, Dict, FrozenSet, List, Optional, Sequence
 
@@ -55,13 +56,18 @@ class AutocastPolicy:
         dtype: the low precision dtype, torch.float16 (default) or torch.bfloat16.
         low_ops: names of the ops that run in dtype, a frozenset, default {"linear", "matmul", "conv2d", "attention"}.
         fp32_ops: names of the ops that run in float32 with their low precision inputs cast up, a frozenset, default empty.
+        low_result_ops: names of ops in fp32_ops whose float32 result is rounded to dtype when their
+            first input was low precision (computed in float32, stored in dtype, as torch.autocast
+            on CUDA runs batch norm on a 16 bit input), a frozenset, default empty.
     Raises:
-        IRError: dtype is not float16 or bfloat16, or an op is in both low_ops and fp32_ops.
+        IRError: dtype is not float16 or bfloat16, an op is in both low_ops and fp32_ops, or an op
+            of low_result_ops is not in fp32_ops.
     """
 
     dtype: torch.dtype = torch.float16
     low_ops: FrozenSet[str] = frozenset({"linear", "matmul", "conv2d", "attention"})
     fp32_ops: FrozenSet[str] = frozenset()
+    low_result_ops: FrozenSet[str] = frozenset()
 
     def __post_init__(self):
         if self.dtype not in LOW_DTYPES:
@@ -69,6 +75,9 @@ class AutocastPolicy:
         both = set(self.low_ops) & set(self.fp32_ops)
         if both:
             raise IRError(f"ops {sorted(both)} are in both low_ops and fp32_ops", code="TS023")
+        stray = set(self.low_result_ops) - set(self.fp32_ops)
+        if stray:
+            raise IRError(f"low_result_ops {sorted(stray)} must also be in fp32_ops", code="TS023")
 
     @classmethod
     def cuda(cls, dtype: torch.dtype = torch.bfloat16) -> "AutocastPolicy":
@@ -76,14 +85,19 @@ class AutocastPolicy:
         in ``dtype``; softmax, log_softmax, the norms (batch norm too: its float32 statistics, as
         cuDNN keeps them), exp, log, pow, rsqrt and sum in float32
         (torch 2.11; scripts/bench_train_amp.py prints the live lists next to its rows).
+        Batch norm of a 16 bit input returns ``dtype`` (``low_result_ops``), as torch.autocast on
+        CUDA does: the normalization runs in float32 and its result is rounded once, so the
+        activation after it and the gradients that flow back through relu, max pool and residual
+        adds are 16 bit. TRUESTAR_BN_LOW_RESULT=0 keeps the float32 result (the 0.4 policy).
 
         Args:
             dtype: the low precision dtype, torch.bfloat16 (default) or torch.float16.
         Returns:
             an AutocastPolicy with CUDA's lists for the ops the IR has.
         """
+        low_result = frozenset() if os.environ.get("TRUESTAR_BN_LOW_RESULT", "1") == "0" else frozenset({"batch_norm"})
         return cls(dtype, fp32_ops=frozenset({"softmax", "log_softmax", "layer_norm", "group_norm", "rms_norm", "batch_norm",
-                                               "exp", "log", "pow", "rsqrt", "sum"}))
+                                               "exp", "log", "pow", "rsqrt", "sum"}), low_result_ops=low_result)
 
     def config(self) -> dict:
         """The policy as a dict.
@@ -91,8 +105,11 @@ class AutocastPolicy:
         Returns:
             dict with "dtype" (a name such as "float16"), and the sorted "low_ops" and "fp32_ops".
         """
-        return {"dtype": str(self.dtype).replace("torch.", ""), "low_ops": sorted(self.low_ops),
-                "fp32_ops": sorted(self.fp32_ops)}
+        c = {"dtype": str(self.dtype).replace("torch.", ""), "low_ops": sorted(self.low_ops),
+             "fp32_ops": sorted(self.fp32_ops)}
+        if self.low_result_ops:
+            c["low_result_ops"] = sorted(self.low_result_ops)
+        return c
 
 
 @dataclass(frozen=True)
@@ -154,7 +171,14 @@ def autocast(prog: Program, policy: AutocastPolicy = AutocastPolicy(), name: Opt
         if node.op in policy.low_ops:
             ins = [cast(e, x, policy.dtype) for x in ins]
         elif node.op in policy.fp32_ops:
+            low_in = node.op in policy.low_result_ops and bool(ins) and ins[0] is not None \
+                and ins[0].type.dtype in LOW_DTYPES
             ins = [cast(e, x, torch.float32) if x is not None and x.type.dtype in LOW_DTYPES else x for x in ins]
+            if low_in:
+                y = copy_node(e, node, ins)
+                tag = str(policy.dtype).replace("torch.", "")
+                return e.op("cast", y, dtype=policy.dtype, name=f"{y.name}_{tag}",
+                            source=f"truestar.train autocast {tag} result")
         return copy_node(e, node, ins)
 
     return retype(prog, per_node, name or f"autocast_{prog.name}")

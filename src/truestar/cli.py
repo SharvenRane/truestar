@@ -177,6 +177,9 @@ def _build_parser() -> argparse.ArgumentParser:
     c.add_argument("--sweep", default=None, metavar="NAME:LO..HI",
                    help="find the first size where a backend diverges: get_model() and/or "
                         "get_inputs() take NAME as a keyword (docs/DEVICES.md)")
+    from .prreceipt import add_flag as _receipt_flag, add_parser as _add_receipt  # docs/RECEIPTS.md
+
+    _receipt_flag(c)
     pr = sub.add_parser("probe", help="special value probe: NaN, inf, subnormals, minus zero and "
                                       "casts on every backend against IEEE (docs/DEVICES.md)")
     pr.add_argument("--specials", action="store_true", required=True,
@@ -200,6 +203,9 @@ def _build_parser() -> argparse.ArgumentParser:
     from .bounds.cli import add_parser as _add_bounds  # docs/VERIFIER_BOUNDS.md
 
     _add_bounds(sub)
+    from .certs.cli import add_parser as _add_certs  # docs/CERTIFICATES.md
+
+    _add_certs(sub)
     from .precplan.cli import add_parser as _add_compile  # docs/PRECISION.md
 
     _add_compile(sub)
@@ -236,12 +242,24 @@ def _build_parser() -> argparse.ArgumentParser:
     from .selftest.cli import add_parser as _add_selftest  # docs/SELFTEST.md
 
     _add_selftest(sub)
+    from .vouch import add_parser as _add_vouch  # docs/VOUCH.md
+
+    _add_vouch(sub)
+    from .witness.cli import add_parser as _add_witness  # docs/WITNESS.md
+
+    _add_witness(sub)
+    from .sentinel.cli import add_parser as _add_sentinel  # docs/SENTINEL.md
+
+    _add_sentinel(sub)
     cw = sub.add_parser("convert-weights", help="convert a weights or inputs file to safetensors, checked in "
                         "float64 (pickle files only with --allow-pickle; docs/SAFE_LOADING.md)")
     cw.add_argument("src", help="weights or inputs file to convert (safetensors, .npy, .npz or a torch.save file)")
     cw.add_argument("dst", help="safetensors file to write")
     cw.add_argument("--allow-pickle", action="store_true",
                     help="read a pickle file (.pt, .bin) you trust, in a separate process")
+    from .models.importers import add_parser as _add_import  # import gguf|mlx (docs/IMPORT.md)
+
+    _add_import(sub)
     from .manifest import add_parsers as _manifest_parsers  # manifest, certify (docs/RELEASES.md)
 
     _manifest_parsers(sub)
@@ -263,11 +281,13 @@ def _build_parser() -> argparse.ArgumentParser:
                                       "file verified in its own runtime")
     e.add_argument("model", help="python file defining get_model() and get_inputs()")
     e.add_argument("-o", "--output", required=True, help="artifact path, e.g. model.tstar or model.onnx")
-    e.add_argument("--to", choices=("tstar", "onnx", "litert", "tflite", "coreml", "executorch", "pte"), default="tstar",
-                   help="file format (default tstar); onnx, litert, coreml and executorch run the written file in "
-                        "its runtime and refuse it when it fails (docs/EXPORT.md, Deploy targets)")
+    e.add_argument("--to", choices=("tstar", "onnx", "litert", "tflite", "coreml", "executorch", "pte", "c"),
+                   default="tstar",
+                   help="file format (default tstar); onnx, litert, coreml, executorch and c run the written file in "
+                        "its runtime and refuse it when it fails; c is one C99 file that runs without Python "
+                        "(docs/EXPORT.md, Deploy targets)")
     e.add_argument("--runtime", default=None, help="runtime that verifies the file (default: ort:cpu, "
-                                                   "tflite:interp, pte:cpu)")
+                                                   "tflite:interp, pte:cpu, c:cc)")
     e.add_argument("--force", action="store_true", help="write the file even when its runtime check fails (TS1415)")
     e.add_argument("--samples", type=int, default=4, help="inputs the file is checked on, the example first (default 4)")
     e.add_argument("--json", dest="json_path", default=None, help="--to: also write the report as JSON here")
@@ -284,6 +304,8 @@ def _build_parser() -> argparse.ArgumentParser:
                         "file, for example --weights p (repeatable)")
     e.add_argument("--size", action="append", metavar="SYM=N",
                    help="native function: size of a symbol in its second check, or SYM=none to skip it")
+    _receipt_flag(e)
+    _add_receipt(sub)
     pc = sub.add_parser("port", help="check that a second implementation computes the same model")
     pc.add_argument("reference", help="python file defining get_model() and get_inputs()")
     pc.add_argument("candidate", help="python file defining get_model() or get_model(reference); "
@@ -316,6 +338,8 @@ def _build_parser() -> argparse.ArgumentParser:
                     "element within its bound")
     kc.add_argument("--no-degeneracy", action="store_true", help="skip the check that the "
                     "task's reference moves when its inputs and weights do (TS1302)")
+    kc.add_argument("--no-process-repeat", action="store_true", help="skip the run of the candidate "
+                    "in a second Python process, compared bit for bit with this one (TS203)")
     kc.add_argument("--eval-mode", action="store_true", help="run a Model with BatchNorm "
                     "layers and its ModelNew in eval mode (running statistics); by default "
                     "they run in train mode, as a new nn.Module does")
@@ -534,7 +558,7 @@ def _model_arg(argv):
 
 
 _VALUE_FLAGS = ("--backends", "--json", "--repro-dir", "--top", "--format", "--steps", "--lr",
-                "--sweep")
+                "--sweep", "--receipt")
 
 
 def _vtuple(v: str):
@@ -620,6 +644,15 @@ def main(argv=None) -> int:
         return EXIT_USAGE
 
     _warn_untested_torch()
+    if getattr(a, "receipt", None) and a.cmd != "receipt":
+        from .prreceipt import capture
+
+        return capture(a, argv, lambda: _dispatch(a))
+    return _dispatch(a)
+
+
+def _dispatch(a) -> int:
+    """Run a parsed command and return its exit code."""
     if a.cmd == "backends":
         from .backends import available_backends
 
@@ -642,7 +675,7 @@ def main(argv=None) -> int:
         print(json.dumps(doc, indent=2) if a.full else dumps_rows(doc))
         return EXIT_USAGE if doc.get("unknown") else EXIT_OK
     if a.cmd == "explain":
-        from .codes import explain
+        from .codes import explain, with_doc_urls
 
         rows, unknown = [], []
         for name in a.code:
@@ -656,7 +689,8 @@ def main(argv=None) -> int:
             for r in rows:
                 print(f"{r['code']} {r['severity']} {r['slug']}")
                 print(f"  meaning: {r['meaning']}")
-                print(f"  fix: {r['fix']}")
+                print(f"  fix: {with_doc_urls(r['fix'])}")
+                print(f"  docs: {r['url']}")
             for name in unknown:
                 print(f"{name}: not a truestar code (`truestar codes --search WORD` finds codes by text)",
                       file=sys.stderr)
@@ -732,6 +766,9 @@ def main(argv=None) -> int:
         rargs += ["--info"] if a.info else []
         rargs += ["--allow-pickle"] if a.allow_pickle else []
         return run_main(rargs + (["--executor", a.executor] if a.executor else []))
+    if a.cmd == "import":
+        from .models.importers import cli as import_cli
+        return import_cli(a)
     if a.cmd == "convert-weights":
         from .interop.safeload import main as convert_main
         return convert_main([a.src, a.dst] + (["--allow-pickle"] if a.allow_pickle else []))
@@ -756,6 +793,10 @@ def main(argv=None) -> int:
         from .bounds.cli import run as bounds_run
 
         return bounds_run(a)
+    if a.cmd == "certs":
+        from .certs.cli import run as certs_run
+
+        return certs_run(a)
     if a.cmd == "range":
         from .rangecheck.cli import run as range_run
 
@@ -786,10 +827,22 @@ def main(argv=None) -> int:
         from .conform.cli import run as conform_run
 
         return conform_run(a)
+    if a.cmd == "vouch":
+        from .vouch import run_cli as vouch_run
+
+        return vouch_run(a)
     if a.cmd == "selftest":
         from .selftest.cli import run as selftest_run
 
         return selftest_run(a)
+    if a.cmd == "witness":
+        from .witness.cli import run as witness_run
+
+        return witness_run(a)
+    if a.cmd == "sentinel":
+        from .sentinel.cli import run as sentinel_run
+
+        return sentinel_run(a)
     if a.cmd == "orderprobe":
         from .orderprobe import run as orderprobe_run
 
@@ -818,6 +871,10 @@ def main(argv=None) -> int:
         from .compiler.profile import run_cli as profile_cli
 
         return profile_cli(a)
+    if a.cmd == "receipt":
+        from .prreceipt import run_cli as receipt_cli
+
+        return receipt_cli(a)
     if a.cmd == "cache":
         from . import compile_cache as CC
 
@@ -880,6 +937,7 @@ def _check(a) -> int:
             failure = ("TS021", str(exc), {})
     if failure is not None:  # printed after the redirect ends, so it lands on stdout
         return fail(failure[0], failure[1], **failure[2])
+    _note_check(report)
     if agent:
         from .agent import dumps, report_to_agent
 
@@ -891,6 +949,25 @@ def _check(a) -> int:
         with open(a.json_path, "w", encoding="utf-8") as f:
             f.write(report.to_json())
     return EXIT_OK if report.status == "ok" else EXIT_DIVERGENT
+
+
+def _note_check(report) -> None:
+    """The check's verdict for a PR receipt: status, codes and each backend's status and codes."""
+    from .prreceipt import note
+
+    backends = [{"name": r.backend.name, "status": r.status, "codes": list(r.codes)}
+                for r in getattr(report, "results", None) or [] if hasattr(r, "backend")]
+    note({"status": report.status, "codes": sorted(set(getattr(report, "codes", None) or [])),
+          "backends": backends})
+
+
+def _note_export(res) -> None:
+    """The export's verdict for a PR receipt: the program hash and each check's pass."""
+    from .prreceipt import note
+
+    ev = res.evidence or {}
+    note({"program_hash": res.program_hash, "verified": bool(ev.get("verified")),
+          "checks": [{"name": c.get("name"), "passed": c.get("passed")} for c in ev.get("checks", [])]})
 
 
 def _parse_dynamic(items) -> dict:
@@ -1041,6 +1118,7 @@ def _export(a) -> int:
         code = getattr(exc, "code", "TS2180")
         print(f"error: {exc}" if str(exc).startswith(f"[{code}]") else f"error: {code}: {exc}", file=sys.stderr)
         return 1
+    _note_export(res)
     print(res.to_text())
     return 0
 
@@ -1076,6 +1154,7 @@ def _export_native(a, model, inputs, kwargs) -> int:
         code = getattr(exc, "code", "TS2180")
         print(f"error: {exc}" if str(exc).startswith(f"[{code}]") else f"error: {code}: {exc}", file=sys.stderr)
         return 1
+    _note_export(res)
     print(res.to_text())
     return 0
 
@@ -1089,12 +1168,19 @@ def _export_to(a, model, inputs, kwargs) -> int:
         print("error: TS1419: deploy targets take positional tensor inputs; get_kwargs() exports to .tstar only",
               file=sys.stderr)
         return EXIT_USAGE
+    dyn = None
     if a.dynamic:
-        print("error: TS1419: --dynamic is for .tstar; deploy targets keep only the batch symbolic (onnx)",
-              file=sys.stderr)
-        return EXIT_USAGE
+        if a.to not in ("onnx", "c"):
+            print("error: TS1419: --dynamic is for .tstar, onnx and c; the other deploy targets have static shapes",
+                  file=sys.stderr)
+            return EXIT_USAGE
+        try:
+            dyn = _parse_dynamic(a.dynamic)
+        except ValueError as exc:
+            print(f"error: {exc}", file=sys.stderr)
+            return EXIT_USAGE
     try:
-        res = export_to(model, inputs, a.output, to=a.to, runtime=a.runtime, force=a.force,
+        res = export_to(model, inputs, a.output, to=a.to, runtime=a.runtime, force=a.force, dynamic_dims=dyn,
                         static_batch=True if a.static_batch else None, samples=a.samples,
                         second_batch=a.second_batch or 7,
                         tolerance=DEFAULT_TOLERANCE if a.tolerance is None else a.tolerance,
@@ -1108,6 +1194,9 @@ def _export_to(a, model, inputs, kwargs) -> int:
             with open(a.json_path, "w", encoding="utf-8") as f:
                 json.dump(exc.report.as_dict(), f, indent=2, default=str)
         return EXIT_USAGE if exc.code == "TS1419" else 1
+    from .prreceipt import note
+
+    note({"to": a.to, "status": res.status})
     print(res.to_text())
     if a.json_path:
         with open(a.json_path, "w", encoding="utf-8") as f:

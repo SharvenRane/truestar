@@ -24,6 +24,17 @@ before. The library is read only and is not a cache: a new cache directory per p
 benchmark's isolation) still finds it, as any install does, and nothing a process compiles is ever
 added to it. Results are unchanged: the binary is the one this Triton builds from the same request,
 and every first call is still checked against float64 as before. ``TRUESTAR_AOT=0`` turns it off.
+
+One library per stack. A binary is the build of one Triton (its version and its bundled ptxas) for
+one arch, so the library holds one directory per stack, ``aotlib/<stack>/`` with ``stack_tag``
+naming the Triton version and the target (``triton-3.9.0_cuda-89``); each release build machine adds
+its own stack without touching another's, and a process reads only the directory of its own stack.
+torch is not in the name: each torch release pins one Triton, and the binaries do not depend on
+torch (a generated module's source, which torch could change through the importer, is in the
+key). The directory carries ``STACK.json``, written by the builder: the Triton and ptxas versions,
+the target and the torch it was built with. A process compares it with its own install once per
+process and directory and reads nothing from a directory whose record differs (a ptxas swapped
+under the same Triton, a copied directory); each entry is still sha256 checked when it loads.
 """
 
 from __future__ import annotations
@@ -31,6 +42,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import re
 import shutil
 import threading
 from pathlib import Path
@@ -43,8 +55,10 @@ stats = {"hits": 0, "misses": 0, "recorded": 0}
 # same. The builder sets it, so no build path ships, and a user's request without it still finds
 # the entry.
 KEY_IGNORED_ENV = ("TRITON_DISABLE_LINE_INFO",)
+STACK_FILE = "STACK.json"
 _digests: Dict[str, str] = {}
-_index: Optional[set] = None
+_index: Dict[str, frozenset] = {}       # stack tag -> entry names, read once per process
+_tags: Dict[tuple, str] = {}
 _lock = threading.Lock()
 
 
@@ -82,11 +96,7 @@ def _opt_text(k, v) -> str:
 def _tools(target) -> str:
     """Triton's install and the ptxas it would run for this target (what its own backend hash covers)."""
     from . import triton_index
-    tool = ""
-    if target.backend == "cuda":
-        from triton.backends.nvidia.compiler import get_ptxas_version
-        tool = get_ptxas_version(target.arch)
-    return f"{triton_index.portable_fingerprint()}|{tool}"
+    return f"{triton_index.portable_fingerprint()}|{_ptxas(target)}"
 
 
 def key(src, target, options, env_vars) -> Optional[str]:
@@ -107,16 +117,68 @@ def key(src, target, options, env_vars) -> Optional[str]:
         return None
 
 
-def _have(k: str) -> bool:
-    global _index
-    if _index is None:
+def stack_tag(target) -> str:
+    """The library directory of ``target``'s stack: this Triton's version, the backend and the arch
+    (``triton-3.9.0_cuda-89``). Characters outside letters, digits, ``.``, ``+`` and ``-`` become ``_``."""
+    import triton
+    t = (getattr(target, "backend", "cuda"), str(getattr(target, "arch", target)))
+    got = _tags.get(t)
+    if got is None:
+        got = _tags[t] = re.sub(r"[^A-Za-z0-9.+-]", "_", f"triton-{triton.__version__}_{t[0]}-{t[1]}")
+    return got
+
+
+def stack_record(target) -> dict:
+    """What STACK.json of ``target``'s stack holds: the installed Triton and ptxas, the target and torch."""
+    import triton
+    rec = {"triton": triton.__version__, "ptxas": _ptxas(target), "backend": getattr(target, "backend", "cuda"),
+           "arch": str(getattr(target, "arch", target))}
+    try:
+        import torch
+        rec["torch"] = torch.__version__
+    except Exception:  # noqa: BLE001
+        rec["torch"] = None
+    return rec
+
+
+def _ptxas(target) -> str:
+    if getattr(target, "backend", "cuda") != "cuda":
+        return ""
+    from triton.backends.nvidia.compiler import get_ptxas_version
+    return get_ptxas_version(target.arch)
+
+
+def stack_dir(target) -> Path:
+    """The library directory of ``target``'s stack (``LIB / stack_tag(target)``)."""
+    return LIB / stack_tag(target)
+
+
+def _entries(target) -> frozenset:
+    """The entry names of ``target``'s stack directory, verified once per process: empty when the
+    directory is missing or its STACK.json is not this install's Triton, ptxas and target."""
+    tag = stack_tag(target)
+    got = _index.get(tag)
+    if got is None:
         with _lock:
-            if _index is None:
+            got = _index.get(tag)
+            if got is None:
+                got = frozenset()
+                d = LIB / tag
                 try:
-                    _index = {p.name for p in LIB.iterdir() if p.is_dir()}
-                except OSError:
-                    _index = set()
-    return k in _index
+                    rec = json.loads((d / STACK_FILE).read_text())
+                    mine = stack_record(target)
+                    if all(rec.get(f) == mine[f] for f in ("triton", "ptxas", "backend", "arch")):
+                        got = frozenset(p.name for p in d.iterdir() if p.is_dir())
+                    else:
+                        stats["foreign_stack"] = stats.get("foreign_stack", 0) + 1
+                except (OSError, ValueError, AttributeError):
+                    pass
+                _index[tag] = got
+    return got
+
+
+def _have(k: str, target) -> bool:
+    return k in _entries(target)
 
 
 def contains(src, target, options, env_vars) -> bool:
@@ -124,7 +186,7 @@ def contains(src, target, options, env_vars) -> bool:
     if not enabled():
         return False
     k = key(src, target, options, env_vars)
-    return k is not None and _have(k)
+    return k is not None and _have(k, target)
 
 
 def load(src, target, options, env_vars):
@@ -132,11 +194,11 @@ def load(src, target, options, env_vars):
     if not enabled():
         return None
     k = key(src, target, options, env_vars)
-    if k is None or not _have(k):
+    if k is None or not _have(k, target):
         stats["misses"] += 1
         return None
     try:
-        d = LIB / k
+        d = stack_dir(target) / k
         rec = json.loads((d / "entry.json").read_text())
         group = {f: str(d / f) for f in rec["files"]}
         sums = rec["sha256"]
@@ -176,8 +238,11 @@ def record(src, target, options, env_vars, k) -> None:
         binary = next((f for f in group if f.endswith(".cubin")), None)
         if lk is None or meta not in group or binary is None:
             return
-        d = Path(out) / lk
+        sd = Path(out) / stack_tag(target)
+        d = sd / lk
         d.mkdir(parents=True, exist_ok=True)
+        if not (sd / STACK_FILE).exists():
+            (sd / STACK_FILE).write_text(json.dumps(stack_record(target), indent=0, sort_keys=True))
         shutil.copyfile(group[binary], d / binary)
         (d / meta).write_text(json.dumps(scrub_meta(json.loads(Path(group[meta]).read_text()))))
         sums = {f: hashlib.sha256((d / f).read_bytes()).hexdigest() for f in (meta, binary)}

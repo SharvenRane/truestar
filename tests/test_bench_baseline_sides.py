@@ -67,6 +67,12 @@ def _run(args, timeout=1800, **extra):
 
 @needs_cuda
 @pytest.mark.slow
+# measured alone on the A10G (torch 2.14.1, 12-09, twice): MemAvailable fell 1.84 and 2.17 GB, the
+# pytest process and its bench child peaked at 2.78 to 2.83 GB rss (1.79 to 1.87 GB uss). The bench
+# script kills its child below 3 GB free on the host (run_isolated), so the test waits for room
+# (tests/conftest.py) rather than start next to other marked tests (A10G full suite 12-09: killed at
+# 3.0 GB free with 2 workers on 32 GB)
+@pytest.mark.host_memory(2.9)
 def test_flex_attention_side_runs_on_cuda_and_matches_float64(tmp_path):
     out = tmp_path / "attn.json"
     sides = ["--tokens", "512", "--sides", "truestar_step,sdpa_flash,flex"]
@@ -80,6 +86,9 @@ def test_flex_attention_side_runs_on_cuda_and_matches_float64(tmp_path):
     rows = json.loads(out.read_text())["rows"]
     assert len(rows) == 2, rows
     for row in rows:
+        # a case the script could not finish is {"case", "failed"} with the reason (the host memory
+        # guard of run_isolated, a crash), with no sides: name it (A10G full suite 12-08: KeyError)
+        assert "failed" not in row and "sides" in row, row
         flex = row["sides"]["flex"]
         assert "error" not in flex, flex
         assert flex["fwdbwd_ms"]["n"] > 0 and flex["bwd_ms"]["n"] > 0, flex

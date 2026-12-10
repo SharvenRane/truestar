@@ -46,10 +46,9 @@ def tree_sum(parts: Sequence[torch.Tensor]) -> torch.Tensor:
 def tree_residual(parts: Sequence[torch.Tensor], x: torch.Tensor, fused: bool = True) -> torch.Tensor:
     """``x + tree_sum(parts)``. On CUDA (n = 1, 2 or 4, float32 or bfloat16) one Triton kernel does the
     tree and the residual add with each add rounded to the dtype, as the separate ops round; the
-    torch form is the reference (TRUESTAR_TP_TREE_KERNEL=0 selects it)."""
+    torch form is the reference (``fused=False`` selects it)."""
     n = len(parts)
-    if (fused and x.is_cuda and n in (1, 2, 4) and x.dtype in (torch.float32, torch.bfloat16)
-            and os.environ.get("TRUESTAR_TP_TREE_KERNEL", "1") != "0"):
+    if fused and x.is_cuda and n in (1, 2, 4) and x.dtype in (torch.float32, torch.bfloat16):
         k = _kernel()
         if k is not None:
             ps = [p.contiguous() for p in parts] + [parts[0]] * (4 - n)

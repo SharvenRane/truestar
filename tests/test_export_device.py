@@ -76,8 +76,8 @@ def test_newer_and_unknown_versions_are_refused_not_guessed():
     def with_version(v):
         return blob[:8] + struct.pack("<I", v) + blob[12:]
 
-    with pytest.raises(S.ArtifactError, match=r"version 3.*reads versions 1 to 2.*newer truestar: upgrade"):
-        S.loads(with_version(3))
+    with pytest.raises(S.ArtifactError, match=r"version 4.*reads versions 1 to 3.*newer truestar: upgrade"):
+        S.loads(with_version(4))
     with pytest.raises(S.ArtifactError, match=r"unsupported artifact format version 0"):
         S.loads(with_version(0))
     with pytest.raises(S.ArtifactError, match="header says format"):   # the prefix and the header disagree
@@ -133,7 +133,9 @@ def test_export_stores_a_probe_and_records_it(tmp_path):
 def test_reference_device_verification_passes(tmp_path):
     path, _ = _mlp_artifact(tmp_path)
     r = load(path, verify_device=True)
-    assert r.device_report.passed and len(r.device_report.checks) == 1
+    # one check per stored probe: the example and the second batch the export checked (2026-12-09)
+    assert r.device_report.passed and len(r.device_report.checks) == 2
+    assert r.device_report.probe == "example, second_batch"
 
 
 def test_compiled_cpu_device_verification_passes_and_reports_the_first_call_check(tmp_path):

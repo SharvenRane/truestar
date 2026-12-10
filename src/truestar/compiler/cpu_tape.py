@@ -84,7 +84,8 @@ class Tape:
     output spec, symbols, slot) launches a numba kernel, (2, slot, view) puts a kept view, (3, step,
     dim, buffer) runs an ``index_copy`` into a kept buffer, (4, step, ...) launches a gather kernel
     (:func:`_gather_op`), (7, entry, argument specs, per output (slot, kept array or None, its tensor
-    or its (shape, dtype, has axes)), symbols) launches a kernel with several outputs. ``lean``
+    or its (shape, dtype, has axes)), symbols) launches a kernel with several outputs, (11, None,
+    flat input arrays, ...) copies a ``cat`` of kept buffers end to end (:func:`_flat_cat_op`). ``lean``
     holds the same ops as replayed while the constants hold, with (8, ...) and (9, ...) for kernel
     launches whose arguments are all arrays found once (:func:`_lean_ops`)."""
 
@@ -385,6 +386,10 @@ def build(plan, env: List[Any], rt) -> Tape:
             keep(tt, tb)
             tape.ops.append((5, _entry(kern, [*arrays, arr, *syms]), specs, ospec, syms, st.out, st.true_slot, arr, tb, tt))
             continue
+        fc = _flat_cat_op(st, specs, arrays, arr, ospec)
+        if fc is not None:
+            tape.ops.append(fc)
+            continue
         tape.ops.append((1, _entry(kern, [*arrays, arr, *syms]), specs, ospec, syms, st.out))
     tape.spans = sorted(set(spans))
     tape.starts = [lo for lo, _ in tape.spans]
@@ -492,7 +497,7 @@ def _flag_cone(tape: Tape, plan, env: List[Any]) -> Optional[tuple]:
                 grown = True
     first = min(cone)
     for j in range(first, len(tape.ops)):
-        if j not in cone and tape.ops[j][0] not in (1, 2, 5, 7, 10):
+        if j not in cone and tape.ops[j][0] not in (1, 2, 5, 7, 10, 11):
             return None
     if any(writer[s] in cone for s in fin_slots):
         return None
@@ -917,7 +922,10 @@ def _copy_kernel():
             xf = x.reshape(x.size)
             sf = s.reshape(s.size)
             fi = i.ravel()
-            o[:] = xf
+            # an element loop, not o[:] = xf: numba's slice assignment checks for overlap and
+            # copies through a temporary (5.1 us for 64 KiB on the S7 host against 1.7 us here)
+            for t in range(o.size):
+                o[t] = xf[t]
             for a in range(outer):
                 for j in range(m):
                     ob = (a * n + fi[j]) * inner
@@ -928,6 +936,43 @@ def _copy_kernel():
 
         k = _COPY[0] = ts_tape_index_copy
     return k
+
+
+def _flat_cat_op(st, specs, arrays, arr, ospec) -> Optional[tuple]:
+    """The tape op (11, None, flat input arrays, shape, dtype, has axes, (flat kept array, its
+    tensor) or None, out slot) of a kernel step that is one ``cat`` whose result is its inputs end
+    to end (every dim before the cat dim has size 1, every input a C contiguous kept buffer found
+    once), or None. The op copies the inputs in order (numpy.concatenate into the flat result): the
+    generated kernel indexes every element (14 us for the 4 x 64 KiB KV cache stack of the S7 decode
+    step on its host). The order of the kernel's arguments is the order of the result: checked on the bits the
+    kernel just wrote (``arr``), with inputs that differ from each other, else no op."""
+    nodes = st.nodes
+    if len(nodes) != 1 or nodes[0].op != "cat" or st.true_slot is not None or len(arrays) < 2 \
+            or len(arrays) != len(nodes[0].inputs) or len(specs) != len(arrays):
+        return None
+    if any(sp.__class__ is not np.ndarray for sp in specs) or arr.ndim == 0 or not arr.flags.c_contiguous:
+        return None
+    d = nodes[0].attrs.get("dim", 0)
+    if d.__class__ is not int:
+        return None
+    d = d + arr.ndim if d < 0 else d
+    if not 0 <= d < arr.ndim or math.prod(arr.shape[:d]) != 1:
+        return None
+    if any(a.dtype != arr.dtype or not a.flags.c_contiguous or a.size == 0 for a in arrays) \
+            or sum(a.size for a in arrays) != arr.size:
+        return None
+    flat = tuple(a.reshape(-1) for a in arrays)
+    raw = [f.view(np.uint8) for f in flat]
+    for i in range(len(raw)):
+        for j in range(i):
+            if np.array_equal(raw[i], raw[j]):
+                return None
+    if not np.array_equal(np.concatenate(raw), arr.reshape(-1).view(np.uint8)):
+        return None
+    if ospec[0] is None:
+        _, shape, dt, axes = ospec
+        return (11, None, flat, shape, dt, axes, None, st.out)
+    return (11, None, flat, None, None, None, (ospec[0].reshape(-1), ospec[1]), st.out)
 
 
 def _stable_view(st, env, out_slots, stable, spans):
@@ -1050,6 +1095,16 @@ def _run_ops(ops, env: List[Any], rt) -> None:
         if k == 6:
             np.copyto(op[4], op[3], casting="unsafe")
             env[op[2]] = op[5]
+            continue
+        if k == 11:
+            _, kern, xs, shape, dt, axes, kept, out = op
+            if kept is None:
+                arr = np.empty(shape, dtype=dt)
+                np.concatenate(xs, out=arr.reshape(-1))
+                env[out] = from_numpy(arr if axes else arr.reshape(()))
+            else:
+                np.concatenate(xs, out=kept[0])
+                env[out] = kept[1]
             continue
         if k == 7:
             _, kern, specs, ospecs, syms = op

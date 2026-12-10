@@ -99,6 +99,7 @@ def test_wheel_and_sdist_install_and_run_in_clean_venvs(tmp_path, request):
         _run(f"{label}: truestar --help", [exe, "--help"], work, e, rows)
         _run(f"{label}: truestar switches", [exe, "switches"], work, e, rows)
         _run(f"{label}: truestar codes", [exe, "codes"], work, e, rows)
+        _run(f"{label}: truestar certs check", [exe, "certs", "check"], work, e, rows)
         _run(f"{label}: truestar backends", [exe, "backends"], work, e, rows)
         qs = _run(f"{label}: examples/quickstart.py", [py, os.path.join(ROOT, "examples", "quickstart.py")],
                   work, e, rows)

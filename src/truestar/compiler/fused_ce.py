@@ -205,7 +205,8 @@ def fused_cross_entropy(logits: torch.Tensor, target: torch.Tensor, reduction: s
 # Memory above the outputs: the workspace (``WORK_ELEMENTS`` logits, 64 MiB in float32), for 16 bit
 # operands a second one in their dtype for the gradient and, when dw is 16 bit, its float32 accumulator.
 #
-# CPU: ``ir.fused_ce.linear_reference`` in float32 (float64 for float64), the same blocks of rows.
+# CPU: ``ir.fused_ce.linear_reference`` in float32 (float64 for float64), the same blocks of rows, its
+# matrix products in ``_cpu_mm`` (the CPU executor's fixed order GEMM, any thread count).
 
 WORK_ELEMENTS = 1 << 24      # logits per block of rows
 ROW_MULTIPLE = 64            # a block is a whole number of GEMM row tiles
@@ -462,11 +463,15 @@ def check_targets_into(target: torch.Tensor, classes: int, ignore_index: int, fl
     return True
 
 
+# False loads a one chunk row of logits again for its gradient pass (the kernel as it was)
+# (a measurement hook, not an environment switch since 2026-12-09: tests and benchmarks set it).
+ONE_PASS = True
+
+
 def one_pass() -> bool:
-    """TRUESTAR_CE_ONE_PASS=0 loads a one chunk row of logits again for its gradient pass (the
-    kernel as it was); the same bits either way (tests/test_native_linear_ce.py)."""
-    import os
-    return os.environ.get("TRUESTAR_CE_ONE_PASS", "1") != "0"
+    """``ONE_PASS = False`` loads a one chunk row of logits again for its gradient pass (the kernel as
+    it was); the same bits either way (tests/test_native_linear_ce.py)."""
+    return ONE_PASS
 
 
 def fold_scalars() -> bool:
@@ -543,6 +548,52 @@ def _lumen_mm(a, bm, out, b_layout: str, bias=None, residual=None, workspace=Non
     return True
 
 
+class _Nothing:
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *a):
+        return False
+
+
+# torch releases from which the declared parts are off by default (lce_parts_on). Measured on an
+# L40S, S1 bench, graph medians interleaved off/on: under torch 2.11 (Triton 3.6) the parts made mlp
+# bf16 adamw 1.8% faster (1.668 to 1.636 ms) and llama sgd 0.8 to 1.2% faster; under torch 2.15 (Triton
+# 3.9) they made mlp bf16 adamw 0.9% slower (1.743 to 1.762 ms) and llama sgd about 1% slower (bf16
+# 1.461 to 1.478, fp16 1.563 to 1.574 ms): there the overlapped products slow the update kernels
+# they run beside by more than the overlap saves. The kernels and bits are the same either way.
+LCE_PARTS_OFF_FROM = (2, 15)
+
+
+def _torch_release() -> tuple:
+    """(major, minor) of the running torch."""
+    import re
+    import torch
+    m = re.match(r"(\d+)\.(\d+)", torch.__version__)
+    return (int(m.group(1)), int(m.group(2))) if m else (0, 0)
+
+
+def lce_parts_on() -> bool:
+    """Whether the linear cross entropy's products declare their parts: TRUESTAR_LCE_PARTS 1 or 0
+    decides; unset or auto, on below torch LCE_PARTS_OFF_FROM and off from it."""
+    import os
+    v = os.environ.get("TRUESTAR_LCE_PARTS", "auto").strip().lower()
+    if v in ("0", "off", "false", "no"):
+        return False
+    if v in ("1", "on", "true", "yes"):
+        return True
+    return _torch_release() < LCE_PARTS_OFF_FROM
+
+
+def _declare(on: bool, reads, writes):
+    """compiler/branched.py ``declare`` for one product of ``_linear_triton`` (``on`` and
+    ``lce_parts_on()``), else a context that does nothing."""
+    if not on or not lce_parts_on():
+        return _Nothing()
+    from .branched import declare
+    return declare([t for t in reads if t is not None], [t for t in writes if t is not None])
+
+
 def _linear_triton(x, w, b, target, reduction, ignore_index, grads, tf32, out_dtype, logits_dtype, cublas=False,
                    grad_dtype=None):
     n_rows, d = x.shape
@@ -613,18 +664,24 @@ def _linear_triton(x, w, b, target, reduction, ignore_index, grads, tf32, out_dt
                 dict(BLOCK_C=block, F64=acc == torch.float64, GRADS=grads, ONE=classes <= block and one_pass(),
                      num_warps=max(1, min(8, block // 256)), enable_fp_fusion=False))
         if grads:
+            # dx and dw (with db) each declare what they read and write (compiler/branched.py
+            # declare): in a branched replay of the step the two products, which read the same block
+            # gradient and write different outputs, run beside each other instead of one after the
+            # other; neither fills the GPU alone (the Llama head's dx is 128 programs on an L40S)
             # dx[m, k] = sum_c g[m, c] w[c, k]
-            if not (lum and _lumen_mm(gbuf[:m], w, dx[lo:hi], "kn")):
-                _gemm(gbuf, w, dx[lo:hi], m, d, classes, (gbuf.stride(0), 1), (1, w.stride(0)), tf32=tf32,
-                      scale=scale, role="dx")
+            with _declare(not lum, (gbuf, w, scale), (dx,)):
+                if not (lum and _lumen_mm(gbuf[:m], w, dx[lo:hi], "kn")):
+                    _gemm(gbuf, w, dx[lo:hi], m, d, classes, (gbuf.stride(0), 1), (1, w.stride(0)), tf32=tf32,
+                          scale=scale, role="dx")
             # dw[c, k] += sum_m g[m, c] x[m, k]
-            if not (lum and _lumen_mm(gbuf[:m].t(), xb, dw_acc, "kn", residual=None if first else dw_acc,
-                                      workspace=dw_ws)):
-                _gemm(gbuf, xb, dw_acc, classes, d, m, (1, gbuf.stride(0)), (1, xb.stride(0)), acc=not first,
-                      tf32=tf32, scale=scale, role="dw")
-            if db is not None:
-                _gemm(gbuf, ones, db, classes, 1, m, (1, gbuf.stride(0)), (1, 1), acc=not first, tf32=tf32,
-                      scale=scale, role="dw")
+            with _declare(not lum, (gbuf, xb, scale, ones if db is not None else None), (dw_acc, db)):
+                if not (lum and _lumen_mm(gbuf[:m].t(), xb, dw_acc, "kn", residual=None if first else dw_acc,
+                                          workspace=dw_ws)):
+                    _gemm(gbuf, xb, dw_acc, classes, d, m, (1, gbuf.stride(0)), (1, xb.stride(0)), acc=not first,
+                          tf32=tf32, scale=scale, role="dw")
+                if db is not None:
+                    _gemm(gbuf, ones, db, classes, 1, m, (1, gbuf.stride(0)), (1, 1), acc=not first, tf32=tf32,
+                          scale=scale, role="dw")
         first = False
     if count is not None:
         loss = (nll.sum() / count).to(out_dtype)     # _ir.reduce_rows with the count computed above
@@ -670,13 +727,32 @@ def linear_cross_entropy(x, w, b, target, reduction: str, ignore_index: int, gra
     with torch.no_grad():
         out = _ir.linear_reference(x.to(acc), w.to(acc), None if b is None else b.to(acc), target, reduction,
                                    int(ignore_index), grads, block_elements=WORK_ELEMENTS,
-                                   logits_dtype=logits_dtype)
+                                   logits_dtype=logits_dtype, mm=_mm_for(x))
     return [o.to(dt) if i == 0 else o.to(dt).to(gd) for i, o in enumerate(out)]
 
 
+
+def _cpu_mm(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
+    """a @ b of two 2D CPU float tensors under the CPU executor's contraction contract
+    (kernel/cpu_backend.acc_mode, docs/SEMANTICS.md SEM-MATMUL-4): float32 operands under the float32
+    contract in kernel/cpu_mm32.mm32 (one float32 accumulator per element from +0.0, one fused
+    multiply add per product, k in increasing order), every other case in kernel/cpu_shared.contract
+    (float64 accumulators, k in order), rounded once to the operands' dtype. Only outputs are split
+    between threads, so the bits are the same at any torch or numba thread count. torch.matmul here
+    was MKL, whose sums depend on its thread count: dw differed between 1 and 2 torch threads on an
+    A10G box, dx on the CPU test box (tests/test_cpu_linear_ce_block.py, 2026-12-09)."""
+    from .cpu_matmul import matmul
+    return matmul(a, b)
+
+
+def _mm_for(x: torch.Tensor):
+    """The matrix product of this op for operands on x's device: _cpu_mm on the CPU."""
+    return _cpu_mm if x.device.type == "cpu" else torch.matmul
+
+
 def _linear_one_block(x, w, b, target, reduction: str, ignore_index: int):
-    """[loss, dx, dw(, db)] of ir/fused_ce.linear_reference with grads for a batch of one block of
-    rows and no 16 bit logits: the same torch operations on the same operands, so the same bits,
+    """[loss, dx, dw(, db)] of ir/fused_ce.linear_reference (mm=_mm_for(x)) with grads for a batch of
+    one block of rows and no 16 bit logits: the same operations on the same operands, so the same bits,
     without the zero filled gradient buffers the blocks accumulate into. A block's dx was copied
     into its zeros (the copy is the value itself); dw, db and the loss were added to zeros, here
     zero is added to them (an addition of +0.0 is exact in either order: -0.0 becomes +0.0, a NaN
@@ -688,7 +764,8 @@ def _linear_one_block(x, w, b, target, reduction: str, ignore_index: int):
     counted = t != ignore_index
     hit = counted & (t >= 0) & (t < c)
     zero = torch.zeros((), dtype=x.dtype)
-    logits = torch.matmul(x, w.transpose(0, 1))
+    mm = _mm_for(x)
+    logits = mm(x, w.transpose(0, 1))
     if b is not None:
         logits = logits + b
     lsm = torch.log_softmax(logits, dim=1)
@@ -699,8 +776,8 @@ def _linear_one_block(x, w, b, target, reduction: str, ignore_index: int):
     del lsm
     g.scatter_add_(1, idx, -torch.ones_like(idx, dtype=x.dtype))
     g = g * hit.unsqueeze(1).to(x.dtype)
-    dx = torch.matmul(g, w)
-    dw = torch.matmul(g.transpose(0, 1), x).add_(zero)
+    dx = mm(g, w)
+    dw = mm(g.transpose(0, 1), x).add_(zero)
     db = g.sum(0).add_(zero) if b is not None else None
     n = counted.sum().to(x.dtype)
     loss = total / n if reduction == "mean" else total
@@ -722,14 +799,15 @@ def _every_row_counted(t, classes: int, ignore_index: int) -> bool:
 
 
 def _linear_one_block_all(x, w, b, t, reduction: str):
-    """_linear_one_block when every row is counted and hits (_every_row_counted): the same torch
+    """_linear_one_block when every row is counted and hits (_every_row_counted): the same
     operations on the same operands without the masks, each of which is the identity then:
     where(hit, t, 0) is t, where(hit, v, zero) is v, g * 1.0 is g (a NaN keeps its bits), the count
     is the number of rows (exact in either float type) and clamp(n, min=1.0) is n. Measured 0.46
     to 0.33 ms on the S7 training row (64 rows, 10 classes: each torch call there costs about
     10 us after the step's large kernels)."""
     zero = torch.zeros((), dtype=x.dtype)
-    logits = torch.matmul(x, w.transpose(0, 1))
+    mm = _mm_for(x)
+    logits = mm(x, w.transpose(0, 1))
     if b is not None:
         logits = logits + b
     lsm = torch.log_softmax(logits, dim=1)
@@ -739,8 +817,8 @@ def _linear_one_block_all(x, w, b, t, reduction: str):
     g = torch.exp(lsm)
     del lsm
     g.scatter_add_(1, idx, -torch.ones_like(idx, dtype=x.dtype))
-    dx = torch.matmul(g, w)
-    dw = torch.matmul(g.transpose(0, 1), x).add_(zero)
+    dx = mm(g, w)
+    dw = mm(g.transpose(0, 1), x).add_(zero)
     db = g.sum(0).add_(zero) if b is not None else None
     n = torch.full((), float(t.shape[0]), dtype=x.dtype)
     loss = total / n if reduction == "mean" else total

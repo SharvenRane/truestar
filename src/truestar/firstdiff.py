@@ -2,7 +2,7 @@
 
     truestar firstdiff run_a.safetensors run_b.safetensors        activations, checkpoints
     truestar firstdiff trainer.jsonl sampler.jsonl                logprob dumps
-    truestar firstdiff a.pt b.pt --reference ref64.pt             which side is closer to float64
+    truestar firstdiff a.safetensors b.safetensors --reference ref64.safetensors            which side is closer to float64
 
 A standalone tool: it reads files another stack wrote (PyTorch, JAX through numpy, an inference
 engine's logprob dump) and never runs inside that stack. Two dumps of the same run, one per
@@ -12,8 +12,9 @@ with the number of elements that differ, the largest distance in units in the la
 the largest absolute and relative difference, and the first differing index. Everything after it
 can inherit the change, so only the first one is blamed.
 
-Formats (by extension): .safetensors, .pt / .pth / .bin (a dict, list or tuple of tensors, read
-with torch.load(weights_only=True)), .npz, and .jsonl / .json logprob dumps: one JSON object per
+Formats (by extension): .safetensors (read and checked through truestar.interop.safeload), .pt /
+.pth / .bin pickle files only with ``allow_pickle=True`` (``--allow-pickle``; a dict, list or tuple of
+tensors, read in a separate process; without it TS1980), .npz, and .jsonl / .json logprob dumps: one JSON object per
 sequence with "logprobs" (a list of floats, or of {token id: logprob} maps whose sampled entry is
 taken) and optionally "tokens" or "token_ids"; a .json file may hold a list of such objects. A
 logprob dump becomes tensors seq<i>.tokens and seq<i>.logprobs, and the report gives, per sequence,
@@ -232,42 +233,37 @@ def _logprob_tensors(rows: Sequence[Any]) -> "OrderedDict[str, torch.Tensor]":
     return out
 
 
-def load_dump(path: str) -> "OrderedDict[str, torch.Tensor]":
+def load_dump(path: str, *, allow_pickle: bool = False) -> "OrderedDict[str, torch.Tensor]":
     """Named tensors of a dump file in file order (formats in the module docstring).
 
     Args:
         path: a .safetensors, .pt/.pth/.bin, .npz, .jsonl or .json file.
+        allow_pickle: keyword, True reads a .pt/.pth/.bin pickle file you trust in a separate process
+            (truestar.interop.safeload); default False refuses it with TS1980.
 
     Returns:
         An OrderedDict name -> tensor.
 
     Example:
         >>> import os, tempfile, torch
-        >>> p = os.path.join(tempfile.mkdtemp(), "d.pt")
-        >>> torch.save({"h": torch.ones(2)}, p)
+        >>> from truestar.interop.safetensors import save_file
+        >>> p = os.path.join(tempfile.mkdtemp(), "d.safetensors")
+        >>> save_file({"h": torch.ones(2)}, p)
         >>> list(load_dump(p))
         ['h']
     """
     if not os.path.isfile(path):
         raise FileNotFoundError(f"{path} not found")
     ext = os.path.splitext(path)[1].lower()
-    if ext == ".safetensors":
-        from .interop.safetensors import load_file
+    if ext in (".safetensors", ".pt", ".pth", ".bin"):
+        from .interop import safeload
 
-        return OrderedDict((k, v.clone()) for k, v in load_file(path).items())
-    if ext in (".pt", ".pth", ".bin"):
-        obj = torch.load(path, map_location="cpu", weights_only=True)
-        if isinstance(obj, torch.Tensor):
-            return OrderedDict([("output", obj)])
-        if isinstance(obj, dict):
-            flat: "OrderedDict[str, torch.Tensor]" = OrderedDict()
-            _flatten(obj, "", flat)
-            return flat
-        if isinstance(obj, (list, tuple)):
-            flat = OrderedDict()
-            _flatten({str(i): v for i, v in enumerate(obj)}, "", flat)
-            return flat
-        raise ValueError(f"[TS2272] {path}: expected a tensor, a dict, a list or a tuple of tensors")
+        # the format is read from the bytes: a pickle is TS1980 without allow_pickle, whatever its name;
+        # NaN and infinity are kept (a dump is compared, and a NaN may be the difference to find)
+        t = safeload.load_tensors(path, allow_pickle=allow_pickle, allow_nonfinite=True, scalars=True)
+        if t.format in ("pickle", "torch_zip") and t.metadata.get("truestar.structure", "").startswith('["t"'):
+            return OrderedDict([("output", next(iter(t.values())))])   # one tensor saved alone
+        return OrderedDict(t.items())
     if ext == ".npz":
         import numpy as np
 
@@ -284,17 +280,6 @@ def load_dump(path: str) -> "OrderedDict[str, torch.Tensor]":
         return _logprob_tensors(rows)
     raise ValueError(f"[TS2272] {path}: unknown dump format {ext!r} (use .safetensors, .pt, .npz, "
                      f".jsonl or .json)")
-
-
-def _flatten(obj, prefix: str, out) -> None:
-    for k, v in obj.items():
-        name = f"{prefix}{k}"
-        if isinstance(v, torch.Tensor):
-            out[name] = v
-        elif isinstance(v, dict):
-            _flatten(v, name + ".", out)
-        elif isinstance(v, (list, tuple)):
-            _flatten({str(i): x for i, x in enumerate(v)}, name + ".", out)
 
 
 # ----------------------------------------------------------------------------- report
@@ -427,7 +412,7 @@ def first_divergence(a: "Dict[str, torch.Tensor]", b: "Dict[str, torch.Tensor]",
 
 
 def compare_files(path_a: str, path_b: str, reference: Optional[str] = None,
-                  order: Optional[str] = None) -> FirstDiffReport:
+                  order: Optional[str] = None, *, allow_pickle: bool = False) -> FirstDiffReport:
     """`first_divergence` on two dump files (and an optional reference dump file).
 
     Args:
@@ -435,20 +420,22 @@ def compare_files(path_a: str, path_b: str, reference: Optional[str] = None,
         path_b: dump B.
         reference: optional reference dump file.
         order: None (file order), "natural", or a file with one name per line.
+        allow_pickle: keyword, see ``load_dump``; default False.
 
     Returns:
         A FirstDiffReport.
 
     Example:
         >>> import os, tempfile, torch
+        >>> from truestar.interop.safetensors import save_file
         >>> d = tempfile.mkdtemp()
-        >>> torch.save({"x": torch.ones(2)}, os.path.join(d, "a.pt"))
-        >>> torch.save({"x": torch.ones(2)}, os.path.join(d, "b.pt"))
-        >>> compare_files(os.path.join(d, "a.pt"), os.path.join(d, "b.pt")).status
+        >>> save_file({"x": torch.ones(2)}, os.path.join(d, "a.safetensors"))
+        >>> save_file({"x": torch.ones(2)}, os.path.join(d, "b.safetensors"))
+        >>> compare_files(os.path.join(d, "a.safetensors"), os.path.join(d, "b.safetensors")).status
         'identical'
     """
-    a, b = load_dump(path_a), load_dump(path_b)
-    ref = load_dump(reference) if reference else None
+    a, b = load_dump(path_a, allow_pickle=allow_pickle), load_dump(path_b, allow_pickle=allow_pickle)
+    ref = load_dump(reference, allow_pickle=allow_pickle) if reference else None
     names = None
     if order == "natural":
         names = sorted(set(a) | set(b), key=_natural_key)
@@ -469,7 +456,7 @@ def run(a) -> int:
     from .agent import _envelope, dumps, error_to_agent, exception_code
 
     try:
-        rep = compare_files(a.a, a.b, a.reference, a.order)
+        rep = compare_files(a.a, a.b, a.reference, a.order, allow_pickle=getattr(a, "allow_pickle", False))
     except Exception as exc:  # unreadable file, unknown format
         if a.format == "agent":
             doc = error_to_agent(*exception_code(exc), a.a)

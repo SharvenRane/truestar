@@ -62,7 +62,7 @@ jobs:
           bad = [n for n in names if n.startswith(("tests/", "examples/", "scripts/", "docs/"))
                  or (n.endswith(".json") and "/data/" not in n and n not in (
                          "truestar/kernel/tcprobe_records.json", "truestar/selftest/expected.json",
-                         "truestar/selftest/requirements.json")
+                         "truestar/selftest/requirements.json", "truestar/witness/corpus.json")
                       and not n.startswith(("truestar/kernel/aotlib/", "truestar/lumen/shipped/")))
                  or n.endswith((".pyc", ".pt", ".log")) or "truestar_repro" in n or "/.truestar/" in n]
           meta = zipfile.ZipFile(whl).read(next(n for n in names if n.endswith("METADATA"))).decode()
@@ -160,6 +160,8 @@ jobs:
           "$VPY" -c "import json; b = json.load(open('backends.json')); print('backends ok:', b)"
           truestar codes > codes.json
           "$VPY" -c "import json; c = json.load(open('codes.json')); print('codes ok, bytes:', len(json.dumps(c)))"
+          # error certificates of the verifier's bound constants, checked against the installed code (docs/CERTIFICATES.md)
+          truestar certs check   # the copy shipped in the wheel (truestar/certs/data, equal to proofs/certs)
           t0=$(python -c "import time; print(time.time())")
           rc=0
           truestar check "$GITHUB_WORKSPACE/examples/cpu_check.py" --format agent > check.json || rc=$?

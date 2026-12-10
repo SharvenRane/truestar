@@ -31,6 +31,8 @@ from .core import UnsupportedOpError
 
 # an empty selection where the rest of the graph is not defined on one (a max of nothing), at run time
 EMPTY_SELECTION_CODE = "TS2251"
+# a selection whose count the rest of the graph ties to another size: that stage holds the traced count
+FIXED_COUNT_CODE = "TS2254"
 
 SPLIT_OPS = {"aten.nonzero.default": "nonzero", "aten.argwhere.default": "nonzero",
              "aten.masked_select.default": "masked_select"}
@@ -82,6 +84,8 @@ class ProgramChain:
             if st[0] == "branch":
                 for sub in (st[2], st[3]):
                     out += sub.programs if isinstance(sub, (ProgramChain, _Empty)) else [sub]
+            elif st[0] == "chain":       # ("chain", ProgramChain, in names, out names)
+                out += st[1].programs
             elif st[0] == "guarded":     # a traced import's options (ir/trace_import.py)
                 for sub, _, _ in st[1]:
                     out += sub.programs if isinstance(sub, ProgramChain) else [sub]
@@ -101,7 +105,18 @@ class ProgramChain:
                     return sub._go(run, xs) if isinstance(sub, ProgramChain) else run(sub, xs)
                 env.update(zip(st[3], run_guarded(st[1], one, [env[n] for n in st[2]], self.name)))
                 continue
-            if st[0] == "branch":       # ("branch", selected name, rows >= 1, no rows, in names, out names)
+            if st[0] == "chain":
+                env.update(zip(st[3], st[1]._go(run, [env[n] for n in st[2]])))
+                continue
+            if st[0] == "branch":       # ("branch", selected name, rows >= 1, no rows, in names, out names
+                # [, the count the rows stage holds])
+                fixed = st[6] if len(st) > 6 else None
+                if fixed is not None and env[st[1]].shape[0] != fixed:
+                    raise UnsupportedOpError(
+                        f"[{FIXED_COUNT_CODE}] {self.name}: a boolean selection kept {env[st[1]].shape[0]} rows at run "
+                        f"time; the rest of the program ties that count to another size of the model, so it was "
+                        f"imported for the traced count {fixed} only and returns nothing for another count",
+                        code=FIXED_COUNT_CODE)
                 sub = st[2] if env[st[1]].shape[0] > 0 else st[3]
                 xs = [env[n] for n in st[4]]
                 if isinstance(sub, _Empty):
@@ -205,24 +220,95 @@ def _graph_module(root, nodes: Sequence[torch.fx.Node], inputs: Sequence[torch.f
     return torch.fx.GraphModule(root, g)
 
 
+_VIEWS = {"aten.view.default", "aten.reshape.default", "aten._unsafe_view.default", "aten.slice.Tensor",
+          "aten.select.int", "aten.unsqueeze.default", "aten.squeeze.dim", "aten.squeeze.dims",
+          "aten.transpose.int", "aten.permute.default", "aten.expand.default", "aten.alias.default",
+          "aten.t.default", "aten.detach.default", "aten.as_strided.default", "aten.narrow.default"}
+
+
+def copy_written_inputs(gm: torch.fx.GraphModule) -> int:
+    """A stage input that the stage writes through (an in place op on it or on a view of it, as
+    ``x[mask] = v`` on a tensor an earlier stage made) is copied first: the input is the chain's
+    buffer, not the stage's, and the IR does not mutate program inputs. Returns how many."""
+    g = gm.graph
+    written = []
+    for n in g.nodes:
+        schema = getattr(n.target, "_schema", None)
+        if n.op != "call_function" or schema is None or not schema.name.endswith("_") or not n.args:
+            continue
+        x = n.args[0]
+        while isinstance(x, torch.fx.Node) and x.op == "call_function" and str(x.target) in _VIEWS:
+            x = x.args[0]
+        if isinstance(x, torch.fx.Node) and x.op == "placeholder" and x not in written:
+            written.append(x)
+    for ph in written:
+        users = list(ph.users)
+        with g.inserting_after(ph):
+            cp = g.call_function(torch.ops.aten.clone.default, (ph,))
+        for u in users:
+            u.replace_input_with(ph, cp)
+    if written:
+        g.lint()
+        gm.recompile()
+    return len(written)
+
+
 def _example(gm, args):
+    """The stage's outputs on the example inputs, each its own storage (a stage's outputs are distinct
+    buffers at run time; two views of one tensor would reach the next export as aliased inputs)."""
     with torch.no_grad():
         out = gm(*args)
-    return list(out)
+    return [o.clone() if isinstance(o, torch.Tensor) else o for o in out]
 
 
-def split_import(model: torch.nn.Module, args: Tuple, name: str, **kw):
-    """The ProgramChain of ``model`` (fixed shapes), split at every op of SPLIT_OPS."""
+def masks_to_nonzero(gm: torch.fx.GraphModule) -> int:
+    """Rewrite every ``x[..., mask, ...]`` (aten.index.Tensor with a bool index) as torch defines it:
+    the mask's k dims become the k columns of ``mask.nonzero()``, integer indices in the same place,
+    so the rows come out in the same row major order. Returns how many indices were rewritten."""
+    count = 0
+    g = gm.graph
+    for node in list(g.nodes):
+        if node.op != "call_function" or str(node.target) != "aten.index.Tensor":
+            continue
+        idx = list(node.args[1])
+        new, changed = [], False
+        for t in idx:
+            val = t.meta.get("val") if isinstance(t, torch.fx.Node) else None
+            if val is None or val.dtype != torch.bool:
+                new.append(t)
+                continue
+            with g.inserting_before(node):
+                nz = g.call_function(torch.ops.aten.nonzero.default, (t,))
+                new += [g.call_function(torch.ops.aten.select.int, (nz, 1, j)) for j in range(val.dim())]
+            changed = True
+            count += 1
+        if changed:
+            node.args = (node.args[0], new)
+    if count:
+        g.lint()
+        gm.recompile()
+    return count
+
+
+def split_import(model: torch.nn.Module, args: Tuple, name: str, gm: Optional[torch.fx.GraphModule] = None,
+                 masks: bool = False, **kw):
+    """The ProgramChain of ``model`` (fixed shapes), split at every op of SPLIT_OPS. ``gm``: the
+    model already exported (its ``ep.module()``); ``masks``: boolean mask indexing rewritten to
+    nonzero first (masks_to_nonzero), so it splits too."""
     from .importer import import_module
-    ep = torch.export.export(model, args, strict=False)
-    gm = ep.module()
+    if gm is None:
+        gm = torch.export.export(model, args, strict=False).module()
+    if masks and not masks_to_nonzero(gm):
+        raise UnsupportedOpError(f"[TS860] {name}: no boolean mask index to split at", code="TS860")
     flat_args = list(args)
     names = [n.name for n in gm.graph.nodes if n.op == "placeholder"]
-    stages, final = _split(gm, flat_args, names, name, 0, kw, import_module)
+    stages, final = _split(gm, flat_args, names, name, 0, kw, import_module, inline=masks)
     return ProgramChain(name, names, stages, final)
 
 
-def _split(gm, args, in_names, name, depth, kw, import_module):
+def _split(gm, args, in_names, name, depth, kw, import_module, inline=False):
+    """``inline``: a parameter or buffer (get_attr) a later stage reads is read there again, not passed
+    on as a value (tied weights would reach the next stage as two inputs sharing storage)."""
     g = gm.graph
     places = [n for n in g.nodes if n.op == "placeholder"]
     out_node = next(n for n in g.nodes if n.op == "output")
@@ -239,9 +325,21 @@ def _split(gm, args, in_names, name, depth, kw, import_module):
     # values the cut and the later nodes read that come from A or the inputs
     later = [n for n in body if n in dep] + [cut]
     need: List[torch.fx.Node] = []
-    for n in later:
+    attrs: List[torch.fx.Node] = []
+    todo = list(later)
+    while todo:
+        n = todo.pop(0)
         for m in n.all_input_nodes:
-            if m not in dep and m is not cut and m not in need:
+            if m in dep or m is cut:
+                continue
+            # a size of a tensor (an int, no program input) is taken again from that tensor
+            size = m.op == "call_function" and str(m.target) == "aten.sym_size.int"
+            if inline and n is not cut and (m.op == "get_attr" or size):
+                if m not in attrs:
+                    attrs.append(m)
+                    if size:
+                        todo.append(m)
+            elif m not in need:
                 need.append(m)
     for o in outs:
         if o not in dep and o is not cut and o not in need:
@@ -252,8 +350,14 @@ def _split(gm, args, in_names, name, depth, kw, import_module):
     if a_out:
         A = _graph_module(gm, a_nodes, places, a_out)
         a_vals = _example(A, args)
-        stages.append(("program", import_module(A, tuple(args), name=f"{name}_{depth}a", **kw),
-                       [p.name for p in places], [m.name for m in a_out]))
+        if inline and needs_split(A):     # another mask the cut does not reach: A is a chain of its own
+            st, fin = _split(A, list(args), [p.name for p in places], f"{name}_{depth}a", depth + 1, kw,
+                             import_module, inline)
+            stages.append(("chain", ProgramChain(f"{name}_{depth}a", [p.name for p in places], st, fin),
+                           [p.name for p in places], [m.name for m in a_out]))
+        else:
+            stages.append(("program", import_module(A, tuple(args), name=f"{name}_{depth}a", **kw),
+                           [p.name for p in places], [m.name for m in a_out]))
         values = dict(zip(places, args))
         values.update(zip(a_out, a_vals))
     else:
@@ -273,37 +377,62 @@ def _split(gm, args, in_names, name, depth, kw, import_module):
     stages.append(("compact", comp, [env_names[m] for m in operands], res_name))
     result = buf[: int(count)]
     # program B: the rest, the cut's result an input with a symbolic dim 0
-    b_nodes = [n for n in body if n in dep]
+    b_nodes = [n for n in body if n in attrs] + [n for n in body if n in dep]
     b_in = list(need)
     B = _graph_module(gm, b_nodes, [], outs, extra={**{m: env_names[m] for m in b_in}, cut: res_name})
+    if inline:
+        copy_written_inputs(B)
     b_args = [values[m] for m in b_in] + [result]
     b_names = [env_names[m] for m in b_in] + [res_name]
     # B for one row and more: exported at a stand in result of 3 rows (zeros: valid coordinates,
     # plain values) so the count's symbol is not specialized; B for no rows: exported at 0 rows (an IR
     # symbol is at least 1). The chain picks by the count at run time.
     outn = [f"out{i}" for i in range(len(outs))]
-    stand_in = torch.zeros((3,) + tuple(result.shape[1:]), dtype=result.dtype)
+    # (a mask split keeps torch's checks on the count, at most the mask's entries: the stand in stays
+    # within them, and a selection of at most one row holds its traced count)
+    most = int(buf.shape[0])
+    stand = min(3, most) if inline else 3
+    stand_in = torch.zeros((stand,) + tuple(result.shape[1:]), dtype=result.dtype)
     empty = torch.zeros((0,) + tuple(result.shape[1:]), dtype=result.dtype)
 
     def part(example, dynamic, tag):
         xs = list(b_args[:-1]) + [example]
         if needs_split(B):
-            st, fin = _split(B, xs, b_names, f"{name}_{tag}", depth + 1, kw, import_module)
+            st, fin = _split(B, xs, b_names, f"{name}_{tag}", depth + 1, kw, import_module, inline)
             return ProgramChain(f"{name}_{tag}", list(b_names), st, fin)
         dyn = None
         if dynamic:
-            U = torch.export.Dim(f"selected{depth}", min=1, max=max(int(buf.shape[0]), 3))
+            U = torch.export.Dim(f"selected{depth}", min=1, max=most if inline else max(most, 3))
             dyn = tuple([None] * len(b_in) + [{0: U}])
         return import_module(B, tuple(xs), dynamic_shapes=dyn, name=f"{name}_{depth}{tag}", **kw)
 
-    rows = part(result if needs_split(B) and result.shape[0] else stand_in, True, "b")
+    fixed = None
     try:
-        none = part(empty, False, "b0")
-    except Exception as e:  # noqa: BLE001  (max of nothing: torch raises too, so the chain does at run time)
-        none = _Empty(f"{cut.target} selected nothing and the rest of {name} is not defined on an empty "
-                      f"selection: {str(e).splitlines()[0][:200]}")
-    stages.append(("branch", res_name, rows, none, b_names, outn))
+        if inline and stand < 2:
+            raise RuntimeError("a selection of at most one row")
+        rows = part(result if needs_split(B) and result.shape[0] else stand_in, True, "b")
+    except Exception as e:  # noqa: BLE001
+        # a mask split (inline) whose count the rest ties to another size (InternVL: image tokens in the
+        # text = images x tokens per image, a comparison of two data dependent sizes): torch checks that
+        # equality at run time, so the stage is imported at the traced count and the chain refuses any
+        # other count (FIXED_COUNT_CODE)
+        if not (inline and result.shape[0]):
+            raise
+        try:
+            rows, fixed = part(result, False, "b"), int(result.shape[0])
+        except Exception:  # noqa: BLE001  (the symbolic stage's refusal names the cause)
+            raise e from None
+    if fixed is not None:
+        none = _Empty(f"{cut.target} selected nothing; {name} holds the traced count {fixed} only")
+    else:
+        try:
+            none = part(empty, False, "b0")
+        except Exception as e:  # noqa: BLE001  (max of nothing: torch raises too, so the chain does at run time)
+            none = _Empty(f"{cut.target} selected nothing and the rest of {name} is not defined on an empty "
+                          f"selection: {str(e).splitlines()[0][:200]}")
+    stages.append(("branch", res_name, rows, none, b_names, outn) + ((fixed,) if fixed is not None else ()))
     return stages, outn
 
 
-__all__ = ["ProgramChain", "CompiledChain", "compile_chain", "split_import", "SPLIT_OPS", "needs_split"]
+__all__ = ["ProgramChain", "CompiledChain", "compile_chain", "split_import", "SPLIT_OPS", "needs_split",
+           "masks_to_nonzero"]

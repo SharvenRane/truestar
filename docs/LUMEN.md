@@ -52,7 +52,7 @@ leaf NEUTRAL is an accumulator's initial value.
 | `pairwise` | balanced, adjacent pairs |
 | `butterfly` | balanced, i paired with i + n/2 (a warp's shuffle xor tree) |
 | `blocked(b, inner, outer)` | chunks of b consecutive indices by inner, partials by outer |
-| `gpu_row(v, lanes, warps, reps)` | a register tiled row: thread (warp w, lane l) owns columns rc·(v·lanes·warps) + w·(v·lanes) + l·v + e, folds them in (rc, e) order; lanes combine by butterfly, then warps by butterfly |
+| `gpu_row(v, lanes, warps, reps, fold)` | a register tiled row: thread (warp w, lane l) owns columns rc·(v·lanes·warps) + w·(v·lanes) + l·v + e, folds them in (rc, e) order, by a running sum (`seq`) or by adjacent pairs level by level (`pairwise`); lanes combine by butterfly, then warps by butterfly |
 | `chain(block, inner)` | a looped row: seq over NEUTRAL, inner(block 0), inner(block 1), ... |
 | `order_free`, `any` | declared non tree orders (binned exact sum; explicitly unordered) |
 
@@ -69,6 +69,19 @@ stride, a 16 byte aligned base and row strides that are multiples of 16 elements
 Consequence: **Triton's row sums change bits with the input's stride alignment** (a row of 1000
 float32 has another tree than the same row inside a 1024 wide buffer). Lumen makes the tree part
 of the compiled record; a later stage can pin it independent of alignment.
+
+**Triton 3.8 and 3.9 fold a thread's elements pairwise** (measured 2026-12-09 on an L40S, sm_89,
+Triton 3.8.0 under torch 2.14.1 and 3.9.0 under torch 2.15.0). The layouts are unchanged (same
+`#ttg.blocked` sizePerThread, threadsPerWarp, warpsPerCTA), the lane and warp butterflies are
+unchanged, but the PTX adds a thread's (rc, e) elements as adjacent pairs level by level
+(((x0 + x1) + (x2 + x3)) + ((x4 + x5) + (x6 + x7))) where 3.7.1 runs ((x0 + x1) + x2) + ...: rowsum
+over (64, 1024), (37, 1000) and (16, 4096) float32 equals that model on every row on both versions,
+and the running sum model on 45 of 64, 26 of 37 and 11 of 16 rows. `ptx.thread_fold` picks the
+fold from the installed Triton (`seq` below 3.8, `pairwise` from 3.8), the schedule carries it, and
+the tree declared and validated is `gpu_row(v, tc, wc, reps_c, fold)`, so Lumen keeps the Triton
+backend's bits on each Triton (sections 6 and 7). The Triton backend's own default mode bits
+therefore differ between Triton 3.7 and 3.8 for every row sum with more than two elements per
+thread (docs/CROSS_CHIP.md already scopes the across GPU claim to one Triton version).
 
 ## 4. MMA semantics
 

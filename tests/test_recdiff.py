@@ -304,6 +304,58 @@ def test_precision_flags_do_not_explain_a_cpu_recording(tf32_off):
 # ----------------------------------------------------------------------------- CUDA
 
 
+FIRST_OP = {nn.Conv2d: "aten.convolution.default", nn.MultiheadAttention: "aten._native_multi_head_attention.default"}
+
+
+def _first_tf32_call(m, x):
+    """Measured with plain torch, apart from recdiff: in call order, the first Conv2d, Linear or
+    MultiheadAttention call (not one inside another) whose own output, recomputed from its captured
+    inputs, moves past the float32 noise band (1e-4) when TF32 is switched on. Returns (module name,
+    module class), or None when every such call of the model stays inside it on this GPU."""
+    from truestar.capture import flatten_tensors
+    from truestar.compare import diff_lists, threshold_for
+    dev = next(m.parameters()).device
+    m = m.cuda()
+    names = {mod: n for n, mod in m.named_modules()}
+    calls, depth, hooks = [], [0], []
+
+    def pre(mod, args, kwargs):
+        if depth[0] == 0:
+            clone = lambda v: v.clone() if torch.is_tensor(v) else v      # noqa: E731
+            calls.append((mod, tuple(clone(v) for v in args), {k: clone(v) for k, v in kwargs.items()}))
+        depth[0] += 1
+
+    def post(mod, args, kwargs, out):
+        depth[0] -= 1
+
+    for mod in m.modules():
+        if isinstance(mod, (nn.Conv2d, nn.Linear, nn.MultiheadAttention)):
+            hooks += [mod.register_forward_pre_hook(pre, with_kwargs=True),
+                      mod.register_forward_hook(post, with_kwargs=True)]
+    saved = (torch.backends.cudnn.allow_tf32, torch.backends.cuda.matmul.allow_tf32)
+    try:
+        _tf32(False)
+        with torch.no_grad():
+            m(x.cuda())
+        for h in hooks:
+            h.remove()
+        band = threshold_for(torch.float32, False, None)
+        for mod, args, kwargs in calls:
+            outs = []
+            for on in (False, True):
+                _tf32(on)
+                with torch.no_grad():
+                    outs.append(flatten_tensors(mod(*args, **kwargs)))
+            if diff_lists(outs[1], outs[0]).rel_err > band:
+                return names[mod], type(mod)
+        return None
+    finally:
+        for h in hooks:
+            h.remove()
+        torch.backends.cudnn.allow_tf32, torch.backends.cuda.matmul.allow_tf32 = saved
+        m.to(dev)
+
+
 @needs_cuda
 @pytest.mark.parametrize("name,module,op", [
     ("resnet18", "layer1.0.conv1#0", "aten.convolution.default"),
@@ -311,16 +363,31 @@ def test_precision_flags_do_not_explain_a_cpu_recording(tf32_off):
     ("gpt", "blocks.0.attn#0", "aten._native_multi_head_attention.default"),
 ])
 def test_tf32_toggle_is_named_and_classified_as_precision(tf32_off, name, module, op):
+    """`module` and `op` are what an L40S finds (cuBLAS and cuDNN take TF32 for every matmul and every
+    conv past the 3 channel stem). Which call TF32 reaches is the GPU libraries' pick, so the expected
+    first module is measured here apart from recdiff (_first_tf32_call). On an A10G (sm_86, torch
+    2.14.1, 12-08) cuDNN takes TF32 for resnet18's stem conv1 too (first module conv1#0), and cuBLAS
+    runs these 64 wide matmuls in full float32 (own changes 1e-7, under the 1e-4 noise band), so the
+    encoder and the GPT see no precision change at all; the L40S, same torch: stem conv change 0.0,
+    a 32 x 64 x 64 matmul 3.2e-4."""
     m, x = REAL[name]()
     a = R.record(m, x, device="cuda", ops="all")
     assert R.diff_replay(a, m).status == D.IDENTICAL  # same environment: bitwise clean
+    first = _first_tf32_call(m, x)
     tf32_off(True)
     b = R.record(m, x, device="cuda", ops="all")
     for rep in (R.diff_replay(a, m), R.diff_recordings(a, b)):
+        assert any(k == "flags.cudnn.allow_tf32" for k, *_ in rep.env_changes)
+        if first is None:      # TF32 moves no call of this model past the noise band on this GPU
+            assert rep.status in (D.IDENTICAL, D.NOISE), rep.to_text()
+            assert "TS060" not in codes(rep) and rep.exit_code(strict=True) == 0
+            continue
+        got, kind = first
         assert rep.status == D.PRECISION_CHANGE, rep.to_text()
         assert rep.precision_explained
-        assert rep.blamed.key == module and rep.blamed.cls == D.PRECISION_CHANGE
-        assert rep.blamed_op.op == op and rep.blamed_op.cls == D.PRECISION_CHANGE
+        assert rep.blamed.key == got + "#0" and rep.blamed.cls == D.PRECISION_CHANGE, (rep.blamed.key, got)
+        want_op = op if got + "#0" == module else FIRST_OP.get(kind)
+        assert rep.blamed_op.cls == D.PRECISION_CHANGE and want_op in (None, rep.blamed_op.op), rep.blamed_op.op
         assert "TS061" in codes(rep) and "TS060" not in codes(rep)
         assert any(k == "flags.cudnn.allow_tf32" for k, *_ in rep.env_changes)
         assert rep.exit_code() == 0 and rep.exit_code(strict=True) == 1

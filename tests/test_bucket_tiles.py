@@ -90,9 +90,9 @@ def test_k_walk_is_one_per_weight_across_the_row_buckets(dtype):
                     for M in (65, 128, 200, 512):
                         c = tb.default_config(p, {"s0": M})
                         assert tb.check_config(p, {"s0": M}, c) is None, (N, Kd, M, c)
-                        if fold:     # folded rows: the one tile, and walk, of every row count
-                            walks.add(walk(c))
-                            assert tile(c) == tile(tb.default_config(p, {"s0": 1}))
+                        if fold:     # folded rows: the one tile, and walk, of every row count above
+                            walks.add(walk(c))     # the decode rows (DECODE_TILE)
+                            assert tile(c) == tile(tb.default_config(p, {"s0": 64}))
                         else:        # above the buckets: the measured tile, on the frozen walk
                             walks.add(walk(c))
                             assert c == tb._fit_walk(p, dict(tb._contraction_heuristic(p, {"s0": M}),
@@ -150,12 +150,23 @@ def test_folded_rows_take_one_tile_at_every_row_count(dtype, tf32, tmp_path, mon
                 cfgs = [tb.default_config(p, {"s0": M}) for M in ROWS]
                 monkeypatch.setenv("TRUESTAR_BUCKET_TILES", str(f))
                 cfgs += [tb.default_config(p, {"s0": M}) for M in ROWS]
-                assert all(tile(c) == tile(cfgs[0]) for c in cfgs), (N, Kd, sms, cfgs)
+                # half precision decode rows with K chunks take DECODE_TILE (order free: BN, warps
+                # and stages, the K walk unchanged), every other row count the one FOLDED_TILE
+                dec = [tile(c) for M, c in zip(ROWS + ROWS, cfgs) if tb._decode_tile(p, {"s0": M})]
+                rest = [tile(c) for M, c in zip(ROWS + ROWS, cfgs) if not tb._decode_tile(p, {"s0": M})]
+                assert rest and all(c == rest[0] for c in rest), (N, Kd, sms, cfgs)
+                assert all(c == dec[0] for c in dec), (N, Kd, sms, cfgs)
+                if dec:
+                    assert dtype == "bfloat16" and p.kchunk
+                    assert (dec[0]["BM"], dec[0]["BN"], dec[0]["num_warps"], dec[0]["num_stages"]) == tb.DECODE_TILE
+                    assert walk(dec[0]) == walk(rest[0])
+                if dtype == "bfloat16" and p.kchunk:
+                    assert bool(dec) == (tb.DECODE_TILE is not None)
                 assert walk(cfgs[0]) == walk(tb.frozen_walk(p, {}))
                 nch = -(-Kd // p.kchunk) if p.kchunk else 1
                 assert all(c["SPLIT_K"] <= nch for c in cfgs)
                 for M in ROWS:
-                    assert tb.check_config(p, {"s0": M}, cfgs[0]) is None
+                    assert tb.check_config(p, {"s0": M}, tb.default_config(p, {"s0": M})) is None
                     # tuning (TRUESTAR_FOLDED_TUNE) may time other tiles on the same walk, and keeps
                     # one only when bitwise equal to this default; off, the default is the only one
                     dm = tb.default_config(p, {"s0": M})
@@ -277,7 +288,8 @@ def _data(N, Kd, dtype, rows=64, seed=0):
 
 @gpu
 @pytest.mark.parametrize("dtype,N,Kd,tol", [("float32", 960, 960, 1e-5), ("float32", 320, 2560, 1e-5),
-                                            ("float32", 4160, 1000, 1e-5), ("bfloat16", 960, 960, 2e-2)])
+                                            ("float32", 4160, 1000, 1e-5), ("bfloat16", 960, 960, 2e-2),
+                                            ("bfloat16", 1024, 4096, 2e-2), ("float16", 3000, 4096, 4e-3)])
 @pytest.mark.parametrize("fold", [False, True])
 def test_a_row_alone_equals_the_row_inside_every_bucket_bitwise(dtype, N, Kd, tol, fold):
     """Row r computed alone, and inside 2, 4, 5, 8, 16, 17, 32, 33 and 64 rows: the same bits, with
@@ -312,10 +324,16 @@ def test_a_row_alone_equals_the_row_inside_every_bucket_bitwise(dtype, N, Kd, to
 
 
 @gpu
-@pytest.mark.parametrize("dtype,N,Kd", [("float32", 960, 960), ("float32", 320, 2560), ("bfloat16", 960, 960)])
-def test_folded_tiles_are_row_count_independent_on_cuda(dtype, N, Kd):
+@pytest.mark.parametrize("dtype,N,Kd", [("float32", 960, 960), ("float32", 320, 2560), ("bfloat16", 960, 960),
+                                         ("bfloat16", 1024, 4096), ("float16", 3000, 4096)])
+def test_folded_tiles_are_row_count_independent_on_cuda(dtype, N, Kd, monkeypatch):
     """Every launch of a folded deterministic contraction, from 1 to 256 rows, really uses one
-    config, and a row has the bits it has alone."""
+    config (two for half precision with K chunks: DECODE_TILE up to DECODE_SPLIT_ROWS rows, then
+    FOLDED_TILE, on one K walk), and a row has the bits it has alone. The K 4096 weights reach
+    FOLDED_TUNE_WORK at many rows, whose tuned tile is checked bitwise elsewhere
+    (tests/test_folded_tune.py): tuning is off for them here, so the default tiles are compared."""
+    if Kd > 1024:
+        monkeypatch.setenv("TRUESTAR_FOLDED_TUNE", "0")
     dt = getattr(torch, dtype)
     x, w, r = _data(N, Kd, dt, rows=256)
     f = K.compile(linear(N, Kd, dtype, fold=True, residual=True), "cuda", deterministic=True)
@@ -328,8 +346,16 @@ def test_folded_tiles_are_row_count_independent_on_cuda(dtype, N, Kd):
         for i, a in alone.items():
             if i < M:
                 assert torch.equal(out[i], a), (M, i)
-    cfgs = [L.config for L in f._fast.values() if L.config is not None]
-    assert len(cfgs) >= 13 and all(c == cfgs[0] for c in cfgs), cfgs
+    by_rows = {L.env["s0"]: L.config for L in f._fast.values() if L.config is not None}
+    assert len(by_rows) >= 13
+    small = [tile(c) for M, c in by_rows.items() if M <= tb.DECODE_SPLIT_ROWS]
+    big = [c for M, c in by_rows.items() if M > tb.DECODE_SPLIT_ROWS]
+    assert all(c == big[0] for c in big), by_rows
+    assert len({walk(c) for c in by_rows.values()}) == 1, by_rows
+    if dtype == "float32" or Kd <= 1024:
+        assert all(c == tile(big[0]) for c in small), by_rows
+    else:     # the decode tile, on the same K walk
+        assert all(c == small[0] for c in small) and small[0]["BN"] == tb.DECODE_TILE[1], by_rows
 
 
 @gpu

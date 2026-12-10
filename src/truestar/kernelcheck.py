@@ -62,7 +62,8 @@ from .compare import DIVERGENT, OK, SUSPECT, worst
 from .tolerance import (LAMBDA_RMS, CloseReport, Exceedance, _fn64, _ulp, clear_cache, derive,
                         tf32_flags)
 
-FAMILIES = ("large", "offset", "small", "constant", "special")
+FAMILIES = ("large", "offset", "small", "constant", "negative", "spikes", "heavy", "tiny", "subnormal", "skew",
+            "exact", "special")
 
 # ----------------------------------------------------------------------------- numerics policy
 # Both values are the owner's call (2026-11-27), final defaults.
@@ -212,8 +213,10 @@ def shape_variants(inputs, seed: int = 0) -> List[Variant]:
 
 def family_variants(inputs) -> List[Variant]:
     """Value family variants of the first floating input: max magnitude 100, an offset of 64 RMS, values
-    divided by 128, a constant tensor, and NaN in one element (with two or more elements). Empty when
-    no input is floating.
+    divided by 128, a constant tensor, the families of ``_more_families`` (all negative, spikes, heavy
+    tails, tiny, subnormal, tile skew), every floating input rounded to a small integer (exact
+    integers, judged bit for bit where the task is exact: TS211), and NaN in one element (with two or
+    more elements). Empty when no input is floating.
 
     Args:
         inputs: the example positional inputs.
@@ -240,6 +243,9 @@ def family_variants(inputs) -> List[Variant]:
         Variant("small values (x / 128)", "family", put(xd / 128.0)),
         Variant("constant tensor (ties)", "family", put(torch.full_like(xd, float(xd.mean())))),
     ]
+    out += _more_families(xd, x.dtype, rms, amax, put)
+    out.append(Variant(EXACT_FAMILY + f" (every floating input rounded to an integer in "
+                                      f"[-{EXACT_MAX}, {EXACT_MAX}])", "family", _exact_inputs(inputs)))
     # NaN only: infinity is not in the default set because PyTorch's own float32 kernels disagree
     # with float64 there (CPU float32 GELU(+inf) is NaN, float64 gives inf), so a candidate that
     # copies PyTorch would be flagged.
@@ -248,6 +254,166 @@ def family_variants(inputs) -> List[Variant]:
         sp[sp.numel() // 2] = float("nan")
         out.append(Variant("NaN in one element", "family", put(sp.reshape(xd.shape))))
     return out
+
+
+SPIKE_EVERY = 61     # one element in SPIKE_EVERY (from the first) times SPIKE_FACTOR
+SPIKE_FACTOR = 64.0
+TINY_MAX = 1e-30     # largest |x| of the tiny values family
+SKEW_TILE = 64       # tile skew: every other run of SKEW_TILE elements along the last dim times SKEW_FACTOR
+SKEW_FACTOR = 1024.0
+
+
+def _more_families(xd: torch.Tensor, dtype: torch.dtype, rms: float, amax: float, put) -> List[Variant]:
+    """The value families of DUET-195 (0.5 row 05-37), from the first floating input ``xd`` (float64):
+
+    * all negative (-|x|): a maximum started at 0, a sign assumed;
+    * spikes: one element in SPIKE_EVERY times SPIKE_FACTOR (a row statistic taken from a part of the
+      row, a softmax max from the first block);
+    * heavy tails: x^3 / rms^2 (same signs, a few elements tens of rms out);
+    * tiny values: max |x| = TINY_MAX, still normal in float32 and bfloat16 (a kernel that drops
+      values under a cutoff); not for float16, whose range ends at 6e-8;
+    * subnormal values: max |x| a quarter of the dtype's smallest normal (flush to zero of inputs or
+      results);
+    * tile skew: along the last dim, every other run of SKEW_TILE elements times SKEW_FACTOR (a per
+      tile scale or max taken from one tile).
+    """
+    out = [Variant("all negative (-|x|)", "family", put(-xd.abs())),
+           Variant(f"spikes (1 element in {SPIKE_EVERY} x {SPIKE_FACTOR:g})", "family",
+                   put(_spiked(xd)))]
+    out.append(Variant("heavy tails (x^3 / rms^2)", "family", put(xd ** 3 / (rms * rms))))
+    tiny = torch.finfo(dtype).tiny
+    if tiny * 1024.0 < TINY_MAX:
+        out.append(Variant(f"tiny values (max |x| = {TINY_MAX:g})", "family", put(xd * (TINY_MAX / amax))))
+    out.append(Variant("subnormal values (max |x| = smallest normal / 4)", "family",
+                       put(xd * ((tiny / 4.0) / amax))))
+    if xd.dim() >= 1 and xd.shape[-1] > SKEW_TILE:
+        idx = torch.arange(xd.shape[-1], device=xd.device)
+        scale = torch.where((idx // SKEW_TILE) % 2 == 1, SKEW_FACTOR, 1.0).to(xd.dtype)
+        out.append(Variant(f"tile skew (every other {SKEW_TILE} element tile of the last dim x "
+                           f"{SKEW_FACTOR:g})", "family", put(xd * scale)))
+    return out
+
+
+EXACT_FAMILY = "exact integers"
+EXACT_MAX = 4
+SUBNORMAL_FAMILY = "subnormal values"
+SUBNORMAL_REL = 2.0 ** -12  # subnormal family: allowed max error per output, times its max |float64 result|
+SUBNORMAL_NEAR = 2.0 ** 24  # ... when that max is under this many smallest normals
+
+
+RANGE_FAMILIES = ("tiny values", SUBNORMAL_FAMILY)
+
+
+def _reference_misses(reference, inputs, tol, device: torch.device, subnormal: bool = False) -> str:
+    """On a range family (tiny or subnormal values): when the reference itself, run in the task's own
+    dtype, also misses the derived bound (a float32 vector norm squares 1e-30 to under 1e-60 and returns
+    0), the variant asks for range the task does not have and probes nothing; the reason, else empty. On
+    the subnormal family the reference is held to the same rescue as a candidate (_subnormal_rescue), so
+    a layer norm stays a probe and a flushing candidate is still refused."""
+    fn = reference
+    if isinstance(reference, nn.Module) and _bn_layers(reference):
+        fn = copy.deepcopy(reference)  # a train mode call moves the running statistics
+    try:
+        with torch.no_grad():
+            low = _call(fn, _clone(inputs), device)
+        got = tol.check(low, explain=False)
+        if got.ok or (subnormal and _subnormal_rescue(tol, got, low)):
+            return ""
+    except Exception as exc:
+        if _out_of_memory(exc):
+            raise
+        return ""
+    return "the reference in its own dtype misses the float64 result here too (underflow): no probe of this task"
+
+
+def _subnormal_rescue(tol, rep, out) -> str:
+    """On the subnormal values family the derived bound can be too tight for a correct kernel: once an
+    intermediate is subnormal its spacing is absolute (2^-149 in float32), and a later gain (layer norm's
+    1 / sqrt(eps), about 316) carries that into the result as hundreds of ulp, which the sampled rounding
+    model does not see. The family is there to catch a flush to zero, which is 100% off. So when every
+    output is finite where float64 is, has the right shape, lives near the subnormal range (max |float64|
+    under SUBNORMAL_NEAR smallest normals) and is off by at most SUBNORMAL_REL of its own max |float64|,
+    the variant is OK with a note. Empty when that does not hold."""
+    outs = _outputs(out)
+    if len(outs) != len(tol.reference) or any(o.shape_mismatch or o.nonfinite_mismatch for o in rep.outputs):
+        return ""
+    worst = 0.0
+    for o, r in zip(outs, tol.reference):
+        if not o.is_floating_point() or o.shape != r.shape or not r.numel():
+            return ""
+        if not bool(torch.isfinite(r).all()):
+            return ""
+        scale = float(r.abs().max())
+        if scale >= SUBNORMAL_NEAR * torch.finfo(o.dtype).tiny:
+            return ""
+        err = float((o.double() - r).abs().max())
+        if not err <= SUBNORMAL_REL * scale:
+            return ""
+        worst = max(worst, err / scale if scale > 0 else 0.0)
+    return (f"beyond the derived bound, but within {SUBNORMAL_REL:g} of the output's size (worst "
+            f"{worst:.2e}); subnormal intermediates round to absolute spacing the bound does not model")
+
+
+def _exact_inputs(inputs) -> tuple:
+    """Every floating input scaled to EXACT_MAX / its largest |x| and rounded to an integer (DUET-202). Sums
+    and products of such values are exact in float32 while they stay below 2^24, so on many tasks (a
+    matmul, a row sum, a gather, a max) every correct kernel returns the float64 result to the bit."""
+    new = []
+    for t in inputs:
+        if isinstance(t, torch.Tensor) and t.is_floating_point():
+            d = t.detach().double()
+            amax = float(d.abs().max()) if d.numel() else 1.0
+            amax = amax if amax > 0 and amax == amax and amax != math.inf else 1.0
+            d = torch.nan_to_num(d, nan=0.0, posinf=0.0, neginf=0.0)
+            new.append(torch.round(d * (EXACT_MAX / amax)).clamp(-EXACT_MAX, EXACT_MAX).to(t.dtype).to(t.device))
+        else:
+            new.append(t)
+    return tuple(new)
+
+
+def _exact_verdict(reference, inputs, out, device: torch.device) -> str:
+    """On the exact integers family: when the reference itself, run in the task's dtype, returns the float64
+    result to the bit at every element (the task is exact on these inputs), every element of the candidate
+    must too; the message names the elements that differ (TS211). Empty when the task is not exact here or
+    the candidate matches."""
+    fn = reference
+    if isinstance(reference, nn.Module) and _bn_layers(reference):
+        fn = copy.deepcopy(reference)  # a train mode call moves the running statistics
+    try:
+        with torch.no_grad():
+            low = _outputs(_call(fn, _clone(inputs), device))
+            r64 = _outputs(_fn64(reference, device)(*tuple(t.double() if isinstance(t, torch.Tensor)
+                                                             and t.is_floating_point() else t
+                                                             for t in _clone(inputs))))
+    except Exception as exc:
+        if _out_of_memory(exc):
+            raise
+        return ""
+    outs = _outputs(out)
+    if len(low) != len(r64) or len(outs) != len(r64):
+        return ""
+    for lo, hi in zip(low, r64):
+        if not lo.is_floating_point() or lo.shape != hi.shape or not bool(torch.isfinite(hi).all()):
+            return ""
+        if not bool((lo.double() == hi.double()).all()):
+            return ""
+    for k, (o, hi) in enumerate(zip(outs, r64)):
+        if not o.is_floating_point() or o.shape != hi.shape:
+            return ""
+        diff = o.double() != hi.double()
+        n = int(diff.sum())
+        if n:
+            j = int(diff.reshape(-1).nonzero()[0])
+            return (f"the task is exact on integer inputs (the reference in {low[k].dtype} returns float64 to the "
+                    f"bit), but output {k} differs at {n} of {o.numel()} elements; first at flat index {j}: "
+                    f"{float(o.reshape(-1)[j])!r} where float64 gives {float(hi.reshape(-1)[j])!r}")
+    return ""
+
+
+def _spiked(xd: torch.Tensor) -> torch.Tensor:
+    sp = xd.clone().reshape(-1)
+    sp[::SPIKE_EVERY] = sp[::SPIKE_EVERY] * SPIKE_FACTOR
+    return sp.reshape(xd.shape)
 
 
 def driven_variants(reference, inputs, device=None, down: Sequence[float] = DRIVEN_DOWN,
@@ -1585,10 +1751,27 @@ def _judge(reference, candidate, v: Variant, device: torch.device, report: Kerne
                                  worst_ulps=None if w is None else w.max_ulps,
                                  worst_ratio=None if w is None else w.worst_ratio,
                                  seconds=time.perf_counter() - t0), rep
+        exact = _exact_verdict(reference, before, out, device) if v.name.startswith(EXACT_FAMILY) else ""
+        if exact:
+            return VariantResult(v.name, v.kind, DIVERGENT, "TS211", "within the derived tolerance, but " + exact,
+                                 worst_ulps=None if w is None else w.max_ulps,
+                                 worst_ratio=None if w is None else w.worst_ratio,
+                                 seconds=time.perf_counter() - t0), rep
         return VariantResult(v.name, v.kind, OK, worst_ulps=None if w is None else w.max_ulps,
                              worst_ratio=None if w is None else w.worst_ratio,
                              seconds=time.perf_counter() - t0), rep
     w = rep.worst
+    rescued = _subnormal_rescue(tol, rep, out) if v.name.startswith(SUBNORMAL_FAMILY) else ""
+    if rescued:
+        report.notes.append(f"{v.name}: {rescued}")
+        return VariantResult(v.name, v.kind, OK, worst_ulps=None if w is None else w.max_ulps,
+                             worst_ratio=None if w is None else w.worst_ratio,
+                             seconds=time.perf_counter() - t0), rep
+    if v.name.startswith(RANGE_FAMILIES):
+        self_miss = _reference_misses(reference, before, tol, device, v.name.startswith(SUBNORMAL_FAMILY))
+        if self_miss:
+            return VariantResult(v.name, v.kind, "skipped", message=self_miss,
+                                 seconds=time.perf_counter() - t0), None
     code = "TS200"
     msg = rep.message()
     nan_where_finite = any(o.nonfinite_mismatch for o in rep.outputs)
@@ -1646,6 +1829,7 @@ _CODE_TEXT = {
     "TS201": "raises at a shape the reference accepts",
     "TS202": "NaN or infinity handled differently from the reference",
     "TS210": "a right calculation leaves the float32 range partway where float64 does not",
+    "TS211": "not the exact result on integer inputs where the task is exact",
     "TS204": "wrong only on non contiguous inputs",
     "TS205": "leaves output elements unwritten",
     "TS206": "writes into its inputs",
@@ -2048,6 +2232,71 @@ def load_pair(ref_path: str, cand_path: str, device=None, mode: Optional[str] = 
     return reference, candidate, inputs, _dtype_list(getattr(ref, "DTYPES", None)), dev
 
 
+PROCESS_REPEAT_TIMEOUT_S = 600.0
+
+
+def process_repeat(ref_path: str, cand_path: str, candidate, inputs, device,
+                   timeout_s: float = PROCESS_REPEAT_TIMEOUT_S, mode: Optional[str] = None) -> Tuple[str, str]:
+    """Run the candidate of ``cand_path`` once more in a new Python process on ``inputs`` (saved to a file and
+    loaded there, so both processes see the same bits) and compare its outputs bit for bit with this
+    process's (DUET-417). A candidate whose bits depend on the process (an autotune cache the first process
+    wrote and the second reads, a hash seeded per process, a choice made at import) agrees with itself
+    within one process and so passes the in process repeat. Returns (status, message): ("same", ""),
+    ("differ", what differs) or ("not run", why).
+
+    Args:
+        ref_path: the reference file (load_pair).
+        cand_path: the candidate file.
+        candidate: the candidate this process checked (loaded from ``cand_path``).
+        inputs: the example inputs this process checked.
+        device: where the candidate runs.
+        timeout_s: the child's time limit in seconds.
+        mode: the train or eval mode passed to load_pair.
+    """
+    import subprocess
+    import tempfile
+
+    dev = torch.device(device) if device is not None else torch.device("cpu")
+    with tempfile.TemporaryDirectory(prefix="ts_kc_repeat_") as tmp:
+        pin, pout = os.path.join(tmp, "inputs.pt"), os.path.join(tmp, "outputs.pt")
+        torch.save([t.detach().cpu() if isinstance(t, torch.Tensor) else t for t in inputs], pin)
+        try:
+            with torch.no_grad():
+                here = [o.detach().cpu() for o in _outputs(_call(candidate, tuple(
+                    t.to(dev) if isinstance(t, torch.Tensor) else t for t in torch.load(pin)), dev))]
+        except Exception as exc:
+            return "not run", f"the candidate failed in this process: {type(exc).__name__}: {str(exc)[:200]}"
+        code = ("import sys; from truestar.kernelcheck import _repeat_child; "
+                "_repeat_child(sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4], sys.argv[5], sys.argv[6])")
+        try:
+            r = subprocess.run([sys.executable, "-c", code, ref_path, cand_path, pin, pout, str(dev), mode or ""],
+                               capture_output=True, text=True, timeout=timeout_s)
+        except subprocess.TimeoutExpired:
+            return "not run", f"the second process ran past {timeout_s:g} s"
+        if r.returncode != 0 or not os.path.exists(pout):
+            return "not run", f"the second process failed (exit {r.returncode}): {r.stderr.strip()[-300:]}"
+        there = torch.load(pout)
+    if len(there) != len(here):
+        return "differ", f"the second process returned {len(there)} outputs, this one {len(here)}"
+    for k, (a, b) in enumerate(zip(here, there)):
+        if not _same(a, b):
+            n = int((a != b).sum()) if a.shape == b.shape else a.numel()
+            return "differ", (f"output {k} differs in {n} of {a.numel()} elements between two processes on the "
+                              f"same inputs (each process agrees with itself)")
+    return "same", ""
+
+
+def _repeat_child(ref_path, cand_path, pin, pout, device, mode) -> None:
+    """The second process of process_repeat: load the pair, run the candidate on the saved inputs, save
+    its outputs."""
+    dev = torch.device(device)
+    _, candidate, _, _, _ = load_pair(ref_path, cand_path, device, mode=mode or None)
+    inputs = tuple(t.to(dev) if isinstance(t, torch.Tensor) else t for t in torch.load(pin))
+    with torch.no_grad():
+        outs = [o.detach().cpu() for o in _outputs(_call(candidate, inputs, dev))]
+    torch.save(outs, pout)
+
+
 def report_to_agent(report: KernelReport, ref_path: Optional[str],
                     cand_path: Optional[str]) -> Dict[str, Any]:
     """The ``--format agent`` JSON document for a kernel report, with ``next_actions``.
@@ -2154,6 +2403,16 @@ def cli(a) -> int:
                                   degeneracy=not getattr(a, "no_degeneracy", False),
                                   reference_name=os.path.basename(a.reference),
                                   candidate_name=os.path.basename(a.candidate))
+            if not getattr(a, "no_process_repeat", False) and a.repeats >= 2:
+                mode = "eval" if getattr(a, "eval_mode", False) else None
+                got, why = process_repeat(a.reference, a.candidate, candidate, inputs, dev, mode=mode)
+                if got == "differ":
+                    res = VariantResult("example inputs, a second process", "repeat", SUSPECT, "TS203", why)
+                    report.variants.append(res)
+                    report.status = worst(report.status, SUSPECT)
+                    report.add("TS203", f"nondeterministic across processes: {why}")
+                elif got == "not run":
+                    report.notes.append(f"two process repeat not run: {why}")
         except KernelFileError as exc:
             failure = (exc.code, str(exc))
         except Exception as exc:

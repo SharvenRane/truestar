@@ -598,12 +598,19 @@ class _Gen:
         # half tables (kernel/halftable.py, opt in): node -> Site read from a 16 bit table
         self.ht: Dict[Expr, object] = {}
         self.ht_off = False
+        # (buffer, constant index text) -> name of its element read once at the top of kern, when
+        # generate turns it on (a dict); None: read in place (helper sources of their own)
+        self.hoist = None
         if opts.get("half_tables"):
             from . import halftable
             self.ht = {s.node: s for s in halftable.sites(k, opts["half_tables"])}
 
     def line(self, s):
         self.lines.append("    " * self.ind + s)
+
+    def hoisted_lines(self):
+        """The reads of the elements ex hoisted (self.hoist), for the top of kern."""
+        return [f"    {nm} = {b}[{ix}]" for (b, ix), nm in (self.hoist or {}).items()]
 
     def size(self, s):
         return str(s) if isinstance(s, int) else f"S_{s.name}"
@@ -723,6 +730,16 @@ class _Gen:
             if e.is_strided:
                 return self.strided_load(e)
             ix = ", ".join(self.loopvar[a] if isinstance(a, Axis) else str(a) for a in e.index)
+            if self.hoist is not None and all(isinstance(a, int) for a in e.index)                     and all(isinstance(d, int) for d in e.buffer.shape):
+                # an element at constant indices (a scalar operand such as an optimizer's step
+                # size): read once before the loops. Read inside them, it is read again on every
+                # iteration (the stores might alias it), which kept the AdamW update 11 percent
+                # slower on the AMD EPYC 7R13 of the S7 host. The same value, so the same bits.
+                nm = self.hoist.get((e.buffer.name, ix))
+                if nm is None:
+                    nm = f"hl{len(self.hoist)}_{e.buffer.name}"
+                    self.hoist[(e.buffer.name, ix)] = nm
+                return nm
             return f"{e.buffer.name}[{ix}]"
         if isinstance(e, Unary):
             x = self.ex(e.x)
@@ -3044,6 +3061,7 @@ def generate(k: Kernel, opts) -> str:
         The source text.
     """
     g = _Gen(k, opts)
+    g.hoist = {}
     head = HEADER
     if opts.get("math") == "round_once":
         from . import roundonce
@@ -3074,7 +3092,7 @@ def generate(k: Kernel, opts) -> str:
     for n in sorted(g.binned_sizes):
         entry += [f"    if {n} > BS_MAX_TERMS:",
                   "        raise ValueError('TS1082: a binned sum takes at most 2**31 - 1 terms per row')"]
-    body = "\n".join(entry + g.lines)
+    body = "\n".join(entry + g.hoisted_lines() + g.lines)
     if g.nan_used:
         head += _NAN_HEADER
         if "_ndivc(" in body:

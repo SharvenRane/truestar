@@ -204,3 +204,52 @@ def test_decode_tape_reads_its_weights_as_arrays_found_once(programs, monkeypatc
     for x, y in zip(want, new):
         for a, b in zip(x, y):
             assert torch.equal(a, b)
+
+
+def test_decode_tape_copies_the_cache_stack_end_to_end(programs):
+    """The step's stacked K and V caches (a cat along dim 0 of the layers' kept cache buffers) are
+    one op (11, ...) each, numpy.concatenate into the result (cpu_tape._flat_cat_op), with the
+    bits of TRUESTAR_CPU_TAPE=0 and a new result tensor on every call."""
+    plain, taped = programs
+    tape = _tape(taped)
+    cats = [op for op in tape.ops if op[0] == 11]
+    assert len(cats) == 2 and all(len(op[2]) == C.layers for op in cats)
+    calls = _calls(3)
+    outs = [taped(list(a)) for a in calls]
+    for args, got in zip(calls, outs):
+        for a, b in zip(_bits(plain(list(args))), _bits(got)):
+            assert torch.equal(a, b)
+    slots = [taped.plan.out_slots.index(op[7]) for op in cats]
+    for j in slots:
+        assert outs[0][j].data_ptr() != outs[1][j].data_ptr()
+
+
+def test_flat_cat_op_refuses_equal_inputs_and_an_inner_dim():
+    """_flat_cat_op proves the argument order on the bits: inputs equal to each other leave the
+    order open (no op), and a cat whose leading dims are not 1 is not end to end (no op)."""
+    import numpy as np
+
+    class _N:
+        op = "cat"
+
+        def __init__(self, dim, n):
+            self.attrs = {"dim": dim}
+            self.inputs = [None] * n
+
+    class _St:
+        true_slot = None
+        out = 9
+
+        def __init__(self, dim, n):
+            self.nodes = [_N(dim, n)]
+
+    a = np.arange(8, dtype=np.float32).reshape(1, 2, 4)
+    b = a + 100
+    out = np.concatenate([a, b], axis=0)
+    ospec = (None, out.shape, out.dtype, True)
+    assert cpu_tape._flat_cat_op(_St(0, 2), [a, b], [a, b], out, ospec)[0] == 11
+    assert cpu_tape._flat_cat_op(_St(0, 2), [a, a.copy()], [a, a.copy()], np.concatenate([a, a]), ospec) is None
+    c = a.reshape(2, 1, 4)
+    inner = np.concatenate([c, c + 100], axis=1)          # shape (2, 2, 4): rows interleave
+    assert cpu_tape._flat_cat_op(_St(1, 2), [c, c + 100], [c, c + 100], inner, ospec) is None
+    assert cpu_tape._flat_cat_op(_St(0, 2), [b, a], [b, a], out, ospec) is None   # wrong order

@@ -54,7 +54,8 @@ def _ours(f) -> bool:
     """A forward truestar.moe itself put on the instance (lowered, use_grouped)."""
     from . import coverage as C
     return getattr(f, "__func__", None) in (C._static_forward, C._legacy_gptoss_forward, C._grouped_forward,
-                                            C._dense_block_forward, C._legacy_block_forward)
+                                            C._dense_block_forward, C._legacy_block_forward,
+                                            C._legacy_deepseek_forward)
 
 
 def definitions(cls: type):

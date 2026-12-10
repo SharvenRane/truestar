@@ -21,8 +21,10 @@ exclude_docs: |
 
 # Relative links to files and folders the site does not render (../examples, ../AGENTS.md, data/...)
 # are rewritten to their GitHub URLs, so a link that resolves nowhere fails the strict build.
+# docs_llms_txt.py writes llms.txt and llms-full.txt (every nav page, in nav order) at the site root.
 hooks:
   - scripts/docs_site_hooks.py
+  - scripts/docs_llms_txt.py
 
 validation:
   links:
@@ -37,6 +39,7 @@ nav:
   - Getting started: GETTING_STARTED.md
   - Switching to Truestar: SWITCHING.md
   - Porting from PyTorch: PORTING.md
+  - Migrating from eager and torch.compile: MIGRATING.md
   - Tutorials:
       - Overview: tutorials/index.md
       - First steps: tutorials/first_steps.md

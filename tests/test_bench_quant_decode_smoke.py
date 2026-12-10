@@ -181,6 +181,8 @@ def test_static_cache_greedy_tokens_equal_eager(tmp_path, mode):
     """the static cache baseline (transformers generate, static cache, compiled or eager) decodes the
     same greedy tokens as the eager dynamic cache loop on the same float16 weights, every row, every step,
     run twice."""
+    pytest.importorskip("transformers", reason="the static cache baseline is transformers' generate, an optional package")
+    pytest.importorskip("safetensors", reason="the safetensors package (truestar[serving]) is not installed")
     import bench_quant_decode as B
     import test_quant_native as QN
     folder, _, _ = QN.gptq_folder(str(tmp_path / "g4"))

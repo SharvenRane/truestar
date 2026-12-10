@@ -59,7 +59,9 @@ def test_a_raised_error_ends_with_its_fix():
 
     msg = str(IRError("[TS861] aten.foo: a comparison of data dependent sizes"))
     assert msg.splitlines()[0] == "[TS861] aten.foo: a comparison of data dependent sizes"
-    assert f"fix (TS861): {FIXES['TS861']}" in msg and "truestar explain TS861" in msg
+    assert f"fix (TS861): {codes.with_doc_urls(FIXES['TS861'])}" in msg and "truestar explain TS861" in msg
+    assert msg.endswith("https://sharvenrane.github.io/truestar/ERRORS/#ts861")      # full docs URL
+    assert "https://sharvenrane.github.io/truestar/MODEL_COVERAGE/" in msg and "docs/MODEL_COVERAGE.md" not in msg
     assert "fix (TS1404)" in str(ServeError("TS1404", "the prompt is empty"))      # code apart from the text
     assert "fix (TS762)" in str(FitError("a step problem"))                         # FitError's default code
     assert "fix (TS2172)" in str(ShapeError("matmul", "inner dims differ"))      # ShapeError's own code
@@ -77,8 +79,28 @@ def _cli(*args):
 def test_explain_cli_text_and_agent():
     r = _cli("explain", "TS010", "TS861")
     assert r.returncode == 0, r.stderr
-    assert "TS010 error divergence" in r.stdout and "fix: " + FIXES["TS861"] in r.stdout
+    assert "TS010 error divergence" in r.stdout and "fix: " + codes.with_doc_urls(FIXES["TS861"]) in r.stdout
+    assert "  docs: https://sharvenrane.github.io/truestar/ERRORS/#ts010" in r.stdout
     r = _cli("explain", "TS861", "TS0000", "--format", "agent")
     assert r.returncode == 2
     doc = json.loads(r.stdout)
     assert doc["unknown"] == ["TS0000"] and doc["codes"][0]["fix"] == FIXES["TS861"]
+
+
+def test_every_docs_path_in_a_fix_or_meaning_is_a_page_of_the_site():
+    """Fix lines print docs/NAME.md as https://sharvenrane.github.io/truestar/NAME/: each must be a page."""
+    root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    pat = re.compile(r"(?<![\w/.])docs/[A-Za-z0-9_./-]+?\.md\b")
+    paths = {p for t in list(FIXES.values()) + [row[2] for row in codes.CODES.values()] for p in pat.findall(t)}
+    assert len(paths) > 50
+    for p in sorted(paths):
+        assert os.path.isfile(os.path.join(root, p)), p
+        assert not p.startswith("docs/upstream/"), p                  # not on the site (mkdocs exclude_docs)
+        url = codes.doc_page_url(p)
+        assert url.startswith(codes.DOCS_URL) and url.endswith("/"), (p, url)
+    assert codes.docs_url("TS861") == codes.DOCS_URL + "ERRORS/#ts861"
+    with pytest.raises(KeyError):
+        codes.docs_url("TS99999")
+    with open(os.path.join(root, "docs", "ERRORS.md"), encoding="utf-8") as f:
+        errors = f.read()
+    assert all(f'<a id="{c.lower()}"></a>{c} |' in errors for c in codes.CODES)    # every anchor exists

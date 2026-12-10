@@ -62,15 +62,22 @@ def test_a_correct_float32_update_passes():
 def test_an_update_error_of_10x_the_measured_rounding_is_refused(factor):
     k = _update_kernel()
     ins, outs, r = _case()
-    with pytest.raises(KernelMismatchError, match=r"outside the bound derived|> tolerance"):
+    with pytest.raises(KernelMismatchError, match=r"outside the bound derived|> tolerance|worst case error of its float32 arithmetic"):
         _Check(k).check(ins, dict(outs, p2=_plant(outs["p2"], factor * r)))
 
 
 def test_an_error_of_the_measured_rounding_still_passes():
-    """The bound is not the rounding itself: one more measured worst rounding on top of the element's own passes
-    (the derived bound allows about 3.7x the measured worst here; 10x is refused above)."""
+    """The bound is not the rounding itself: an element moved by half an ulp of its own size, away from its own
+    rounding error (so its error stays within one rounding), passes. (Until 05-39 the plant was the tensor's
+    largest rounding at an element of smaller size, which no correct kernel gives there: the worst case error of
+    the update's arithmetic refuses it now, tests/test_v05_bar.py.)"""
+    import math
     ins, outs, r = _case()
-    _Check(_update_kernel()).check(ins, dict(outs, p2=_plant(outs["p2"], r)))
+    d = {k_: t.double() for k_, t in ins.items()}
+    ref = float((d["p"] - (d["v"] * 0.9 + d["gs"] * 0.1) * 0.01)[AT])
+    own = float(outs["p2"][AT]) - ref
+    half = 0.5 * math.ulp(abs(float(outs["p2"][AT]))) * 0.999
+    _Check(_update_kernel()).check(ins, dict(outs, p2=_plant(outs["p2"], -math.copysign(half, own))))
 
 
 def test_a_one_node_kernel_off_by_an_ulp_needs_no_derived_run(monkeypatch):
@@ -85,7 +92,12 @@ def test_a_one_node_kernel_off_by_an_ulp_needs_no_derived_run(monkeypatch):
     calls = []
     real = kcompiler._derived_runs
     monkeypatch.setattr(kcompiler, "_derived_runs", lambda *a_, **k_: calls.append(1) or real(*a_, **k_))
-    _Check(k).check({"a": x, "b": y}, {"c": c})
+    # an IEEE add is correctly rounded: one ulp off the right answer is a wrong kernel, and the worst case error
+    # of its arithmetic (half an ulp, 05-39) refuses it, still without a derived run
+    with pytest.raises(KernelMismatchError, match=r"worst case error of its float32 arithmetic"):
+        _Check(k).check({"a": x, "b": y}, {"c": c})
+    assert calls == []
+    _Check(k).check({"a": x, "b": y}, {"c": x + y})
     assert calls == []
 
 
@@ -428,7 +440,7 @@ def test_an_exp_off_by_10x_its_modelled_error_is_refused():
     bad[at] = math.exp(x) * (1 + 10 * (4 + abs(x)) * 2.0 ** -24)
     assert verify.compare("o", bad.float().double().numpy(), ref.numpy(), _Check(k).tolerances({})["o"],
                           verify._floor_of(k, "o")).ok
-    with pytest.raises(KernelMismatchError, match=r"outside the bound derived"):
+    with pytest.raises(KernelMismatchError, match=r"outside the bound derived|worst case error of its float32 arithmetic"):
         _Check(k).check(ins, {"o": bad.float()})
 
 

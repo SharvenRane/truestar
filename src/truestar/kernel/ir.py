@@ -491,24 +491,31 @@ class Buffer:
         dtype: one of float16, bfloat16, float32, float64, default float32; raises IRError otherwise.
     """
 
-    __slots__ = ("name", "shape", "dtype", "vec", "_hash")
+    __slots__ = ("name", "shape", "dtype", "vec", "cl", "_hash")
 
-    def __init__(self, name: str, shape: Sequence[Size], dtype: str = "float32", vec: int = 0):
+    def __init__(self, name: str, shape: Sequence[Size], dtype: str = "float32", vec: int = 0, cl: bool = False):
         """``vec``: when not 0, the Triton backend loads the buffer along its last dim in vectors of
         at most ``vec`` elements (a 16 bit buffer read by a kernel that reduces float32 values:
         the block then gets the register layout of a float32 load, compiler/lower.py
-        _same_width_loads). Part of the kernel's text, so of its cache key."""
+        _same_width_loads). Part of the kernel's text, so of its cache key.
+        ``cl``: a 4D buffer whose memory is [N, H, W, C] (a channels last activation,
+        runtime.PermKernelStep): indexed as [N, C, H, W] like any other, but a pointwise Triton
+        kernel then walks its rows with the channel fastest (triton_backend.plan, TilePlan.cl_rows),
+        so its loads of the buffer are contiguous. Addresses only, never a value."""
         if dtype not in DTYPES:
             raise IRError(f"unsupported dtype {dtype!r}; supported: {', '.join(DTYPES)}")
         self.name = name
         self.shape = tuple(_check_size(s) for s in shape)
         self.dtype = dtype
         self.vec = int(vec)
-        self._hash = hash(("Buffer", name, self.shape, dtype) + ((self.vec,) if self.vec else ()))
+        self.cl = bool(cl) and len(self.shape) == 4
+        self._hash = hash(("Buffer", name, self.shape, dtype) + ((self.vec,) if self.vec else ())
+                          + (("cl",) if self.cl else ()))
 
     def __eq__(self, other):
         return (isinstance(other, Buffer) and other.name == self.name
-                and other.shape == self.shape and other.dtype == self.dtype and other.vec == self.vec)
+                and other.shape == self.shape and other.dtype == self.dtype and other.vec == self.vec
+                and other.cl == self.cl)
 
     def __hash__(self):
         return self._hash
@@ -519,7 +526,7 @@ class Buffer:
         return Load(self, idx)
 
     def __repr__(self):
-        return f"{self.name}{list(self.shape)}:{self.dtype}" + (f"/vec{self.vec}" if self.vec else "")
+        return f"{self.name}{list(self.shape)}:{self.dtype}" + (f"/vec{self.vec}" if self.vec else "")             + ("/cl" if self.cl else "")
 
 
 class Load(Expr):
@@ -1455,7 +1462,7 @@ def canonicalize(k: Kernel) -> Tuple[Kernel, Dict[str, str], Dict[str, str]]:
 
     def b_(b):
         if b.name not in bufs:
-            bufs[b.name] = Buffer(f"b{len(bufs)}", [s_(x) for x in b.shape], b.dtype, b.vec)
+            bufs[b.name] = Buffer(f"b{len(bufs)}", [s_(x) for x in b.shape], b.dtype, b.vec, b.cl)
         return bufs[b.name]
 
     memo: Dict[Expr, Expr] = {}

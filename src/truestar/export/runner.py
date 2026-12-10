@@ -144,7 +144,6 @@ class Runner:
             DeviceVerificationError: the artifact has no probe, or a check failed; the message lists
                 every check.
         """
-        from .exporter import _compare
         from .probe import DeviceReport, DeviceVerificationError, device_name
 
         art = self.artifact
@@ -153,13 +152,30 @@ class Runner:
             raise DeviceVerificationError(
                 f"{self.program.name} has no device probe ({'format version ' + str(art.format_version) + '; ' if art.format_version < 2 else ''}"
                 + (why or "it was exported before probes existed") + "); export it again with this truestar")
-        probe = art.probes[0]
-        ins, want = probe["inputs"], probe["outputs"]
         tol = float((self.evidence or {}).get("tolerance", 1e-9))
         checks: List[Dict[str, Any]] = []
+        for k, probe in enumerate(art.probes):
+            # the example first; then the other sizes the export checked (second batch, a named dim at
+            # its second size), so every symbolic dim is checked here at two sizes
+            self._verify_probe(probe, "" if k == 0 else f"[{probe['name']} {[list(t.shape) for t in probe['inputs']]}] ",
+                               tol, checks, tolerance)
+        names = ", ".join(p["name"] for p in art.probes)
+        report = DeviceReport(self.executor, device_name(self.executor), names, checks)
+        self.device_report = report
+        if not report.passed:
+            raise DeviceVerificationError(report.to_text())
+        return report
+
+    def _verify_probe(self, probe, prefix: str, tol: float, checks: List[Dict[str, Any]],
+                      tolerance: Optional[float]) -> None:
+        """The checks of verify_device on one probe, appended to ``checks`` (names start with ``prefix``)."""
+        from .exporter import _compare
+        from .probe import DeviceVerificationError
+
+        ins, want = probe["inputs"], probe["outputs"]
 
         def add(name, passed, detail):
-            checks.append({"name": name, "passed": bool(passed), "detail": detail})
+            checks.append({"name": prefix + name, "passed": bool(passed), "detail": detail})
 
         try:
             ref = _reference_run(self.program, *ins)
@@ -215,11 +231,6 @@ class Runner:
                 raise
             except Exception as e:
                 add(f"{self.executor} runs the probe", False, f"{type(e).__name__}: {e}")
-        report = DeviceReport(self.executor, device_name(self.executor), probe["name"], checks)
-        self.device_report = report
-        if not report.passed:
-            raise DeviceVerificationError(report.to_text())
-        return report
 
     @classmethod
     def load(cls, path: str, **kw: Any) -> "Runner":

@@ -835,6 +835,30 @@ def test_a_quantized_program_is_never_vouched_for_by_a_canary(cache):
     assert CC.tensor_digest(outs) == CC.tensor_digest(_unchecked(prog, b2))
 
 
+def test_a_changed_quant_implementation_never_replays_a_stored_record(cache, monkeypatch):
+    """Planted (05-39): after a record is stored, the Python side quantized linear (quant.native.run,
+    outside the compiler, kernel and IR sources the record key hashes) is replaced by one that is 5%
+    wrong whenever every scale is positive, as every real quantized weight's are. A compile in the
+    same process on other values must verify and refuse it, never trust the record: the canary's made
+    up scales in [-1, 1) never take the wrong branch, so its output bits were the recorded ones."""
+    from truestar.quant import native as QN
+    prog = _quant_prog()
+    a, b2 = _quant_inputs(0), _quant_inputs(1)
+    K.clear_memory_cache()
+    compile_program(prog, "cpu", "float32")(a)
+    real = QN.run
+
+    def wrong(x, qw, *args, **kw):
+        out = real(x, qw, *args, **kw)
+        return out * 1.05 if bool((qw.scale > 0).all()) else out
+    monkeypatch.setattr(QN, "run", wrong)
+    cp = compile_program(prog, "cpu", "float32")
+    from truestar.compiler.runtime import ProgramMismatchError
+    with pytest.raises(ProgramMismatchError, match="quant_linear: relative error 0.05"):
+        cp(b2)
+    assert CC.stats.hits == 0
+
+
 def test_a_dropped_program_is_freed_with_its_weights(cache, monkeypatch):
     """A12 leak check: compile_cache's hash memo held every compiled Program (and its weights) until
     65 had piled up, so a process that reloads a model kept one copy of the weights per reload.

@@ -12,7 +12,8 @@ Truestar reads, with its default, its owner and what it does to the bits; `trues
 the ones set in your shell.
 
 Coming from PyTorch: [PORTING.md](PORTING.md) puts each PyTorch idiom next to its Truestar form,
-every block run by the tests. Task by task (train, fine tune, serve, distributed, export): the
+every block run by the tests; [MIGRATING.md](MIGRATING.md) moves a model you run eagerly or under
+`torch.compile` step by step, also run by the tests. Task by task (train, fine tune, serve, distributed, export): the
 [tutorials](tutorials/index.md). Every public name: the [API reference](api/index.md), generated from
 the docstrings. Every command and flag: the [command line reference](CLI.md), generated from the
 parser. Task by task, each with commands that run on a CPU: [TASKS.md](TASKS.md) (how do I ...).
@@ -21,8 +22,13 @@ What each public op computes, rounds, ties and refuses, rule by rule with a conf
 rule: [SEMANTICS.md](SEMANTICS.md) ([coverage](SEMANTICS_COVERAGE.md)). Which dtypes the reference, the
 compiled executor, export, the importer and quantization take or refuse, with the tests per row:
 [DTYPES.md](DTYPES.md).
-Install time check of this contract: [SELFTEST.md](SELFTEST.md) (`truestar selftest`); the outline of a
+Install time check of this contract: [SELFTEST.md](SELFTEST.md) (`truestar selftest`); the one
+command outsider check with the published corpus: [WITNESS.md](WITNESS.md) (`truestar witness`); the outline of a
 qualification kit built on both: [QUALIFICATION.md](QUALIFICATION.md).
+The libraries under PyTorch and JAX checked against float64: [SENTINEL.md](SENTINEL.md)
+(`truestar sentinel`). Why equal hashes are not a correctness check: [AGREEMENT.md](AGREEMENT.md).
+What is claimed, on which devices and versions, with the cost beside each result:
+[CLAIMS.md](CLAIMS.md).
 
 [SWITCHING.md](SWITCHING.md) writes a training loop and an inference script in
 Truestar's own API and brings an existing model in once through the importer. Short recipes, each
@@ -36,6 +42,7 @@ a script that runs on a CPU in under a minute: [the cookbook](cookbook/index.md)
 | [GRAD_CHECK.md](GRAD_CHECK.md) | `truestar check --backward` | which module's own backward is wrong, and does the gradient norm drift over steps |
 | [RECORD_DIFF.md](RECORD_DIFF.md) | `truestar record`, `truestar diff` | what an upgrade of torch, CUDA, cuDNN, Triton or the driver changed, and whether a precision flag explains it |
 | [DEBUGGER.md](DEBUGGER.md) | `truestar splice` | the layer whose own computation diverges between two runs in about log2(L) replays, a one op repro to attach to an issue, and the op that made a NaN or Inf |
+| [RECEIPTS.md](RECEIPTS.md) | `truestar receipt`, `--receipt` | a checkable record of a check, certify, bits or export run to attach to a pull request, and the bits unchanged GitHub Action |
 | [BISECT.md](BISECT.md) | `truestar firstdiff`, `truestar bits`, `truestar bisect` | the first tensor whose bits differ between two dumps, whether a commit changed a model's bits, and since which commit or environment |
 | [MIGRATE_CHECK.md](MIGRATE_CHECK.md) | `truestar migrate-check` | what changes when a model moves between CUDA and ROCm: first changed module, ULP, benign or defect |
 | [EVAL_CERT.md](EVAL_CERT.md) | `truestar evalcert` | a benchmark score that does not depend on the backend, batch size or GPU, rechecked bit for bit anywhere |

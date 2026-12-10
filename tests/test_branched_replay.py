@@ -240,3 +240,64 @@ def test_a_matching_replay_with_a_set_flag_still_raises_cuda(monkeypatch):
     with pytest.raises(SentinelError, match="out of range"):
         for _ in range(4):
             cs(x, y, lr=1e-3)
+
+
+@cuda
+def test_declared_parts_of_a_library_step_run_beside_each_other_same_bits_cuda(monkeypatch):
+    """Fails before: the linear cross entropy step was one unit of the branched graph, so its weight
+    gradient product waited for its data gradient product. After: both products declare what they
+    read and write (B.declare, compiler/fused_ce.py), each is a unit of its own, the weight gradient
+    no longer waits for the data gradient, and twelve steps give the bits of the one unit step
+    (TRUESTAR_LCE_PARTS=0)."""
+    g = torch.Generator().manual_seed(1)
+    batches = [(torch.randn(32, 64, generator=g).cuda(), torch.randint(0, 16, (32,), generator=g).cuda())
+               for _ in range(4)]
+    runs = {}
+    for parts in ("0", "1"):
+        monkeypatch.setenv("TRUESTAR_LCE_PARTS", parts)
+        cs = _mlp_step(True, True)
+        assert any(getattr(s.node, "op", None) == "linear_cross_entropy" for s in cs.cp.plan.steps
+                   if getattr(s, "node", None) is not None)
+        losses = [cs(*batches[k % 4], lr=1e-3)[0].item() for k in range(12)]
+        runs[parts] = (losses, {n: t.clone() for n, t in cs.carried_state().items()}, cs.branch_summary)
+    (la, sa, s0), (lb, sb, s1) = runs["0"], runs["1"]
+    assert "fallback" not in s0 and "fallback" not in s1
+    assert s1["nodes"] == s0["nodes"] and s1["units"] >= s0["units"] + 2
+    assert la == lb
+    for n in sa:
+        assert torch.equal(sa[n].reshape(-1).view(torch.uint8), sb[n].reshape(-1).view(torch.uint8)), n
+
+
+def test_a_declared_part_that_touches_an_undeclared_value_is_not_taken(monkeypatch):
+    """A part whose kernel passes an address of a step value outside its declared ranges leaves the
+    step one unit (CPU: the node reads are stubbed)."""
+    s = B.StepRecord("step", 0)
+    s.last = 3
+    s.values = [(1 << 20, (1 << 20) + 64), (2 << 20, (2 << 20) + 64)]
+    s.parts = [(1, 2, [(1 << 20, (1 << 20) + 64, False)])]
+    words = {0: [], 1: [(1 << 20) + 8], 2: []}
+    monkeypatch.setattr(B, "node_type", lambda n: B._KERNEL_NODE)
+    monkeypatch.setattr(B, "kernel_words", lambda n: words[n])
+    monkeypatch.setattr(B, "classify", lambda w: None)
+    got = B._step_units(s, [0, 1, 2])
+    assert [idx for idx, _ in got] == [[0], [1], [2]]
+    words[1] = [(1 << 20) + 8, (2 << 20) + 8]          # the second value is not declared
+    got = B._step_units(s, [0, 1, 2])
+    assert [idx for idx, _ in got] == [[0, 1, 2]]
+
+
+@pytest.mark.parametrize("version,env,want", [
+    ("2.11.0+cu128", None, True), ("2.14.1", None, True), ("2.15.0+cu132", None, False), ("2.16.0", "auto", False),
+    ("2.15.0", "1", True), ("2.11.0", "0", False)])
+def test_lce_parts_default_follows_the_torch_release(monkeypatch, version, env, want):
+    """Fails before: the parts were on under every torch. After: unset or auto, on below torch 2.15
+    (1.8% faster S1 mlp adamw under 2.11) and off from 2.15 (about 1% slower there); 1 and 0 still
+    decide either way."""
+    from truestar.compiler import fused_ce
+    monkeypatch.setattr(torch, "__version__", version)
+    if env is None:
+        monkeypatch.delenv("TRUESTAR_LCE_PARTS", raising=False)
+    else:
+        monkeypatch.setenv("TRUESTAR_LCE_PARTS", env)
+    assert fused_ce.lce_parts_on() is want
+    assert isinstance(fused_ce._declare(True, (), ()), fused_ce._Nothing) is (not want)

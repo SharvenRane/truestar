@@ -523,3 +523,80 @@ def test_expm1_is_not_tabled_and_keeps_its_bits(mode, monkeypatch):
     for nm in want:
         assert same_bits(got[nm], want[nm]), nm
     assert "expm1" not in str(fn.half_tables["tables"])
+
+
+@needs_cuda
+def test_device_tables_are_one_copy_per_device_however_many_modules_read_them(monkeypatch):
+    """Fail before (2026-12-09): every Triton kernel module kept its own device copy of each table it
+    reads, 256 KiB per table per module for the life of the process (L40S, the 6 test files from
+    tests/test_halftable.py on in one process: 28 live table copies before, 24 after, one per
+    distinct table). Now one copy per device and table (halftable._dev_tables): 8 modules reading
+    the same 3 tables (2 function tables, 1 expression table with the same builder source) hold 3
+    copies, read at the same addresses, and the expression table is built once."""
+    import types
+    monkeypatch.setattr(H, "_dev_tables", {})
+    built = []
+
+    class _Builder:
+        src = "def _ht_build2(p_out, BLOCK): ..."
+
+        def __getitem__(self, grid):
+            def run(t, BLOCK, enable_fp_fusion):
+                built.append(grid)
+                t.copy_(torch.arange(65536, dtype=torch.int32, device=t.device))
+            return run
+
+    specs = [("function", "exp", "float16"), ("function", "tanh", "bfloat16"),
+             ("expression", "x * 2", "float16")]
+    mods = []
+    for i in range(8):
+        m = types.ModuleType(f"_ht_probe{i}")
+        m.TS_HALF_TABLES = list(specs)
+        m._ht_build2 = _Builder()
+        mods.append(m)
+    torch.cuda.synchronize()
+    base = torch.cuda.memory_allocated()
+    addrs = [H.triton_addresses(m) for m in mods]
+    torch.cuda.synchronize()
+    assert torch.cuda.memory_allocated() - base == 3 * 65536 * 4
+    assert all(a == addrs[0] for a in addrs) and len(set(addrs[0])) == 3
+    assert len(built) == 1
+    t = H._dev_tables[(torch.cuda.current_device(), "function", "exp", "float16")]
+    want = H.function_table("exp", "float16", "float32").values
+    assert torch.equal(t.cpu().view(torch.int32), want.view(torch.int32))  # the bits, NaNs included
+
+
+@needs_cuda
+@pytest.mark.parametrize("mode", ["functions", "expressions"])
+def test_resident_tables_stay_bounded_when_more_programs_read_them(mode, monkeypatch):
+    """The tables Truestar keeps on the device are bounded by the distinct tables, not by the
+    programs: a second set of 4 distinct programs reading the same tables as a first set of 4 adds no
+    resident tensor and no byte (truestar._resident, which the OOM report of diag/memory.py groups
+    into one entry, so the grouping hides no leak)."""
+    from truestar import _resident
+    monkeypatch.setenv("TRUESTAR_VERIFY", "0")
+    N = K.sym("N")
+    i = K.axis("i", N)
+    x = K.buffer("x", (N,), "float16")
+    w = K.buffer("w", (N,), "float32")
+    args = dict(x=(torch.randn(4096) * 3).half().cuda(), w=torch.randn(4096).cuda())
+
+    def run(n):
+        v = x[i]
+        k = K.kernel(f"ht_bound{n}", [K.output("y", (i,), (K.exp(v) + K.tanh(v)) * w[i] + float(n))])
+        fn = K.compile(k, "cuda", math="round_once", tune=False, half_tables=mode)
+        assert fn.half_tables["applied"]
+        fn(**args)
+
+    for n in range(4):
+        run(n)
+    torch.cuda.synchronize()
+    first = _resident.storages()
+    dev = torch.cuda.current_device()
+    read = [t for k, t in H._dev_tables.items() if k[0] == dev and k[1] == mode[:-1]]
+    assert read and all(t.untyped_storage().data_ptr() in first for t in read)
+    for n in range(4, 8):
+        run(n)
+    torch.cuda.synchronize()
+    after = _resident.storages()
+    assert not set(after) - set(first) and sum(after.values()) <= sum(first.values())

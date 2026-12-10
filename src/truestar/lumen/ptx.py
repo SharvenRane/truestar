@@ -7,10 +7,11 @@ lanes, wr warps and reps_r repetitions (tc * tr = 32, wc * wr = W). Thread (warp
     row = rr * (tr * wr) + w_r * tr + l_r
     col = rc * (v * tc * wc) + w_c * (v * tc) + l_c * v + e
 
-A row reduction folds a thread's elements in (rc, e) order, then lanes by shfl.sync.bfly with
+A row reduction folds a thread's elements in (rc, e) order (a running sum, or adjacent pairs level by
+level when the schedule's fold is pairwise, see `thread_fold`), then lanes by shfl.sync.bfly with
 distances tc/2 .. 1, then warps: each warp's lane 0 writes its partial to shared memory and every
 thread combines the wc partials of its row by the butterfly tree. That is the tree
-`trees.gpu_row(v, tc, wc, reps_c)` declared in the program (`chain(BC, ...)` for looped rows),
+`trees.gpu_row(v, tc, wc, reps_c, fold)` declared in the program (`chain(BC, ...)` for looped rows),
 and validate.py checks the emitted PTX computes exactly it.
 
 The layout rule (v from alignment, tc and wc from BC and W) is the one Triton's blocked layouts
@@ -41,6 +42,7 @@ class TileSchedule:
     BC: int
     W: int
     v: int
+    fold: str = "seq"   # how a thread folds its own elements of a row: seq or pairwise (thread_fold)
 
     @property
     def tc(self) -> int:
@@ -83,7 +85,7 @@ class TileSchedule:
         Returns:
             The tree kind.
         """
-        row = T.gpu_row(self.v, self.tc, self.wc, self.reps_c)
+        row = T.gpu_row(self.v, self.tc, self.wc, self.reps_c, self.fold)
         return T.chain(self.BC, row) if self.mode == "looped" else row
 
 
@@ -93,6 +95,35 @@ def vector_width(BR: int, BC: int, W: int, esize: int, aligned: bool) -> int:
     if not aligned:
         return 1
     return max(1, min(16 // esize, (BR * BC) // (32 * W)))
+
+
+def thread_fold(version: Optional[str] = None) -> str:
+    """How the installed Triton's tl.sum folds the elements one thread holds of a row, which Lumen
+    must follow to give the Triton backend's bits (the routing contract, docs/LUMEN.md 3 and 6).
+
+    Measured on an L40S (sm_89), 2026-12-09, rowsum over (64, 1024), (37, 1000) and (16, 4096) float32:
+    Triton 3.8.0 and 3.9.0 add a thread's (rc, e) elements as adjacent pairs level by level (every row
+    equal to that model, 26 to 45 of the rows equal to the running sum); Triton 3.7.1 adds them as a
+    running sum (Lumen's E1 gate, every row equal, RTX 5070 Ti and L4).
+
+    Args:
+        version: a Triton version text; None reads the installed one.
+
+    Returns:
+        ``"pairwise"`` from Triton 3.8 on (and when the version cannot be read: the newest rule),
+        else ``"seq"``.
+    """
+    if version is None:
+        try:
+            import triton
+            version = triton.__version__
+        except Exception:
+            return "pairwise"
+    try:
+        major, minor = (int("".join(ch for ch in part if ch.isdigit()) or 0) for part in version.split(".")[:2])
+    except ValueError:
+        return "pairwise"
+    return "seq" if (major, minor) < (3, 8) else "pairwise"
 
 
 def _hexf(v: float) -> str:
@@ -601,9 +632,14 @@ class _Gen:
             vals = [self.val(info.operand, rr, k) for k in range(self.nk)]
             for k, v in enumerate(vals):
                 self.emit(f"// @leaf {ridx} {v} {self.row[rr]} {self.col(k)}")
-            acc = vals[0]
-            for v in vals[1:]:
-                acc = self._combine(info.op, acc, v)
+            if S.fold == "pairwise":
+                while len(vals) > 1:
+                    vals = [self._combine(info.op, vals[i], vals[i + 1]) for i in range(0, len(vals), 2)]
+                acc = vals[0]
+            else:
+                acc = vals[0]
+                for v in vals[1:]:
+                    acc = self._combine(info.op, acc, v)
             d = S.tc // 2
             while d >= 1:
                 t = self.reg("f")

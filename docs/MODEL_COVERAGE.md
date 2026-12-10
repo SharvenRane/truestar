@@ -534,6 +534,116 @@ program checked against float64 (bar 1e-4) and run twice with the same bits.
 | mistral_large4_full (Pixtral vision tower, 4 image tokens per row) | pass, fixed batch | CPU fallback require (the image token count check) |
 | muse_spark_full (vision and audio towers, an image per row) | refused, TS2162 | torch.export stops at `int(grid_t)`; the traced import meets `aten.repeat_interleave.self_Tensor` (4 nodes) and `aten.unique_consecutive.default`, which have no lowering |
 
+## Coverage 7: transformers 5.26 and 5.27, row 05-21 (2026-12-08)
+
+Releases checked on PyPI on 2026-12-08: transformers 5.25.0 (2026-12-01), 5.25.1 (2026-12-02),
+5.26.0 (2026-12-04, adds Qwen4 and Qwen4 MoE) and 5.27.0 (2026-12-07, the newest). Compared with
+5.25.1, 5.27.0 adds cohere_asr_v2, liquid_codec, molmo3, qwen4, qwen4_moe and weathernext2. Every
+model the row names exists in transformers 5.25.1 and on the Hugging Face hub (example repos:
+Amazon-FMR/Ergo, mistralai/Mistral-Large-4-1T-A52B, meta-models/Muse-Spark-Open-816B-A42B-NVFP4,
+reflection/Beam-1.0-501B-A23B, LiquidAI/LFM3-Audio-2B-GGUF, Aleph-Alpha/Bienenelfe-1.1,
+sarvamai/sarvam-105b-1711, allenai/longformer-base-4096, zai-org/GLM-4.7-Flash); none was skipped.
+
+What changed for the importer, each found by running the family tests on the release:
+
+| family | release | before (base 3574ffc8) | now |
+|---|---|---|---|
+| Ergo | 5.26, 5.27 | TS943: the experts class is the decorated class with `has_post_expert_norm` and a per expert RMSNorm read with the route's expert id (5 failed tests on 5.27.0) | read as the per expert norm, float64 match, export, training step, CPU compile |
+| Kolibri 1.1 | 5.26, 5.27 | its indexer no longer branches in Python, so the traced import and fixed batch expectations failed | one Program with a symbolic batch (`TRACED_UNTIL_2026`), exports (its float8_e4m3fn cast is written in artifact format version 3) |
+| Qwen4 exp | 5.26, 5.27 | same as Kolibri 1.1 | one Program with a symbolic batch, exports |
+| Qwen4, Qwen4 MoE | 5.26, 5.27 | TS1202 (Qwen Sparse Attention indexer) and TS941 (Gated DeltaNet) | imported: the Gated DeltaNet layers lowered, the indexer adjudicated like Qwen4 exp's |
+| Bailing Hybrid (Ling 3) | 5.25.1, 5.27 | TS941 (Kimi Delta layer) | imported and decodes with a cache |
+| Kimi Linear | 5.25.1, 5.27 | cached decode refused, TS1150 | decodes with a cache (docs/LINEAR_ATTENTION.md section 17) |
+| Sarvam MLA | 5.24 and later | untested | imported (DeepSeek V3 layers with a Sarvam config) |
+| GLM 4 MoE Lite (GLM 4.7 Flash) | 5.25 and later | failed inside torch.export on 5.24 | imported with torch.export |
+
+Tiny configs (width 32, nothing downloaded) in `testing_hf.WINDOW_2026_12` (Sarvam MLA, GLM 4 MoE
+Lite, Qwen4, Qwen4 MoE; the Qwen4 pair is built on 5.26 and later) and `IMPORTED_2026` (Bailing
+Hybrid), each through the import, export, training step and CPU compile tests and the family
+registry; `CACHED_2026` gains Kimi Linear and Bailing Hybrid.
+
+Measured with the probe (`scripts/hf_top_coverage.py --one <type>`, CPU, float64 error at the
+generic small config): glm4_moe_lite 2.3e-16, longformer 3.4e-16, sarvam_mla 1.5e-16 (5.25.1), qwen4
+1.9e-16 (5.27.0). The probe's generic config for qwen4_moe does not build on 5.27.0 (its routed
+experts default to torch's grouped matmul, which takes no float64; the tests build it with eager
+experts), so Qwen4 MoE is measured on its own config through the tests.
+
+The 25 test files that build Hugging Face models, on this PC (torch 2.11, CPU, 6 workers):
+
+| transformers | first run | reruns of the failures | left |
+|---|---|---|---|
+| 5.27.0 | 791 passed, 13 failed, 186 skipped | 12 pass: 8 of the 9 that needed the `kernels` package (a base dependency since 5.25, missing from the local copy) and the 4 that hit TS1650 (the PC had under 1 GB free), at 1 to 3 workers | 1 |
+| 5.25.1 | 793 passed, 9 failed, 188 skipped | 8 pass (the same 9 `kernels` failures) | 1 |
+
+The one left on both is `test_compiled_float32_program_has_no_fallback_and_is_as_close_to_float64_as_pytorch[cross_encoder]`
+(a checkpoint from the local cache): 2.37e-6 against a bar of 2.11e-6 (4 times PyTorch's 5.0e-7 plus
+1e-7). It fails the same way on the base 3574ffc8 with transformers 5.24.0 and 5.25.1 on this PC, so it
+is not from this row (recorded in DONE_05_21.md). These sweeps
+ran before Qwen4 was added; the Qwen4 tests ran on their own (below).
+
+With Qwen4 added, the tests of the families this row touches (`-k "qwen4 or ergo or kolibri or
+bailing or kimi or sarvam or glm4_moe_lite or adjudicated or planted"` over test_hf_models,
+test_hf_families, test_dsa_indexer and test_linattn): 70 passed, 10 skipped on 5.27.0; 52 passed,
+10 skipped on 5.25.1 (the Qwen4 pair is not built there). The skips need CUDA.
+
+The HF top 80 probe on 5.27 is in "Coverage 8" below.
+
+## Coverage 8: HF top 80 on transformers 5.27.0 (2026-12-08)
+
+The HF top 80 probe (`scripts/hf_top_coverage.py --top 80 --tf 5.27.0`, 64 vCPU Linux server, torch
+2.15 CPU, float64 bar 1e-10, ranking `scripts/data/hf_top_types_2026-11-29.json`). transformers 5.27.0
+was the newest release on PyPI on 2026-12-08.
+
+| top 80 types, transformers 5.27.0 | base 44ff99f3 | 1c4c2c92 |
+|---|---|---|
+| import and match in float64 | 74 | 77 |
+| share of the top 80 downloads | 99.21% | 99.67% |
+
+Three types whose models ship their own code on the Hub (`auto_map`, so transformers has no class
+for them) now have rows: the probe downloads the code and config.json of one pinned revision (no
+weights), builds the model small with random weights and probes it like the others (`REMOTE` in the
+script).
+
+| type | Hub code | what it needed | float64 error |
+|---|---|---|---|
+| internvl_chat | OpenGVLab/InternVL2-1B | image features written into the token embeddings at the image token positions (`x[mask] = values`): a chain of programs split at the mask, and the masked rows write | 6.8e-16 |
+| moondream1 | vikhyatk/moondream2 | nothing in Truestar: the probe composes its vision encoder, crop merge, projection and text decoder (the model has no single forward) | 1.0e-15 |
+| deepseek_vl_v2 | deepseek-ai/DeepSeek-OCR | its DeepSeek V2 MoE block as the Hub code writes it (a router module and a Python loop over expert counts), and contiguous top k results | 2.1e-14 |
+
+DeepSeek OCR's code imports `LlamaFlashAttention2`, which transformers 5 removed, so it cannot be
+built on 5.27.0 at all; its row runs on 4.46.3, the version its config.json declares, and the row
+says so (`REMOTE_TF`).
+
+What the importer gained:
+
+- `x[mask]` and `x[mask] = values` with a mask the input reaches, refused before with TS860, import
+  with fixed input shapes as a chain of programs split at torch's own definition
+  (`x[mask.nonzero().unbind(1)]`), where the one program import refuses it. Each stage is its
+  own program; the count is read on the host between them. When the rest of the model ties the count
+  to another size (InternVL: the number of image tokens must equal the rows of image features), the
+  stage holds the traced count and another count is refused with TS2254. Dynamic shapes stay refused.
+- `x[mask] = values` with one row of values per kept entry lowers to a masked scatter with a run
+  time check that the mask keeps that many entries (torch raises a shape mismatch otherwise).
+- DeepSeek V2's MoE block as its Hub code writes it (`DeepseekV2MoE` in a `modeling_deepseek` or
+  `modeling_deepseekv2` file of Hub code) is lowered in eval mode with one rank of experts: the
+  router as written, the per expert loop replaced by the static form. Training mode and split
+  experts stay refused with TS940.
+- `truestar.moe`'s stable top k returns contiguous results, as `torch.topk` does (a `.view` on them
+  failed).
+
+What is left, and why:
+
+- deepseek_v41: no modeling code in transformers or on the Hub in transformers form (the release
+  ships an inference script with its own kernels).
+- nemotron_parse: its Hub code builds its vision encoder from another repository's code (C RADIO v2,
+  a ViT H with fixed widths), so a small random build is not possible without that repository.
+- sam3_video: its forward takes a stateful tracking session driven by a Python loop over frames, not
+  tensors; its image model (the sam3 row) passes.
+
+Tests: tests/test_split_masks.py (the chains, the fold that stays one program, the masked rows
+write, TS2254, dynamic shapes refused, a compiled chain rerun bitwise), tests/test_moe_hub_deepseek.py,
+and a contiguity test in tests/test_moe.py. Each fails on the base and passes here.
+
 ## Image generation, detection and segmentation (2026-11-24)
 
 The models most people run for images, built from configs in code with random weights (nothing

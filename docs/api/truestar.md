@@ -773,6 +773,8 @@ truestar.models: Hugging Face decoder checkpoints built natively (docs/MODELS.md
     logits = lm(ids, mask=attention_mask)                # a padded batch
     out = lm.generate(ids, 16)                           # greedy, through the KV cache
     lm = models.from_hf(hf_model)                        # a transformers model already in memory
+    lm = models.from_gguf("model.Q4_K_M.gguf")          # a llama.cpp / Ollama file, one way (docs/IMPORT.md)
+    lm = models.from_mlx("path/to/mlx_folder")           # an mlx_lm folder, one way (docs/IMPORT.md)
 
 Families: Llama (incl. Llama 3 rope scaling), Mistral, Qwen2, Qwen3, Phi 3 (incl. LongRoPE), Gemma 2,
 Gemma 3 (text, and the text model of a multimodal folder), and the mixture of experts families

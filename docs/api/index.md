@@ -17,7 +17,7 @@ New here? Start with [GETTING_STARTED.md](../GETTING_STARTED.md), then the
 | [`truestar.data`](truestar_data.md) | deterministic data loading, sharding and resume | 23 | 23 |
 | [`truestar.rng`](truestar_rng.md) | keyed random numbers with the same bits on every backend | 12 | 12 |
 | [`truestar.compiler`](truestar_compiler.md) | the compiled executor and its verification | 16 | 16 |
-| [`truestar.models`](truestar_models.md) | Hugging Face decoder checkpoints built natively | 32 | 32 |
+| [`truestar.models`](truestar_models.md) | Hugging Face decoder checkpoints built natively | 35 | 35 |
 | [`truestar.lora`](truestar_lora.md) | LoRA and QLoRA fine tuning | 17 | 17 |
 | [`truestar.serve`](truestar_serve.md) | the LLM server and its engine | 11 | 11 |
 | [`truestar.export`](truestar_export.md) | verified export to a .tstar artifact and its runner | 11 | 11 |
@@ -36,11 +36,12 @@ New here? Start with [GETTING_STARTED.md](../GETTING_STARTED.md), then the
 | [`truestar.kernelset`](truestar_kernelset.md) | the kernel set ID of the bit deciding code and the gate of bit affecting settings | 11 | 11 |
 | [`truestar.attest`](truestar_attest.md) | signed in-toto attestations of Truestar evidence, build records, training challenges | 34 | 34 |
 | [`truestar.selftest`](truestar_selftest.md) | install time self test and the qualification kit record | 7 | 7 |
-| [`truestar.codes`](truestar_codes.md) | every TS code, its meaning and its fix | 9 | 9 |
+| [`truestar.witness`](truestar_witness.md) | the one command outsider check: published corpus, one ulp tamper, OWED status | 10 | 10 |
+| [`truestar.codes`](truestar_codes.md) | every TS code, its meaning and its fix | 12 | 12 |
 | [`truestar.recdiff`](truestar_recdiff.md) | record a run, diff it after an upgrade, splice bisection | 26 | 26 |
 | [`truestar.invariance`](truestar_invariance.md) | does a row's result depend on the rest of its batch | 18 | 18 |
 | [`truestar.portcheck`](truestar_portcheck.md) | does a second implementation compute the same model | 16 | 16 |
-| [`truestar.kernelcheck`](truestar_kernelcheck.md) | a kernel against its reference over many inputs | 21 | 21 |
+| [`truestar.kernelcheck`](truestar_kernelcheck.md) | a kernel against its reference over many inputs | 22 | 22 |
 | [`truestar.rangecheck`](truestar_rangecheck.md) | float16, bfloat16 and float8 range failures before deployment | 8 | 8 |
 | [`truestar.precplan`](truestar_precplan.md) | a precision per layer within a decision flip budget | 8 | 8 |
 | [`truestar.spikes`](truestar_spikes.md) | loss spikes: a float64 shadow of sampled steps and their replay | 8 | 8 |
@@ -56,7 +57,7 @@ New here? Start with [GETTING_STARTED.md](../GETTING_STARTED.md), then the
 | [`truestar.medpath.dicom`](truestar_medpath_dicom.md) | an integer only reader for uncompressed grayscale DICOM | 5 | 5 |
 | [`truestar.export.deploy`](truestar_export_deploy.md) | ONNX, LiteRT, Core ML, ExecuTorch, run in their runtime | 5 | 5 |
 | [`truestar.interop.safetensors`](truestar_interop_safetensors.md) | safetensors without the safetensors package | 18 | 18 |
-| [`truestar.interop.safeload`](truestar_interop_safeload.md) | weights loaded with pickle refused, float64 checked | 11 | 11 |
+| [`truestar.interop.safeload`](truestar_interop_safeload.md) | weights loaded with pickle refused, float64 checked | 12 | 12 |
 | [`truestar.parallel.devices`](truestar_parallel_devices.md) | real ranks: one process per device | 17 | 17 |
 | [`truestar.devsim`](truestar_devsim.md) | simulated device numerics | 6 | 6 |
 | [`truestar.quant.model`](truestar_quant_model.md) | quantize a model's linear layers, two verdicts per format | 10 | 10 |
@@ -77,6 +78,7 @@ New here? Start with [GETTING_STARTED.md](../GETTING_STARTED.md), then the
 | [`truestar.lpgemm`](truestar_lpgemm.md) | low precision GEMM training, every GEMM verified against float64 | 15 | 15 |
 | [`truestar.onpolicy`](truestar_onpolicy.md) | bitwise on policy RL on Truestar's own programs | 18 | 18 |
 | [`truestar.prefixcheck`](truestar_prefixcheck.md) | does a cached prefix give the bits of one full prefill | 3 | 3 |
+| [`truestar.prreceipt`](truestar_prreceipt.md) | PR receipts: record a command's verdict, verify it by rerunning | 18 | 18 |
 | [`truestar.gpuaudit`](truestar_gpuaudit.md) | GPU health audit by replay and float64 check | 6 | 6 |
 | [`truestar.webgpu`](truestar_webgpu.md) | WebGPU as a truestar check backend | 8 | 8 |
 | [`truestar.webnn`](truestar_webnn.md) | WebNN as a truestar check backend, in a headless browser | 8 | 8 |

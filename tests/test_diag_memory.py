@@ -123,7 +123,30 @@ def _train(model, tracker, steps, batch=32, d=128):
             opt.zero_grad(set_to_none=True)
 
 
+def _in_fresh_process(call: str) -> None:
+    """Run ``call`` (a function of this module) in a new Python process. The report ranks every
+    live CUDA tensor of the process, as it should, and these tests check that the model's own
+    128 KiB params make its top tensors. In a process that already ran a CUDA Inductor compile,
+    PyTorch keeps six example tensors of (1024, 128, 128) for its precompiled pattern matcher
+    (torch._inductor.pattern_matcher._PrecompiledPattern, 64 MiB float32 and 32 MiB float16
+    each, alive for the life of the process); in the GPU suite tests/test_stacks.py runs such a
+    compile earlier in the same worker, and those tensors fill the top 5. A fresh process holds
+    only what the test makes; the assertions are unchanged."""
+    import subprocess
+    import sys
+    here = os.path.dirname(os.path.abspath(__file__))
+    code = (f"import sys; sys.path.insert(0, {here!r}); import test_diag_memory as D; D.{call}; "
+            "print('FRESH OK')")
+    r = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, timeout=900)
+    if "FRESH OK" not in r.stdout:
+        raise AssertionError(f"{call} in a fresh process:\n{r.stdout[-3000:]}\n{r.stderr[-6000:]}")
+
+
 def test_forward_oom_names_the_instance_and_reraises():
+    _in_fresh_process("_forward_oom_names_the_instance_and_reraises()")
+
+
+def _forward_oom_names_the_instance_and_reraises():
     model = Net(blow_block=2, blow_at_step=4).cuda()
     out = io.StringIO()
     tracker = track_memory(model, stream=out)
@@ -235,3 +258,40 @@ def test_decorator_form_and_other_errors_pass_through():
     with pytest.raises(ValueError):
         bad(torch.randn(4, 64, device="cuda"))
     assert tracker.report is None  # only OOMs produce a report
+
+
+def test_truestar_constant_tables_are_one_entry_and_leave_room_for_the_params():
+    _in_fresh_process("_truestar_constant_tables_are_one_entry_and_leave_room_for_the_params()")
+
+
+def _truestar_constant_tables_are_one_entry_and_leave_room_for_the_params():
+    """Fail before (2026-12-09): the report ranked every live CUDA tensor of the process, so
+    Truestar's own constant tables (256 KiB each: halftable._dev_tables, one per device and table,
+    24 of them after 6 test files on the L40S) filled the top 5 and the model's 128 KiB params fell
+    out of it. Now Truestar's resident tensors (truestar._resident) are one entry ranked by their
+    total, and nothing is hidden: the entry says how many there are, their size and the total, in
+    the report text and in to_dict."""
+    from truestar import _resident
+    from truestar.diag.memory import fmt_bytes
+
+    tables = [torch.zeros(65536, dtype=torch.float32, device="cuda") for _ in range(8)]
+    for t in tables:
+        _resident.register(t)
+    model = Net(blow_block=2, blow_at_step=4).cuda()
+    out = io.StringIO()
+    tracker = track_memory(model, stream=out)
+    with pytest.raises(torch.OutOfMemoryError):
+        _train(model, tracker, steps=6)
+    rep = tracker.report
+    assert any(label.startswith("param ") for label, *_ in rep.top_tensors)
+    sizes = list(_resident.storages().values())   # these 8, and any a cache of this process holds
+    assert len(sizes) >= len(tables)
+    if len(set(sizes)) == 1:
+        want = f"Truestar constant tables: {len(sizes)} x {fmt_bytes(sizes[0])} = {fmt_bytes(sum(sizes))}"
+    else:
+        want = f"Truestar constant tables: {len(sizes)} tensors = {fmt_bytes(sum(sizes))}"
+    grouped = [e for e in rep.top_tensors if e[0].startswith("Truestar constant tables:")]
+    assert grouped == [(want, "", "", sum(sizes))]
+    assert out.getvalue().count("Truestar constant tables:") == 1 and want in out.getvalue()
+    assert [list(e) for e in rep.to_dict()["top_tensors"] if e[0] == want] == [[want, "", "", sum(sizes)]]
+    del tables

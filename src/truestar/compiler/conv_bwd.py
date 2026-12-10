@@ -57,9 +57,16 @@ ConvGradStep).
 from __future__ import annotations
 
 import os
-from typing import Optional, Tuple
+from typing import Dict, Optional, Tuple
 
 import torch
+
+
+def _lumen_ovec() -> bool:
+    """Whether the Lumen tap conv takes the staged 16 byte output stores (lumen.conv.OVEC, default True)."""
+    from ..lumen import conv as LC
+    return LC.OVEC
+
 
 try:  # Triton is optional (CPU only installs)
     import triton
@@ -105,6 +112,70 @@ def _kind(dtype: torch.dtype, tf32: bool) -> str:
     if dtype == torch.float32:
         return "tf32" if tf32 else "f32"
     return "b16"
+
+
+# Rows last (the kernels' RL): a tile whose addresses Triton cannot prove contiguous along either axis
+# (a strided gather, or a store whose row offsets wrap at an image edge) is laid out across threads by
+# a tie rule, and Triton 3.9 breaks the tie the other way from 3.6: 3.6 runs the tile's first axis
+# fastest, 3.9 its last. The kernels and tile tables here were written and tuned on 3.6, and under 3.9
+# the same tiles ran up to 4x slower: resnet18's l1 3 x 3 input gradient (bfloat16, batch 16, L40S at
+# 1500 MHz, GPU time) 0.155 ms against 0.039 under 3.6, every program dividing 64 row indices per thread
+# instead of 1 (ncu: 255 registers, 1.8x the instructions); the l4 stride 2 weight gradient 0.161
+# against 0.046. With RL those loads and stores are written turned around (the first axis last,
+# tl.trans back), so 3.9 lays them out as 3.6 did: 0.040 and 0.053 ms. Where it is set (measured per
+# kernel under 3.9, same box): the input gradient's store when it is a tie (over all images, or a
+# strided output); the per tap weight gradient's tie operands for 16 bit operands only (float32 and
+# TF32 1 x 1 stride 2 layers ran slower turned); the turned gather kernel for float32 and TF32 only
+# (resnet18's bfloat16 stem 0.179 against 0.189 turned); the gather kernel's tie operands. The column
+# pair kernel keeps its store (no gain). The same elements are loaded and stored and every dot is the
+# same, so the bits are the same (tests/test_conv_bwd_native.py runs both ways; every layer of
+# scripts/bench_conv_bwd.py gave one digest per mode on 3.6 and 3.9, either way). None: by the Triton
+# version (3.9 on); TRUESTAR_CONV_ROWS_LAST=0/1 forces it. Read when a plan is built, not in the
+# per call key (an environment read there cost about 0.7 us a call): the bits are the same either
+# way, so a plan built before a change is still exact (_PLANS.clear() rebuilds with the new form).
+ROWS_LAST: Optional[bool] = None
+
+
+def rows_last() -> bool:
+    """True when the conv gradient kernels write their tie broken loads and stores turned around
+    (ROWS_LAST): Triton 3.9 and later, where the layout tie rule runs a tile's last axis fastest."""
+    env = os.environ.get("TRUESTAR_CONV_ROWS_LAST")
+    if env is not None and env.strip() != "":
+        return env.strip() != "0"
+    if ROWS_LAST is not None:
+        return bool(ROWS_LAST)
+    return _triton_at_least(3, 9)
+
+
+def _rl(a_tie: bool, b_tie: bool) -> int:
+    """The RL constexpr of a weight gradient kernel: bit 1 turns its A tile around, bit 2 its B tile,
+    each only where that tile is a tie (no address provably contiguous along either axis: Triton
+    specializes a stride of 1, so a unit stride axis is never a tie) and rows_last() is on. A tile
+    that is not a tie keeps its form: turned around it measured slower under 3.9 (resnet18's channels
+    last 3 x 3 weight gradients, bfloat16: 0.079 against 0.061 ms at l1)."""
+    if not rows_last():
+        return 0
+    return (1 if a_tie else 0) | (2 if b_tie else 0)
+
+
+_TRITON_AT_LEAST: Dict[Tuple[str, int, int], bool] = {}
+
+
+def _triton_at_least(major: int, minor: int) -> bool:
+    """Triton's version is at least major.minor; parsed once per version string, since every conv
+    gradient call reads it in its plan key (parsing it there cost about 1 us a call)."""
+    if triton is None:
+        return False
+    key = (getattr(triton, "__version__", ""), major, minor)
+    hit = _TRITON_AT_LEAST.get(key)
+    if hit is None:
+        try:
+            parts = key[0].split("+")[0].split(".")
+            hit = (int(parts[0]), int(parts[1])) >= (major, minor)
+        except (ValueError, IndexError):
+            hit = False
+        _TRITON_AT_LEAST[key] = hit
+    return hit
 
 
 # Per layer tiles: (dtype class, pass) -> {layer key: tiles}. A layer key is the shape of one image's
@@ -249,6 +320,35 @@ FWD_DGRAD_RESIDUE: set = set()
 # config of FWD_DGRAD_TILES is faster (0.156 against 0.167 ms)
 
 
+# Entries of FWD_DGRAD_TILES that a Triton release (major, minor) and later replace. Triton 3.9 compiles
+# the ACROSS forward input gradient (a per row image index) to 255 registers with spills: resnet18's
+# across entries ran 1.1 to 4x slower than on Triton 3.6 (l1_3x3 277.7 against 68.2 us), so on 3.9 those
+# layers take the best entry without ACROSS. L40S at 1500 MHz, batch 32, GPU time of a CUDA graph of 20
+# calls (2026-12-09, Triton 3.9.0), the best of 36 tiles x every flag, each bitwise equal to the entry;
+# the comment holds the 3.9 time and the 3.9 time of the FWD_DGRAD_TILES entry. Speed only, as the table.
+FWD_DGRAD_TILES_TRITON = {
+    (3, 9): {
+        "b16": {
+            (64, 64, 3, 3, 1, 56, 56): (64, 64, 64, 4, 4, False, False, True),     # l1_3x3 101.5 us (277.7)
+            (128, 128, 3, 3, 1, 28, 28): (64, 128, 64, 4, 3, False, False, True),  # l2_3x3 89.6 us (196.5)
+            (128, 256, 3, 3, 2, 28, 28): (64, 128, 32, 4, 3, True, False, True),   # l3_3x3s2 50.7 us (141.6)
+            (256, 256, 3, 3, 1, 14, 14): (128, 64, 32, 4, 3, False, False, True),  # l3_3x3 66.8 us (118.2)
+            (256, 512, 3, 3, 2, 14, 14): (64, 64, 64, 4, 3, True, False, True),    # l4_3x3s2 48.9 us (78.2)
+            (512, 512, 3, 3, 1, 7, 7): (64, 64, 64, 4, 3, False, False, True),     # l4_3x3 71.1 us (89.0)
+        },
+    },
+}
+
+
+def _triton_release():
+    """(major, minor) of the imported Triton, or None."""
+    try:
+        parts = triton.__version__.split(".")
+        return int(parts[0]), int(parts[1])
+    except Exception:  # noqa: BLE001  no Triton, or a version string without two numbers
+        return None
+
+
 def _default_pair(elem_size: int, KW: int, sw: int) -> bool:
     return sw == 2 and (elem_size == 2 or KW == 1)
 
@@ -258,6 +358,11 @@ def fwd_dgrad_config(dtype: torch.dtype, tf32: bool, key, KW: int, sw: int):
     layer key (C, O, KH, KW, stride, H, W): shapes and dtype only, never the batch."""
     kind = _kind(dtype, tf32)
     t = FWD_DGRAD_TILES.get(kind, {}).get(tuple(key)) if key is not None else None
+    rel = _triton_release()
+    if key is not None and rel is not None:
+        for since in sorted(FWD_DGRAD_TILES_TRITON):
+            if rel >= since:
+                t = FWD_DGRAD_TILES_TRITON[since].get(kind, {}).get(tuple(key), t)
     if t is None:
         base = _layer_tile(kind, "dgrad", key)
         t = tuple(base) + (_default_pair(dtype.itemsize, KW, sw), False, False)
@@ -533,7 +638,7 @@ if triton is not None:
     def _wgrad_kernel(X, GT, Pt, C, H, W, O, OW, P, KTOT, CHUNK, S0, KW, KKW, CKK,
                       sxn, sxc, sxh, sxw, sh, sw, ph, pw, dh, dw, sgn, sgo, sgh, sgw,
                       BM: tl.constexpr, BN: tl.constexpr, BK: tl.constexpr, PREC: tl.constexpr,
-                      BIG: tl.constexpr):
+                      BIG: tl.constexpr, RL: tl.constexpr = 0):
         """acc[(c, u, v), o] over k = n P + p in chunk S0 + s (partial slot s): x read in place
         (A, gathered), the cotangent GT through its strides (B: the channels last copy, contiguous
         along o, or g in place where wgrad_gather_g_in_place says so)."""
@@ -563,13 +668,25 @@ if triton is not None:
             p = kk % P
             i = p // OW
             j = p % OW
-            hi = i[None, :] * sh + hoff[:, None]
-            wi = j[None, :] * sw + woff[:, None]
-            am = mm[:, None] & mk[None, :] & (hi >= 0) & (hi < H) & (wi >= 0) & (wi < W)
-            a = tl.load(X + xm[:, None] + (nimg * sxn + i * (sh * sxh) + j * (sw * sxw))[None, :],
-                        mask=am, other=0.0)
-            b = tl.load(GT + (nimg * sgn + i * sgh + j * sgw)[:, None] + rn[None, :] * sgo,
-                        mask=mk[:, None] & mn[None, :], other=0.0)
+            # RL (rows_last bits: 1 A, 2 B): that tile loaded turned around and turned back (the same elements)
+            if RL & 1:
+                hi = i[:, None] * sh + hoff[None, :]
+                wi = j[:, None] * sw + woff[None, :]
+                am = mm[None, :] & mk[:, None] & (hi >= 0) & (hi < H) & (wi >= 0) & (wi < W)
+                a = tl.trans(tl.load(X + xm[None, :] + (nimg * sxn + i * (sh * sxh) + j * (sw * sxw))[:, None],
+                                     mask=am, other=0.0))
+            else:
+                hi = i[None, :] * sh + hoff[:, None]
+                wi = j[None, :] * sw + woff[:, None]
+                am = mm[:, None] & mk[None, :] & (hi >= 0) & (hi < H) & (wi >= 0) & (wi < W)
+                a = tl.load(X + xm[:, None] + (nimg * sxn + i * (sh * sxh) + j * (sw * sxw))[None, :],
+                            mask=am, other=0.0)
+            if RL & 2:
+                b = tl.trans(tl.load(GT + (nimg * sgn + i * sgh + j * sgw)[None, :] + rn[:, None] * sgo,
+                                     mask=mk[None, :] & mn[:, None], other=0.0))
+            else:
+                b = tl.load(GT + (nimg * sgn + i * sgh + j * sgw)[:, None] + rn[None, :] * sgo,
+                            mask=mk[:, None] & mn[None, :], other=0.0)
             acc += tl.dot(a, b, input_precision=PREC)
         out = Pt + s * (O * CKK) + rn[None, :] * CKK + rm[:, None]
         tl.store(out, acc.to(Pt.dtype.element_ty), mask=mm[:, None] & mn[None, :])
@@ -578,7 +695,7 @@ if triton is not None:
     def _wgrad_cl_chunk(X, G, C, H, W, O, OW, P, KTOT, CHUNK, q0, hoff, woff, ro, rc, mo, mc,
                         sh, sw, sxn, sxc, sxh, sxw, sgn, sgo, sgh, sgw,
                         BO: tl.constexpr, BC: tl.constexpr, BK: tl.constexpr, PREC: tl.constexpr,
-                        BIG: tl.constexpr, IMG: tl.constexpr, FLAT_G: tl.constexpr):
+                        BIG: tl.constexpr, IMG: tl.constexpr, FLAT_G: tl.constexpr, RL: tl.constexpr):
         """The float32 sum of chunk q0 of _wgrad_cl_kernel's tile (o rows ro, c columns rc, one tap)."""
         acc = tl.zeros((BO, BC), dtype=tl.float32)
         if IMG:
@@ -601,8 +718,18 @@ if triton is not None:
                 else:
                     grow = nimg * sgn + i * sgh + j * sgw
                 xrow = nimg * sxn + hi * sxh + wi * sxw
-                a = tl.load(G + grow[None, :] + ro[:, None] * sgo, mask=mo[:, None] & mk[None, :], other=0.0)
-                b = tl.load(X + xrow[:, None] + rc[None, :] * sxc, mask=ok[:, None] & mc[None, :], other=0.0)
+                # RL (rows_last bits: 1 A, 2 B): that tile loaded turned around and turned back (the same
+                # elements); written here, not in a helper: a called jit function's inlining debug info
+                # changed ptxas's register allocation of this kernel (167 registers against 128 and a
+                # spill, 12% slower on float32 1 x 1 stride 2 layers with RL 0)
+                if RL & 1:
+                    a = tl.trans(tl.load(G + grow[:, None] + ro[None, :] * sgo, mask=mo[None, :] & mk[:, None], other=0.0))
+                else:
+                    a = tl.load(G + grow[None, :] + ro[:, None] * sgo, mask=mo[:, None] & mk[None, :], other=0.0)
+                if RL & 2:
+                    b = tl.trans(tl.load(X + xrow[None, :] + rc[:, None] * sxc, mask=ok[None, :] & mc[:, None], other=0.0))
+                else:
+                    b = tl.load(X + xrow[:, None] + rc[None, :] * sxc, mask=ok[:, None] & mc[None, :], other=0.0)
                 acc += tl.dot(a, b, input_precision=PREC)
         else:
             k0 = q0 * CHUNK
@@ -621,8 +748,14 @@ if triton is not None:
                     nimg = nimg.to(tl.int64)
                 grow = nimg * sgn + i * sgh + j * sgw
                 xrow = nimg * sxn + hi * sxh + wi * sxw
-                a = tl.load(G + grow[None, :] + ro[:, None] * sgo, mask=mo[:, None] & mk[None, :], other=0.0)
-                b = tl.load(X + xrow[:, None] + rc[None, :] * sxc, mask=ok[:, None] & mc[None, :], other=0.0)
+                if RL & 1:
+                    a = tl.trans(tl.load(G + grow[:, None] + ro[None, :] * sgo, mask=mo[None, :] & mk[:, None], other=0.0))
+                else:
+                    a = tl.load(G + grow[None, :] + ro[:, None] * sgo, mask=mo[:, None] & mk[None, :], other=0.0)
+                if RL & 2:
+                    b = tl.trans(tl.load(X + xrow[None, :] + rc[:, None] * sxc, mask=ok[None, :] & mc[:, None], other=0.0))
+                else:
+                    b = tl.load(X + xrow[:, None] + rc[None, :] * sxc, mask=ok[:, None] & mc[None, :], other=0.0)
                 acc += tl.dot(a, b, input_precision=PREC)
         return acc
 
@@ -631,7 +764,7 @@ if triton is not None:
                          sh, sw, ph, pw, dh, dw, sxn, sxc, sxh, sxw, sgn, sgo, sgh, sgw, NSER,
                          BO: tl.constexpr, BC: tl.constexpr, BK: tl.constexpr, PREC: tl.constexpr,
                          BIG: tl.constexpr, IMG: tl.constexpr = False, FLAT_G: tl.constexpr = False,
-                         SER: tl.constexpr = False):
+                         SER: tl.constexpr = False, RL: tl.constexpr = 0):
         """One tap (u, v) of the weight gradient as a plain product: acc[o, c] over k = n P + p in
         chunk S0 + s (partial slot s) of g[n, o, p] * x[n, c, h, w] with (h, w) the pixel tap (u, v)
         of output pixel p reads. Both operands are read in place through their strides (NCHW, or
@@ -662,14 +795,14 @@ if triton is not None:
         woff = (t % KW) * dw - pw
         if SER:
             acc = _wgrad_cl_chunk(X, G, C, H, W, O, OW, P, KTOT, CHUNK, S0, hoff, woff, ro, rc, mo, mc,
-                                  sh, sw, sxn, sxc, sxh, sxw, sgn, sgo, sgh, sgw, BO, BC, BK, PREC, BIG, IMG, FLAT_G)
+                                  sh, sw, sxn, sxc, sxh, sxw, sgn, sgo, sgh, sgw, BO, BC, BK, PREC, BIG, IMG, FLAT_G, RL)
             for q in range(1, NSER):
                 acc += _wgrad_cl_chunk(X, G, C, H, W, O, OW, P, KTOT, CHUNK, S0 + q, hoff, woff, ro, rc, mo, mc,
                                        sh, sw, sxn, sxc, sxh, sxw, sgn, sgo, sgh, sgw, BO, BC, BK, PREC, BIG, IMG,
-                                       FLAT_G)
+                                       FLAT_G, RL)
         else:
             acc = _wgrad_cl_chunk(X, G, C, H, W, O, OW, P, KTOT, CHUNK, S0 + s, hoff, woff, ro, rc, mo, mc,
-                                  sh, sw, sxn, sxc, sxh, sxw, sgn, sgo, sgh, sgw, BO, BC, BK, PREC, BIG, IMG, FLAT_G)
+                                  sh, sw, sxn, sxc, sxh, sxw, sgn, sgo, sgh, sgw, BO, BC, BK, PREC, BIG, IMG, FLAT_G, RL)
         # tap major [KKW, O, C] (contiguous along c): the [O, C, KH, KW] order would scatter the
         # stores KKW apart (bfloat16 l4_3x3: 78 us against 31, the stores serialize the program's end)
         out = Pt + s * (O * CKK) + t * (O * C) + ro[:, None] * C + rc[None, :]
@@ -679,7 +812,7 @@ if triton is not None:
     def _wgrad_gt_kernel(X, G, Pt, C, H, W, O, OW, P, NTOT, MIMG, S0, KW, KKW, CKK,
                          sxn, sxc, sxh, sxw, sh, sw, ph, pw, dh, dw, sgn, sgo, sgh, sgw,
                          BO: tl.constexpr, BM: tl.constexpr, BK: tl.constexpr, PREC: tl.constexpr,
-                         BIG: tl.constexpr, FLAT_G: tl.constexpr):
+                         BIG: tl.constexpr, FLAT_G: tl.constexpr, RL: tl.constexpr = 0):
         """The gather weight gradient turned around: acc[o, (c, u, v)] over the k = n P + p of chunk
         S0 + s (MIMG whole images, partial slot s) with the cotangent as A, read in place (FLAT_G:
         NCHW with contiguous pixels, so its loads are contiguous along k) and x gathered as B. The
@@ -712,15 +845,30 @@ if triton is not None:
             mk = p < P
             i = p // OW
             j = p - i * OW
-            hi = i[:, None] * sh + hoff[None, :]
-            wi = j[:, None] * sw + woff[None, :]
-            bm = mk[:, None] & mm[None, :] & (hi >= 0) & (hi < H) & (wi >= 0) & (wi < W)
+            # RL (rows_last bits: 1 A, 2 B): that tile loaded turned around and turned back (the same
+            # elements). RL 0 keeps the statement order of the kernel before RL (the same schedule).
+            if RL & 2:
+                hi = i[None, :] * sh + hoff[:, None]
+                wi = j[None, :] * sw + woff[:, None]
+                bm = mk[None, :] & mm[:, None] & (hi >= 0) & (hi < H) & (wi >= 0) & (wi < W)
+            else:
+                hi = i[:, None] * sh + hoff[None, :]
+                wi = j[:, None] * sw + woff[None, :]
+                bm = mk[:, None] & mm[None, :] & (hi >= 0) & (hi < H) & (wi >= 0) & (wi < W)
             if FLAT_G:
                 gk = p
             else:
                 gk = i * sgh + j * sgw
-            a = tl.load(G + nimg * sgn + ro[:, None] * sgo + gk[None, :], mask=mo[:, None] & mk[None, :], other=0.0)
-            b = tl.load(X + nimg * sxn + xm[None, :] + (i * (sh * sxh) + j * (sw * sxw))[:, None], mask=bm, other=0.0)
+            if RL & 1:
+                a = tl.trans(tl.load(G + nimg * sgn + ro[None, :] * sgo + gk[:, None], mask=mo[None, :] & mk[:, None],
+                                     other=0.0))
+            else:
+                a = tl.load(G + nimg * sgn + ro[:, None] * sgo + gk[None, :], mask=mo[:, None] & mk[None, :], other=0.0)
+            if RL & 2:
+                b = tl.trans(tl.load(X + nimg * sxn + xm[:, None] + (i * (sh * sxh) + j * (sw * sxw))[None, :],
+                                     mask=bm, other=0.0))
+            else:
+                b = tl.load(X + nimg * sxn + xm[None, :] + (i * (sh * sxh) + j * (sw * sxw))[:, None], mask=bm, other=0.0)
             acc += tl.dot(a, b, input_precision=PREC)
         out = Pt + s * (O * CKK) + ro[:, None] * CKK + rm[None, :]
         tl.store(out, acc.to(Pt.dtype.element_ty), mask=mo[:, None] & mm[None, :])
@@ -1081,7 +1229,7 @@ if triton is not None:
                           sh, sw, ph, pw, H2, W2,
                           BM: tl.constexpr, BN: tl.constexpr, BK: tl.constexpr, PREC: tl.constexpr,
                           BIG: tl.constexpr, FLAT_G: tl.constexpr, FLAT_X: tl.constexpr,
-                          ACROSS: tl.constexpr, EVEN_O: tl.constexpr):
+                          ACROSS: tl.constexpr, EVEN_O: tl.constexpr, RL: tl.constexpr = False):
         """The input gradient as a forward convolution over the flipped weight, one residue class
         (program_id 2) per program, with one flat K loop (_flat_taps_sum). Pixels, images and stores
         as in _dgrad_kernel."""
@@ -1118,8 +1266,12 @@ if triton is not None:
             xoff = q
         else:
             xoff = h * sdh + w * sdw
-        tl.store(DX + (n * sdn + xoff)[:, None] + rn[None, :] * sdc, acc.to(DX.dtype.element_ty),
-                 mask=mm[:, None] & mn[None, :])
+        if RL:
+            tl.store(DX + (n * sdn + xoff)[None, :] + rn[:, None] * sdc, tl.trans(acc).to(DX.dtype.element_ty),
+                     mask=mm[None, :] & mn[:, None])
+        else:
+            tl.store(DX + (n * sdn + xoff)[:, None] + rn[None, :] * sdc, acc.to(DX.dtype.element_ty),
+                     mask=mm[:, None] & mn[None, :])
 
     @triton.jit
     def _dgrad_fwd_pair_kernel(G, Wt, DX, C, H, W, O, OH, OW, KH, KW,
@@ -1240,16 +1392,21 @@ class _Run:
         k = self.bins.get(al)
         if k is not None and ctx[2]:
             g = self.grid3
-            if k[1] is not None:     # no scratch: the launcher's C launch itself
+            d = k[1]
+            if d is not None:     # no scratch: the launcher's C launch itself, in the lean launch's form
+                d[0](g[0], g[1], g[2], ctx[1], k[0].function, d[1], d[2], k[0].packed_metadata, None, None, None,
+                     None, None, d[3], d[4], (*vals, *self.tail))
+                return
+            o = k[2]
+            if o is not None:     # no scratch, a Triton before 3.7: its C launch takes the arguments spread
                 try:
-                    k[1](g[0], g[1], g[2], ctx[1], k[0].function, k[2], k[3], None, None, k[0].packed_metadata,
+                    o[0](g[0], g[1], g[2], ctx[1], k[0].function, o[1], o[2], None, None, k[0].packed_metadata,
                          None, None, None, *vals, *self.tail)
                     return
                 except TypeError:
-                    # another Triton's C launch (3.9 takes 16 parameters, the arguments as one
-                    # tuple): it refused the call before launching; keep Triton's own launcher
-                    # for this binary from now on (the same kernel, the same bits)
-                    k = self.bins[al] = (k[0], None, None, None)
+                    # a C launch of another form refused the call before launching: Triton's own
+                    # launcher for this binary from now on (the same kernel, the same bits)
+                    k = self.bins[al] = (k[0], None, None)
             k[0].run(g[0], g[1], g[2], ctx[1], k[0].function, k[0].packed_metadata, None, None, None,
                      *vals, *self.tail)
             return
@@ -1258,10 +1415,19 @@ class _Run:
             vals[i] = v.tensor() if isinstance(v, _Ptr) else v
         k = self.fn[self.grid](*vals, **self.meta)
         if self.tail is not None and k is not None and getattr(k, "function", None) is not None:
+            # the C launch of a binary without scratch on a Triton whose launcher was read for it
+            # (kernel/compiler._direct_launch, the lean launch's rule and call form: 3.7.1 to 3.9.0);
+            # on another Triton the spread form this module took before, which the C launch of 3.7
+            # and later refuses (every repeat launch then went through the launcher's call). Else
+            # Triton's launcher. Each issues the same binary with the same arguments: the same bits.
+            from ..kernel.compiler import _direct_launch
+            d = _direct_launch(k)
             r = k.run
-            direct = (getattr(r, "launch", None) is not None and not getattr(r, "global_scratch_size", 1)
-                      and not getattr(r, "profile_scratch_size", 1))
-            self.bins[al] = ((k, r.launch, r.launch_cooperative_grid, r.launch_pdl) if direct else (k, None, None, None))
+            old = None
+            if (d is None and getattr(r, "launch", None) is not None and not getattr(r, "global_scratch_size", 1)
+                    and not getattr(r, "profile_scratch_size", 1) and not getattr(r, "gsan_enabled", False)):
+                old = (r.launch, r.launch_cooperative_grid, r.launch_pdl)
+            self.bins[al] = (k, d, old)
 
 
 class _Ptr:
@@ -1636,6 +1802,7 @@ def _wgrad_build(x, g, ks, st, pd, dl, tf32, tiles, chunk_images, cl_tiles) -> _
                                   (xsrc, gsrc, part, C, H, W, O, OW, P, N if img else N * P, chunk // P if img else chunk,
                                    s0, KW, KH * KW, CKK, sh, sw, ph, pw, dh, dw, *xs, *gs, NSER),
                                   dict(BO=BO, BC=BC, BK=BKC, PREC=prec, BIG=big, IMG=img, SER=ser,
+                                       RL=_rl(gs[1] != 1 and not (img and gs[3] == 1 and gs[2] == OW), xs[1] != 1) if x.element_size() == 2 else 0,
                                        FLAT_G=img and gs[3] == 1 and gs[2] == OW, num_warps=nwc, num_stages=nsc,
                                        enable_fp_fusion=False)))
         elif tcfg is not None:
@@ -1644,12 +1811,13 @@ def _wgrad_build(x, g, ks, st, pd, dl, tf32, tiles, chunk_images, cl_tiles) -> _
                                   ("a", "gt", part, C, H, W, O, OW, P, N, chunk // P, s0, KW, KH * KW, CKK,
                                    *x.stride(), sh, sw, ph, pw, dh, dw, *gs),
                                   dict(BO=BOt, BM=BMt, BK=BKt, PREC=prec, BIG=big, FLAT_G=gs[3] == 1 and gs[2] == OW,
+                                       RL=_rl(gs[1] != 1 and not (gs[3] == 1 and gs[2] == OW), True) if x.element_size() == 4 else 0,
                                        num_warps=nwt, num_stages=nst, enable_fp_fusion=False)))
         else:
             plan.runs.append(_Run(_wgrad_kernel, (_cdiv(CKK, BM) * _cdiv(O, BN), n),
                                   ("a", "gt", part, C, H, W, O, OW, P, N * P, chunk, s0, KW, KH * KW, CKK,
                                    *x.stride(), sh, sw, ph, pw, dh, dw, *gs),
-                                  dict(BM=BM, BN=BN, BK=BK, PREC=prec, BIG=big, num_warps=nw, num_stages=ns,
+                                  dict(BM=BM, BN=BN, BK=BK, PREC=prec, BIG=big, RL=_rl(True, gs[1] != 1), num_warps=nw, num_stages=ns,
                                        enable_fp_fusion=False)))
         if direct:
             continue
@@ -1854,7 +2022,7 @@ def _lumen_dgrad_build(g, w, hw, st, pd) -> Optional[_Plan]:
         grid = _cdiv(N * H2 * W2, cfg.BM) * _cdiv(C, cfg.BN)
         # one residue (stride 1): the output's pixels are contiguous, 16 byte stores of 8 of them
         ovec = (sh == 1 and sw == 1 and (H * W) % 8 == 0 and cfg.BN * (cfg.BM + 8) * 2 <= cfg.smem_bytes()
-                and os.environ.get("TRUESTAR_LUMEN_CONV_OVEC", "1") != "0")
+                and _lumen_ovec())
         run = None
         # compiled now: a schedule ptxas refuses (a spill) takes the next one, and when none
         # compiles the Triton plan runs (every schedule gives the same bits)
@@ -1952,7 +2120,8 @@ def _dgrad_build(g, w, hw, st, pd, tf32, tiles, across, pair, impl) -> _Plan:
             grid = (_cdiv(N * H2 * W2, BM) if across else N * _cdiv(H2 * W2, BM), _cdiv(C, BN), sh * sw)
             plan.runs.append(_Run(_dgrad_fwd_kernel, grid,
                                   (gsrc, wsrc, "out", N, C, H, W, O, OH, OW, KH, KW, *gs, *ds, sh, sw, ph, pw, H2, W2),
-                                  dict(common, FLAT_G=flat_g, FLAT_X=flat_x, ACROSS=across, **even, **tail)))
+                                  dict(common, FLAT_G=flat_g, FLAT_X=flat_x, ACROSS=across,
+                                       RL=rows_last() and not (flat_x and not across), **even, **tail)))
         return plan
     if pair:
         plan.runs.append(_Run(_dgrad_pair_kernel, (N * _cdiv(H2 * W2, BM), _cdiv(C, BN), sh),

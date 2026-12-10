@@ -736,6 +736,83 @@ scripts/bench_heldout.py --run results/heldout_runs/items.json --out-dir results
 * the baselines on the train mode tasks (their columns are the recorded eval mode ones);
 * the ratio of level 1 r1 task 33 at the task's size (measured at 8 x 64 x 32 x 32).
 
+### 0.5: more value families, exact integers, a precision backdoor (row 05-37)
+
+New value families of the first floating input (`kernelcheck._more_families`, DUET-195), each
+added because a wrong kernel of the self set (`truestar.kernelcases`) passes every earlier family
+and is refused on it:
+
+| family | inputs | planted wrong kernel it refuses |
+|---|---|---|
+| all negative | -\|x\| | `rowmax_from_zero_fp32`: running maximum started at 0 |
+| spikes | 1 element in 61 times 64 | `softmax_first_block_max_fp32`: max of the first 64 only (heavy tails and tile skew refuse it too) |
+| heavy tails | x^3 / rms^2 | same |
+| tiny values | max \|x\| = 1e-30 (not for float16, whose range ends near 6e-8) | `gelu_drop_tiny_fp32`: elements under 1e-30 written as 0 (the sweep's live false pass) |
+| subnormal values | max \|x\| = the dtype's smallest normal / 4 | `silu_flush_subnormal_fp32`: subnormal inputs flushed to zero |
+| tile skew | every other 64 element tile of the last dim times 1024 | `softmax_first_block_max_fp32` |
+
+On the subnormal family a correct kernel can miss the derived bound: once an intermediate is subnormal
+its spacing is absolute (2^-149 in float32), and a later gain (layer norm's 1 / sqrt(eps), about 316)
+carries that into the result as hundreds of ulp (a float32 layer norm: 85 of 1280 elements, 7.7x the
+bound). So on that family alone, an output whose float64 result stays under 2^24 smallest normals, is
+finite and has the right shape is ok with a note when its largest error is at most 2^-12 of its largest
+float64 value (the layer norm: 6.7e-7). A flush to zero is 100% off and still refused.
+
+On the tiny and subnormal families, when the reference itself run in the task's own dtype misses
+the float64 result too (held to the same rescue on the subnormal family), the variant is skipped, not
+failed: it asks for range the task does not have. A float32 vector norm squares 1e-30 to under 1e-60
+and returns 0, the reference included.
+
+**Exact integers (TS211, DUET-202).** Every floating input is scaled to its largest size and
+rounded to an integer in [-4, 4]. Sums and products of such values are exact in float32 below 2^24,
+so when the reference run in the task's own dtype returns the float64 result to the bit at every
+element, the task is exact on these inputs and every correct kernel is too: the candidate must match
+float64 bit for bit, else TS211 (divergent). When the reference in its dtype is not exact (a
+softmax, a mean over a length that is not a power of two, a module whose weights are not integers),
+the variant is judged by the derived bound alone. `mm_scale_2e-22_fp32` (a constant off by 2^-22, far
+under the bound of a 1000 term sum) passes every other variant with the exact arithmetic check off
+and is refused here. Not a cross chip probe yet: the same inputs are a natural one, not wired into
+`truestar fingerprint`.
+
+**Two process repeat (TS203, DUET-417).** `truestar kernel ref.py cand.py` runs the candidate once more
+in a new Python process on the example inputs (saved to a file and loaded there) and compares the
+outputs bit for bit with the first process's (`kernelcheck.process_repeat`; `--no-process-repeat` skips
+it, and `--repeats` below 2 too). A candidate whose bits depend on the process, such as one that reads
+an autotune choice the first process wrote, a hash seeded per process or a choice made at import,
+agrees with itself inside one process and passed the in process repeat; it is now TS203, suspect.
+The Python API (`check_kernel`) takes callables, not files, so it has no second process; call
+`process_repeat` with the two file paths. `truestar fingerprint` does not run it yet.
+
+**Precision backdoor (DUET-158).** `mm_backdoor_shape_fp32` is exact float32 at the example's shape
+and float16 operands at any other; the shape variants refuse it (TS200).
+
+Measured on the CPU self set (`scripts/bench_kernel_check.py --draws 2`, a 64 vCPU Linux machine, 2026-12-08; the
+numbers verdict, lean off): before (3574ffc8, 49 kernels) false fail 0 of 46 correct runs, false
+pass 4 of 52 wrong runs (7.7%: `mm_scale_1e-3_fp16` and `mm_last_row_tile_scale_bf16`, which only the
+lean and exact arithmetic checks caught); after (89aaa294, 56 kernels) false fail 0 of 48, false pass
+0 of 64. The exact integers family refuses those two on the numbers too (TS211). Median seconds per
+kernel 1.36 before, 1.61 after (max 36.0 and 52.8). The held out sets (CUDA sources) were not rerun
+with the new families: that run is owed on a GPU.
+
+### 0.5: the worst case bound of a float32 elementwise output (row 05-39)
+
+This is the float64 check of a compiled kernel's first call (`CompiledKernel.check`), not `truestar
+kernel`. A float32 output with no reduction was judged by the fixed tolerance and, above 4 u per node
+(`elementwise_screen`), by the derived run's lambda sigma bound. At an element of large size both allow
+several ulps: an SGD momentum update `p - 0.01 (0.9 v + 0.1 g)` with an error of 10x its largest
+measured rounding planted at one element passed at 24 to 32 of 70 elements (4 shapes, the largest
+outputs and random ones, both signs).
+
+Now, on the Triton backend (IEEE add, sub, mul, `div_rn`, `sqrt_rn`), such an output is also held to the
+worst case error of its own float32 arithmetic, `verify.term_error_expr` (the model the computed sums
+already use): every rounding carried through to the output, no independence assumed, transcendental
+functions at 4 ulps, a subnormal flush per op. No rescue lifts it. The same 10x plants: refused at every
+element (`tests/test_v05_bar.py`, `tests/test_wgrad_update.py`). Left out: outputs that use an index, a
+size or an integer buffer as a number (exact in the model, rounded in float32 above 2^24), outputs
+with a 16 bit read or a selection on a rounded value (not modelled), and the NumPy and Metal backends.
+The contraction half of the same kernel (`sum_bound_chunks`) already refused a 10x plant at every
+element sampled (0 of 70 per shape at K 64 to 4096).
+
 ## Exact arithmetic equivalence (TS1570 to TS1572, `truestar.symeq`)
 
 No tolerance catches a fault smaller than the rounding a correct kernel is allowed:

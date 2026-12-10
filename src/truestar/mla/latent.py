@@ -59,24 +59,34 @@ def reference(q_nope, q_rope, cc, rc, lat, kr, pos, w_uk, w_uv, scale: float) ->
 
 
 def composite(q_nope, q_rope, cc, rc, lat, kr, pos, w_uk, w_uv, scale: float) -> torch.Tensor:
-    """The same math with torch ops in the inputs' dtype (the CPU library step)."""
-    return _math(q_nope, q_rope, cc, rc, lat, kr, pos, w_uk, w_uv, scale)
+    """The same math with torch ops in the inputs' dtype (the CPU library step), its products on the
+    CPU in compiler/cpu_matmul.matmul (the CPU executor's fixed order GEMM: torch's MKL products
+    followed its thread count at one batch row and one head, tests/test_cpu_thread_bits.py)."""
+    from ..compiler.cpu_matmul import matmul_for
+    return _math(q_nope, q_rope, cc, rc, lat, kr, pos, w_uk, w_uv, scale, mm=matmul_for(q_nope))
 
 
-def _math(q_nope, q_rope, cc, rc, lat, kr, pos, w_uk, w_uv, scale):
+def _math(q_nope, q_rope, cc, rc, lat, kr, pos, w_uk, w_uv, scale, mm=None):
+    """mm: the matrix product (None: torch's einsum and matmul, the reference's)."""
     B, H, T, dn, S, r, dr, dv = _check(q_nope, q_rope, cc, rc, lat, kr, pos, w_uk, w_uv)
     n = max(0, min(int(pos.reshape(-1)[0]), S))
     k = torch.cat([cc[:, :n], lat], dim=1)                       # [B, n + T, r]
     kq = torch.cat([rc[:, :n], kr], dim=1)                       # [B, n + T, dr]
-    q_lat = torch.einsum("bhtd,hdr->bhtr", q_nope, w_uk)
-    s = (q_lat @ k[:, None].transpose(-1, -2) + q_rope @ kq[:, None].transpose(-1, -2)) * scale
+    if mm is None:
+        q_lat = torch.einsum("bhtd,hdr->bhtr", q_nope, w_uk)
+        s = (q_lat @ k[:, None].transpose(-1, -2) + q_rope @ kq[:, None].transpose(-1, -2)) * scale
+    else:
+        q_lat = mm(q_nope, w_uk)
+        s = (mm(q_lat, k[:, None].transpose(-1, -2)) + mm(q_rope, kq[:, None].transpose(-1, -2))) * scale
     t = torch.arange(T, device=q_nope.device)
     j = torch.arange(n + T, device=q_nope.device)
     keep = (j[None, :] < n) | ((j[None, :] - n) <= t[:, None])   # [T, n + T]
     s = s.masked_fill(~keep, float("-inf"))
     w = torch.softmax(s, dim=-1)
-    o = w @ k[:, None]                                           # [B, H, T, r]
-    return torch.einsum("bhtr,hvr->bhtv", o, w_uv)
+    if mm is None:
+        o = w @ k[:, None]                                       # [B, H, T, r]
+        return torch.einsum("bhtr,hvr->bhtv", o, w_uv)
+    return mm(mm(w, k[:, None]), w_uv.transpose(-1, -2))
 
 
 # ----------------------------------------------------------------------------- kernel

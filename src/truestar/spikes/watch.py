@@ -14,12 +14,19 @@ live low precision inputs). Steps in between cost nothing extra but one batch sa
 
 The step itself is fixed so a replay can reproduce it: forward in the model's dtype, the spec's
 loss on float32 outputs, backward, optional clipping by the global norm, optimizer step.
+
+Checkpoints and batches are written as safetensors (``ckpt_N.safetensors``, ``batches/N.safetensors``,
+through ``truestar.interop.safeload.save_structured``), never pickle, and the sha256 of every file is
+appended to ``sha256.jsonl`` as it is written, so a replay refuses a file changed since (TS1985).
+Run folders written before 0.5 hold ``.pt`` pickle files; replay reads those only with its
+``allow_pickle`` opt in (docs/SAFE_LOADING.md).
 """
 
 from __future__ import annotations
 
 import copy
 import dataclasses
+import hashlib
 import json
 import math
 import os
@@ -29,6 +36,8 @@ from typing import Dict, List, Optional, Sequence
 
 import torch
 import torch.nn as nn
+
+SHA_FILE = "sha256.jsonl"   # one {"file", "sha256"} line per checkpoint or batch written
 
 DTYPES = {"float16": torch.float16, "bfloat16": torch.bfloat16, "float32": torch.float32, "float64": torch.float64}
 
@@ -301,7 +310,7 @@ class SpikeWatch:
         self.step_seconds = 0.0
         with open(os.path.join(run_dir, "meta.json"), "w", encoding="utf-8") as f:
             json.dump({"spec": self.spec_path, "dtype": dtype, "clip": clip, "ckpt_every": ckpt_every,
-                       "spike_factor": spike_factor, "format": 1}, f, indent=2)
+                       "spike_factor": spike_factor, "format": 2}, f, indent=2)
         self._log = open(os.path.join(run_dir, "watch.jsonl"), "a", encoding="utf-8")
 
     def request_shadow(self) -> None:
@@ -335,10 +344,10 @@ class SpikeWatch:
         n = self.n
         lr = self.base_lr if lr is None else lr
         if n % self.ckpt_every == 0:
-            torch.save({"model": self.model.state_dict(), "opt": self.opt.state_dict(), "step": n},
-                       os.path.join(self.run_dir, f"ckpt_{n}.pt"))
+            self._save({"model": self.model.state_dict(), "opt": self.opt.state_dict(), "step": n},
+                       f"ckpt_{n}.safetensors")
         if self.save_batches:
-            torch.save((x, y), os.path.join(self.run_dir, "batches", f"{n}.pt"))
+            self._save((x, y), f"batches/{n}.safetensors")
         t0 = time.perf_counter()
         loss = forward_backward(self.model, self.loss_fn, x, y, self.dtype)
         self.step_seconds += time.perf_counter() - t0
@@ -367,6 +376,18 @@ class SpikeWatch:
         self.losses.append(loss)
         self.n += 1
         return rec
+
+    def _save(self, obj, rel: str) -> None:
+        """Write ``obj`` as safetensors at ``rel`` in the run folder and append its sha256 to sha256.jsonl."""
+        from ..interop.safeload import save_structured
+        path = os.path.join(self.run_dir, *rel.split("/"))
+        save_structured(obj, path, scalars=True)
+        h = hashlib.sha256()
+        with open(path, "rb") as f:
+            for chunk in iter(lambda: f.read(1 << 20), b""):
+                h.update(chunk)
+        with open(os.path.join(self.run_dir, SHA_FILE), "a", encoding="utf-8") as f:
+            f.write(json.dumps({"file": rel, "sha256": h.hexdigest()}) + "\n")
 
     def close(self) -> None:
         """Close the log file."""

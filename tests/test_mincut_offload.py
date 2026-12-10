@@ -156,13 +156,24 @@ def test_mincut_recomputes_no_more_work_than_needed_to_fit():
 def test_mincut_cuts_again_at_the_peak_its_first_cut_moves_to():
     """At half the plain peak one cut at the forward's peak leaves the plan over the budget: the peak
     moves to the last layer's attention backward, where earlier layers' values are still stored.
-    A second cut there fits (2026-12-07: before it, mincut stopped after one cut, TS420 at 0.5)."""
+    A second cut there fits (2026-12-07: before it, mincut stopped after one cut, TS420 at 0.5).
+
+    The fraction where one cut stops short is the chip's: the plain plan's peak step and the cut's
+    reach follow the chip's tiles and library sides. On the L40S one cut leaves 0.5 over; on the
+    A10G (2026-12-09, torch 2.14.1) the plain peak is the linear cross entropy step (2968576 bytes)
+    and one cut reaches 1457152 bytes, under half (1484288), so 0.5 tested nothing there. The
+    budget is the largest of these fractions one round measurably cannot reach (asserted), and the
+    same second cut is then required at it on every chip."""
     from truestar.compiler import compile_program
     from truestar.compiler import mincut_offload as RM
-    gp, inputs, ref, budget = _budget(0.5)
-    one = compile_program(gp, "cuda", "float32")
-    RM.mincut_recompute(one, budget, {"B": 8}, rounds=1)
-    assert not one.recompute_summary["fits"]
+    one = None
+    for frac in (0.5, 0.49, 0.48, 0.47, 0.46, 0.45, 0.44, 0.43, 0.42, 0.41):
+        gp, inputs, ref, budget = _budget(frac)
+        one = compile_program(gp, "cuda", "float32")
+        RM.mincut_recompute(one, budget, {"B": 8}, rounds=1)
+        if not one.recompute_summary["fits"]:
+            break
+    assert not one.recompute_summary["fits"], one.recompute_summary   # a target one round cannot reach
     cp = compile_program(gp, "cuda", "float32", memory_budget=budget, memory_dims={"B": 8}, recompute="mincut")
     s = cp.recompute_summary
     assert s["fits"] and s["rounds"] >= 2 and s["planned_peak"] <= s["target"]

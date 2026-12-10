@@ -334,6 +334,8 @@ def _flags() -> Dict[str, Any]:
             # weight gradient and the pool winners kernel give other plans than with each off
             "reduce_merge": os.environ.get("TRUESTAR_REDUCE_MERGE", "1"),
             "wgrad_cl": os.environ.get("TRUESTAR_WGRAD_CL", "1"),
+            "rowsums": os.environ.get("TRUESTAR_ROWSUMS", "1"),
+            "rowfold": os.environ.get("TRUESTAR_ROWFOLD", "1"),
             "pool_winners": os.environ.get("TRUESTAR_POOL_WINNERS", "1"),
             # layout chains over a stored result composed into one strided view: other layout steps
             "layout_compose": os.environ.get("TRUESTAR_LAYOUT_COMPOSE", "1"),
@@ -343,6 +345,9 @@ def _flags() -> Dict[str, Any]:
             "cast_order": os.environ.get("TRUESTAR_CAST_ORDER", "1"),
             # zero padded sums of dq, dk and dv read as a view of the stacked result: other steps
             "zero_cat_view": os.environ.get("TRUESTAR_ZERO_CAT_VIEW", "1"),
+            # 16 bit batch norm results under CUDA autocast (default on, unset reads as "1"): another
+            # program, so a cached float32 result program never serves the 16 bit one
+            "bn_low_result": os.environ.get("TRUESTAR_BN_LOW_RESULT", "1"),
             # float32 x3 attention backward on the stored score gradient schedule: other bits
             "attention_x3_stored": os.environ.get("TRUESTAR_ATTENTION_X3_STORED", "1"),
             # the attention backward's one pass visit order (opt in): another kernel, a dq workspace

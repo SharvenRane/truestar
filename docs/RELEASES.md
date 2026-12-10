@@ -71,8 +71,10 @@ token.
 
 1. On pypi.org, project truestar, Publishing: add a trusted publisher: owner `SharvenRane`,
    repository `truestar`, workflow `release.yml`, environment `pypi`.
-2. In the GitHub repository settings: create the environment `pypi` with the owner as a REQUIRED
-   reviewer, so every upload waits for his click. Do this before the workflow is ever pushed.
+2. In the GitHub repository settings: create the environment `pypi` (it names the environment the trusted
+   publisher expects). It has no required reviewer: once the tag is pushed, the upload runs as soon as build,
+   sbom and attest pass, with no click, so the tag push is the point of no return. Do this before the workflow
+   is ever pushed.
 3. Merge `release.yml` into the public repository with the release commit, then push the tag
    `vX.Y.Z`. The trigger takes strict semver tags only (`v[0-9]+.[0-9]+.[0-9]+`; a tag like `vtest`
    runs nothing), once per tag; nothing runs by hand.

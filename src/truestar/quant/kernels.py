@@ -896,6 +896,8 @@ def quant_act_fp4(x: torch.Tensor, kind: str) -> QuantAct:
     (448 * 6)) or MXFP4 (block 32, E8M0 scale 2^(floor(log2 amax) - 2))."""
     _need_cuda(x, "fp4 activation quantizer")
     fmt = parse(kind)
+    if fmt.kind == "nvfp4":    # its block scales are float8 E4M3 (tl.float8e4nv): no such type below sm_89
+        _need_cc(x, "nvfp4 activation quantizer")
     M, K = x.shape
     G = fmt.group
     if K % 128:

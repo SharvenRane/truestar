@@ -191,11 +191,16 @@ SWITCHES: Dict[str, Switch] = {
         "Turns on the fusion parts that move a row reduction into a kernel with other work; measured "
         "to change the bits of RMSNorm weight gradients, so off by default."),
     "TRUESTAR_FUSE_SKIP": S(
-        "unset", "cat, views, rnd, reduce_inline, reduce_same, reduce_vec, epi_round, rows, rows_same, rowonly_same, rowonly, rowpairs, pairs, redpairs, rowbundles, normfold, normtwin, foldinline, poolwin, winrecomp, chanrecomp", "same",
+        "unset", "cat, views, rnd, reduce_inline, reduce_same, reduce_vec, epi_round, rows, rows_same, rowonly_same, rowonly, rowpairs, pairs, redpairs, rowbundles, normfold, normtwin, foldinline, poolwin, winrecomp, chanrecomp, actcl, reduce_same16, clrecomp", "same",
         "measure",
         "compiler/lower.py",
         "Leaves the named fusion parts out, to bisect which part a difference comes from (part of the "
         "program record key)."),
+    "TRUESTAR_WGRAD_STREAM": S(
+        "1", "1, 0", "same", "measure", "compiler/runtime.py",
+        "Runs the convolution weight gradients and the updates that read them on a second CUDA "
+        "stream, overlapping the input gradient chain. The same launches on the same operands; "
+        "bitwise on against off on the resnet18 AMP train steps (tests/test_act_channels_last.py)."),
     "TRUESTAR_ROW_OUTPUTS": S(
         "1", "1, 0, all, update", "same", "user", "compiler/lower.py",
         "Kernels that store a row statistic next to their outputs per element (CUDA; all: also CPU). "
@@ -209,10 +214,6 @@ SWITCHES: Dict[str, Switch] = {
         "1", "1, 0", "other", "user", "compiler/lower.py",
         "The attention forward stores its log sum exp for the compiled backward (CUDA). The backward "
         "then rounds differently: loss and gradients within 3.7e-9 of off (tests/test_switch_bits.py)."),
-    "TRUESTAR_KERNEL_CAT": S(
-        "1", "1, 0", "same", "measure", "compiler/lower.py",
-        "A float cat is read where it is used and a constant full is a number inside its reader; "
-        "both are copies, no arithmetic changes."),
     "TRUESTAR_RECOMPUTE_CHEAP": S(
         "1", "1, 0", "same", "user", "compiler/lower.py",
         "A cheap elementwise value read by several kernels is computed again in each (GPU); the same "
@@ -238,11 +239,25 @@ SWITCHES: Dict[str, Switch] = {
         "(TS780; tests/test_branched_replay.py). On by default: a branched recording that fails its check "
         "is recorded again as the chain with a BranchedReplayFallback warning; set by name (1 or "
         "branched=True) the failure raises; 0 records the chain."),
+    "TRUESTAR_LCE_PARTS": S(
+        "auto", "auto, 1, 0", "same", "user", "compiler/fused_ce.py",
+        "The linear cross entropy's data gradient product and its weight (and bias) gradient products "
+        "declare what they read and write (compiler/branched.py declare), so a branched replay runs them "
+        "beside each other; the kernels are unchanged (tests/test_branched_replay.py). 0 keeps the step "
+        "one unit of the branched graph. auto: on below torch 2.15, off from it (measured, fused_ce.py "
+        "LCE_PARTS_OFF_FROM)."),
     "TRUESTAR_FOLDED_TUNE": S(
         "1", "1, 0", "same", "user", "kernel/triton_backend.py",
         "A folded contraction (batch axes in its rows) of at least FOLDED_TUNE_WORK multiply adds times "
         "wider tiles on its frozen K walk and keeps one only when its output equals FOLDED_TILE's bit for "
         "bit on seeded operands of the call's shapes (never the call's data; checked again in every process); 0 keeps FOLDED_TILE."),
+    "TRUESTAR_ROWSUMS": S(
+        "1", "1, 0", "other", "user", "kernel/triton_backend.py",
+        "A half precision contraction kernel may also store row sums of its left factor (a linear "
+        "layer's bias gradient next to its weight gradient, compiler/lower.py _bias_sums_in): each is "
+        "the left factor's product with a block of ones, the product's own tensor core chain over K, run "
+        "by programs of its own; 0 plans such kernels as before, so each bias sum keeps kernels of its "
+        "own (TRUESTAR_FUSE_SKIP=wgradbias does the same in the lowering)."),
     "TRUESTAR_KBLOCK": S(
         "1", "1, 0", "same", "user", "kernel/triton_backend.py",
         "A half precision contraction whose K slabs are all full (K and its deterministic K chunk "
@@ -269,11 +284,20 @@ SWITCHES: Dict[str, Switch] = {
         "The LayerNorm row program joins (rowchain, rowtail: a norm's centering and its backward's last "
         "kernels in one row program each) run on the GPUs they were measured faster on (sm_86); 1 runs "
         "them everywhere, 0 nowhere. The same bits either way."),
-    "TRUESTAR_CE_ONE_PASS": S(
-        "1", "1, 0", "same", "measure", "compiler/fused_ce.py",
-        "A linear cross entropy row whose classes fit one chunk is loaded once for its loss and its "
-        "gradient; 0 loads it again for the gradient pass (one more read of the float32 logits; the "
-        "same bits)."),
+    "TRUESTAR_BN_LOW_RESULT": S(
+        "1", "1, 0", "other", "user", "train/amp.py",
+        "AutocastPolicy.cuda: batch norm of a 16 bit input runs in float32 and rounds its result to "
+        "the 16 bit dtype once (low_result_ops), as torch.autocast on CUDA does, so the relu, max "
+        "pool and residual add after it and their gradients are 16 bit; 0 keeps the float32 result "
+        "and float32 gradients through them (the 0.4 policy). Other bits; each program is still "
+        "checked against float64 (tests/test_bn_low_result.py)."),
+    "TRUESTAR_WEIGHT_COPIES": S(
+        "auto", "auto, 0", "same", "user", "train/step.py",
+        "build_train_step's default (weight_copies=None) keeps each float32 master weight's 16 bit copy "
+        "as carried state, written by the update, whenever the step can (a bfloat16 policy, no "
+        "bfloat16_sr weights, param group or data parallel average); 0 casts the weights in every "
+        "forward as before. The copy is the cast's number, so every value keeps its bits; the "
+        "carried state gains the copies. Float16 steps keep the casts unless weight_copies=True."),
     "TRUESTAR_SOURCE_ORDER": S(
         "1", "1, 0", "same", "user", "compiler/layout_chain.py",
         "The attention backward's stacked dq, dk and dv, and the attention output, are stored in the dim "
@@ -312,6 +336,13 @@ SWITCHES: Dict[str, Switch] = {
     "TRUESTAR_WGRAD_CL": S(
         "1", "1, 0", "other", "user", "compiler/conv_bwd.py",
         "Convolution weight gradient per tap over channels last operands; 0 keeps the gather kernel."),
+    "TRUESTAR_ROWFOLD": S(
+        "1", "1, 0", "other", "user", "kernel/triton_backend.py",
+        "A weight gradient's row reductions (the monitor's row sums of squares and row flags) are computed "
+        "by the kernel that computes the gradient and applies its update: each tile reduces its block over "
+        "aligned chunks of 16 columns by a fixed pairwise tree and a second kernel adds a row's chunks in "
+        "order (compiler/lower.py _monitor_rows_in, tests/test_monitor_rowfold.py); the gradient is no "
+        "longer stored and read back for them. 0 keeps the row reductions in kernels of their own."),
     "TRUESTAR_WGRAD_SERIAL": S(
         "1", "1, 0", "same", "user", "compiler/conv_bwd.py",
         "The per tap convolution weight gradient of a WG_SERIAL layer runs one program per tile over all "
@@ -327,6 +358,11 @@ SWITCHES: Dict[str, Switch] = {
         "1: the float32 3 x 3 stride 1 convolution input gradient as a Winograd F(2x2,3x3) correlation in a "
         "fixed order (deterministic, batch invariant), checked on its first call against a bound derived from "
         "that order; 0 keeps the direct kernel."),
+    "TRUESTAR_CONV_ROWS_LAST": S(
+        "unset", "unset, 1, 0", "same", "measure", "compiler/conv_bwd.py",
+        "The native convolution gradient kernels load or store a tile turned around where neither tile "
+        "axis is provably contiguous, so Triton 3.9 (which then runs the last dim fastest) gets coalesced "
+        "accesses. unset: on from Triton 3.9; 1, 0 force it. The same sums in the same order."),
     "TRUESTAR_NATIVE_INDEX_COPY": S(
         "1", "1, 0", "same", "user", "compiler/gather_native.py",
         "Truestar's own index_copy with its index checks; 0 keeps torch's index_copy_ (a copy either way)."),
@@ -335,42 +371,17 @@ SWITCHES: Dict[str, Switch] = {
         "16 bit tap mode convolutions of the measured layers (lumen/conv.py LAYER_CONFIGS, and their input "
         "gradients) run on the Lumen tap conv, which issues the Triton tap conv's mma chain; 0 keeps the "
         "Triton kernels, all routes every shape the tap conv takes (tests). The same sums in the same order."),
-    "TRUESTAR_LUMEN_CONV_OVEC": S(
-        "1", "1, 0", "same", "measure", "lumen/conv.py",
-        "The Lumen tap conv writes an NCHW 16 bit output through shared memory as 16 byte stores of 8 "
-        "pixels; 0 stores each element (the same rounded values)."),
-    "TRUESTAR_SPLITK_MERGE": S(
-        "1", "1, 0", "same", "measure", "kernel/triton_backend.py",
-        "A split K contraction merges its partials in its main kernel: the last program of each output tile "
-        "adds them in the fixed order and runs the epilogue, one launch instead of two; 0 launches the merge "
-        "kernel kern_splitk (the same sums in the same order)."),
-    "TRUESTAR_SIBLING_LINEAR": S(
-        "1", "1, 0", "same", "measure", "ir/sibling_linear.py",
-        "Linears of a decode step (up to 16 rows) that read the same input run as one linear over their "
-        "stacked weights and a slice view each; every column keeps its own K walk. 0 launches them one by one."),
     "TRUESTAR_INDEX_COPY_FUSED": S(
         "1", "1, 0", "same", "measure", "compiler/gather_native.py",
         "Truestar's index_copy of up to 64 rows checks its indices and copies in one launch (every program "
-        "checks all of them, so all copy or none does); 0 keeps the check and the copy as two launches."),
-    "TRUESTAR_GRAPH_EARLY_VERDICT": S(
-        "1", "1, 0", "same", "measure", "compiler/graphs.py",
-        "A graphed call syncs on its index verdicts, copied to the host inside the graph right after the last "
-        "step that checks an index, so the steps after them overlap the host turnaround; 0 syncs on the end of "
-        "the graph. A bad index raises before the call returns either way."),
-    "TRUESTAR_SCATTER_OWNER": S(
-        "1", "1, 0", "same", "measure", "compiler/gather_native.py",
-        "A CPU scatter_add of whole rows (an embedding gradient) runs as owner computes gather: one stable "
-        "counting sort of the ids, then each output row adds its rows in position order, the same additions "
-        "in the same order (tests/test_scatter_owner.py); 0 keeps the column walker for timing."),
+        "checks all of them, so all copy or none does), from a contiguous source or a strided one of up to "
+        "two outer runs (compiler/index_copy_strided.py: the value slice of a stacked q, k, v projection); "
+        "0 keeps the check and the copy as two launches."),
     "TRUESTAR_SCATTER_ORDER": S(
         "position", "position, order_free", "other", "user", "compiler/scatter_owner.py",
         "order_free: a float32 CPU row scatter sums each output row's terms by the order free sum "
         "(docs/SCATTER.md), other bits that no order of the ids changes; position keeps the increasing "
         "position order. Any other value is refused (TS2151)."),
-    "TRUESTAR_ATTENTION_PAIR": S(
-        "1", "1, 0", "same", "measure", "compiler/attention_bwd.py",
-        "The causal attention backward gives each program block i and its mirror n - 1 - i (equal tile counts), "
-        "each block computed as alone, same bits; 0 keeps one block per program for timing."),
     "TRUESTAR_ATTENTION_F32": S(
         "x3", "x3, ieee", "other", "user", "compiler/attention_bwd.py",
         "float32 attention products (CUDA, no TF32): x3 runs each as three float16 tensor core products "
@@ -434,6 +445,11 @@ SWITCHES: Dict[str, Switch] = {
         "A float32 CPU max pool folds integer order keys of its input rows over contiguous columns, then "
         "each output's taps of that row, with no bounds check per tap, same bits; 0 keeps the plain loop "
         "for timing."),
+    "TRUESTAR_MM32_NARROW": S(
+        "auto", "auto, 1, 0", "same", "measure", "kernel/cpu_mm32.py",
+        "The float32 matmul register tiles run narrow (at most 6 accumulators of 16 float32: half panels of up to "
+        "6 rows, whole panels of up to 3) where numba's target has no AVX-512 (AVX2 x86, arm64), so they fit the "
+        "vector registers; 1 or 0 forces the narrow or the wide tiles. Same bits (tests/test_cpu_mm32_narrow.py)."),
     "TRUESTAR_CPU_VEXP": S(
         "1", "1, 0", "same", "measure", "kernel/cpu_backend.py",
         "64 bit x86 and arm: the CPU executor's flat loops compute exp vectorized (kernel/cpu_vexp.py, the bits of "
@@ -497,10 +513,6 @@ SWITCHES: Dict[str, Switch] = {
     "TRUESTAR_LOGPROB_KERNEL": S(
         "1", "1, 0", "same", "user", "serve/logprob_kernel.py",
         "Serving logprobs in one kernel on CUDA; 0 gives the same bits from the other forms."),
-    "TRUESTAR_TP_TREE_KERNEL": S(
-        "1", "1, 0", "same", "measure", "onpolicy/tp.py",
-        "The tensor parallel rank tree and residual add as one Triton kernel on CUDA; 0 runs the torch ops, "
-        "the same adds in the same order (tests/test_onpolicy.py compares the bits)."),
     "TRUESTAR_TREE_KERNEL": S(
         "1", "1, 0", "same", "measure", "parallel/tree_kernel.py",
         "The fixed tree contraction as one Triton kernel; bitwise the torch arm 0 runs instead."),
@@ -536,14 +548,17 @@ SWITCHES: Dict[str, Switch] = {
     "TRUESTAR_AOT": S(
         "1", "1, 0", "same", "user", "kernel/aotlib.py",
         "Triton compile requests that match a binary of the shipped ahead of time library "
-        "(kernel/aotlib/, built by scripts/build_aot_library.py for common layers) load it instead "
-        "of compiling; the key covers the Triton version, the target, the generated source and every "
-        "compile input. Lumen GEMM schedules read their validation and cubin from lumen/shipped/ "
-        "(keyed on the PTX text, the validator sources and ptxas). 0 compiles and validates every kernel."),
+        "(kernel/aotlib/<stack>/, one directory per Triton version and GPU arch, built by "
+        "scripts/build_aot_library.py for common layers on each supported stack) load it instead of "
+        "compiling; the key covers the Triton version, the target, the generated source and every "
+        "compile input, and a stack's STACK.json is checked once per process. Lumen GEMM schedules "
+        "read their validation from lumen/shipped/ and their cubin from lumen/shipped/<stack>/ (keyed "
+        "on the PTX text, the validator sources and ptxas). 0 compiles and validates every kernel."),
     "TRUESTAR_AOT_RECORD": S(
         "unset", "directory", "same", "internal", "kernel/aotlib.py",
         "scripts/build_aot_library.py only: store every Triton binary a process compiles into this "
-        "library directory under its aotlib key, and every Lumen validation and cubin under lumen/."),
+        "library directory under <stack>/<aotlib key>, and every Lumen validation under lumen/ and "
+        "cubin under lumen/<stack>/."),
     "TRUESTAR_LUMEN_TUNE_AHEAD": S(
         "1", "1, 0", "same", "user", "lumen/gemm_f32.py",
         "While a cold first call waits for a Triton compile, the GEMMs later in the program whose "
@@ -599,12 +614,25 @@ SWITCHES: Dict[str, Switch] = {
         "The traceback of a Truestar error (one with a TS code) leaving the native front end leaves out the "
         "frames inside the truestar package, so the user's own frames and the fix come first; 1 shows every "
         "frame. Other exceptions always keep every frame."),
+    "TRUESTAR_ERROR_STYLE": S(
+        "unset", "unset, framed", "none", "user", "errcontract.py",
+        "framed: str() of a Truestar error is the framed text of its contract v2 object (a title bar with "
+        "slug and code, message, location, expected and actual, fix, docs link; docs/ERROR_CONTRACT.md). "
+        "Unset keeps the message followed by its fix line."),
+    "TRUESTAR_CC": S(
+        "unset", "a C compiler command", "none", "file", "export/deploy/c_writer.py",
+        "The C compiler that checks a file written by truestar export --to c (split on spaces, so "
+        "\"zig cc\" works); unset tries cc, gcc, clang, a versioned gcc-NN or clang-NN, then the ziglang package."),
     "TRUESTAR_CACHE_DIR": S(
         "~/.cache/truestar/kernels", "directory", "none", "user", "compile_cache.py",
         "The persistent compile cache: kernel sources, tuned configs, Triton binaries, program records."),
     "TRUESTAR_SELFTEST_KEY": S(
         "unset", "a key, or ed25519:<hex>", "none", "user", "selftest/cli.py",
         "Seals a truestar selftest record with an HMAC (or an Ed25519 signature); unset, the record carries "
+        "a digest only. --key-env names another variable."),
+    "TRUESTAR_WITNESS_KEY": S(
+        "unset", "a key, or ed25519:<hex>", "none", "user", "witness/cli.py",
+        "Seals a truestar witness record with an HMAC (or an Ed25519 signature); unset, the record carries "
         "a digest only. --key-env names another variable."),
     "TRUESTAR_CACHE_MAX_MB": S(
         "4096", "MB", "none", "user", "compile_cache.py",

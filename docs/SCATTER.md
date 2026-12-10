@@ -48,7 +48,7 @@ id order") and kept to the end of the call.
 **Where it runs.** Any 2D dim 0 scatter whose index repeats one id per row and is at most 64 times
 longer than its column count. A longer index over few columns (token counts over a vocabulary)
 keeps the torch step, as it did before: measured below, the owner form is 0.89x the torch step at
-8 threads there. Every other scatter keeps the column walker. `TRUESTAR_SCATTER_OWNER=0` keeps the
+8 threads there. Every other scatter keeps the column walker. `gather_native.SCATTER_OWNER = False` keeps the
 column walker for row scatters too, to time the two (same bits). The library step's report entry
 names the form that ran (`owner rows` or `column walker`).
 
@@ -114,5 +114,5 @@ positions) and not the live ids; the replay timing is owed on a GPU and not meas
 | TS1080 | the order free variant on float64 or on too many rows |
 | TS2150 | `scatter_owner` called on a layout, device or dtype it does not take |
 | TS2151 | an unknown order in `TRUESTAR_SCATTER_ORDER` or the `order` argument |
-| `TRUESTAR_SCATTER_OWNER` | `1` (default) owner rows on the CPU, `0` the column walker (same bits) |
+| `gather_native.SCATTER_OWNER` | `True` (default) owner rows on the CPU, `False` the column walker (same bits); a module flag for timing, not an environment switch since 2026-12-09 |
 | `TRUESTAR_SCATTER_ORDER` | `position` (default) or `order_free` (other bits) |

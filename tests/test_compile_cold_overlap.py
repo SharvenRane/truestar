@@ -111,8 +111,16 @@ def test_a_cold_first_call_builds_launchers_and_lumen_schedules_off_the_calling_
     names = [n for n, _ in got["builds"]]
     assert names.count("cuda_utils") == 1, got["builds"]        # once, not once per prefetch thread
     launchers = [t for n, t in got["builds"] if n == "__triton_launcher"]
-    # a prefetch thread, or the thread that sent its compile early (triton_procs.compile_early)
-    assert launchers and all(t.startswith(("truestar-prefetch", "truestar-triton-early")) for t in launchers), got["builds"]
+    # a prefetch thread, or the thread that sent its compile early (triton_procs.compile_early).
+    # Triton 3.7 and later build no launcher per kernel (CudaLauncher takes the driver utilities' one
+    # C launch, backends/nvidia/driver.py of 3.7.1, 3.8.0 and 3.9.0 read; the base suite saw only
+    # cuda_utils built), so there none is built on any thread, the calling thread included
+    import triton.backends.nvidia.driver as nd
+    if not hasattr(nd, "make_launcher"):
+        assert launchers == [], got["builds"]
+    else:
+        assert launchers, got["builds"]
+    assert all(t.startswith(("truestar-prefetch", "truestar-triton-early")) for t in launchers), got["builds"]
     assert got["inflight"] >= 1                         # the dry run started the GEMM prebuilds
     assert got["checks"] == [], "a Lumen schedule was validated in the calling process"
     off = _child(tmp_path, "off", TRUESTAR_PREFETCH="0")

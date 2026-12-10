@@ -41,6 +41,7 @@ from safetensors.torch import load_file                             # noqa: E402
 from truestar.quant import ckpt                                     # noqa: E402
 from truestar.quant import mx                                       # noqa: E402
 from truestar.quant import formats as F                             # noqa: E402
+from gpucaps import fp8_or_refused, has_fp8, has_nvfp4, nvfp4_or_refused   # noqa: E402
 
 F64 = torch.float64
 cuda = pytest.mark.skipif(not torch.cuda.is_available(), reason="FP4 and MX kernels need CUDA")
@@ -384,11 +385,17 @@ def _fp4_weights():
 def test_fp4_layers_pass_float64_first_call_check():
     """Each imported MXFP4 / NVFP4 weight on the FP4 kernel (W4A4, tl.dot_scaled): the first call of each
     input shape is checked against the float64 product of the dequantized operands within the derived
-    bound (verdict a); a second call of the same shape is not rechecked."""
+    bound (verdict a); a second call of the same shape is not rechecked. Below sm_90 an NVFP4 layer is
+    refused with TS1890 before anything compiles (tests/gpucaps.py), checked in place of its result,
+    and every MXFP4 layer still runs."""
     from truestar.quant import verify as V
-    seen = []
+    seen, refused = [], []
     for name, w in _fp4_weights():
         lin = _fp4_layer(w, name)
+        if w.fmt.kind == "nvfp4" and not has_nvfp4():
+            assert nvfp4_or_refused(lambda: lin(_x(1, w.shape[1], 1))) is None
+            refused.append(name)
+            continue
         for M in (1, 33):
             y = lin(_x(M, w.shape[1], M))
             assert y.shape == (M, w.shape[0]) and bool(torch.isfinite(y).all())
@@ -401,11 +408,15 @@ def test_fp4_layers_pass_float64_first_call_check():
         with pytest.raises(V.QuantKernelMismatchError, match="got the scale of block") as err:
             lin2(_x(16, w.shape[1], 3))
         assert err.value.check.code == "TS460"
-    print("fp4 layers checked:", seen)
+    assert "ct_mxfp4" in seen     # the MXFP4 fixture runs on every GPU the kernels support
+    print("fp4 layers checked:", seen, "refused with TS1890 (NVFP4 below sm_90):", refused)
 
 
 @cuda
 def test_mxfp8_layers_pass_float64_first_call_check(monkeypatch):
+    """Each imported MXFP8 (E4M3) weight on the MX kernel with the float64 first call check; a planted
+    kernel bug raises TS460. Below sm_89 every call is refused with TS1890 before Triton compiles
+    (no float8 E4M3 type there), checked in place of the result (tests/gpucaps.py)."""
     from truestar.quant import mx_kernels as MK
     ws = []
     sd, _ = fixture("ct_mxfp8")
@@ -416,9 +427,10 @@ def test_mxfp8_layers_pass_float64_first_call_check(monkeypatch):
     for name, w in ws:
         lin = MK.MXLinear(mx.MXTensor(w.fmt, w.codes.cuda(), w.scale_codes.cuda(), w.rule), name=name)
         for M in (1, 40):
-            y = lin(_x(M, w.codes.shape[1], M))
-            assert y.shape == (M, w.codes.shape[0]) and y.dtype == torch.bfloat16
-        assert len(lin.checks) == 2 and all(r <= 1 for _, r in lin.checks), (name, lin.checks)
+            y = fp8_or_refused(lambda: lin(_x(M, w.codes.shape[1], M)))
+            assert y is None or (y.shape == (M, w.codes.shape[0]) and y.dtype == torch.bfloat16)
+        if has_fp8():
+            assert len(lin.checks) == 2 and all(r <= 1 for _, r in lin.checks), (name, lin.checks)
     # a planted kernel bug (each row reads the next block's scale) must raise TS460 on the first call
     good = MK.matmul
 
@@ -428,8 +440,11 @@ def test_mxfp8_layers_pass_float64_first_call_check(monkeypatch):
     monkeypatch.setattr(MK, "matmul", shifted)
     name, w = ws[0]
     lin = MK.MXLinear(mx.MXTensor(w.fmt, w.codes.cuda(), w.scale_codes.cuda(), w.rule), name=name)
-    with pytest.raises(MK.MXKernelMismatchError, match="TS460"):
-        lin(_x(8, w.codes.shape[1], 1))
+    if has_fp8():
+        with pytest.raises(MK.MXKernelMismatchError, match="TS460"):
+            lin(_x(8, w.codes.shape[1], 1))
+    else:
+        fp8_or_refused(lambda: lin(_x(8, w.codes.shape[1], 1)))
 
 
 @cuda
@@ -449,9 +464,23 @@ def test_load_into_replaces_linears_with_checked_kernels():
     issues = ckpt.load_into(model, state, {"quant_method": "compressed-tensors"})
     assert isinstance(model[0], QuantLinear) and isinstance(model[1], MXLinear) and isinstance(model[2], QuantLinear)
     assert [i.code for i in issues] == []
-    y = model(_x(4, 256, 2))
-    assert y.shape == (4, 128) and bool(torch.isfinite(y).all())
-    assert model[0].checks[0].ok and model[2].checks[0].ok and model[1].checks[0][1] <= 1
+    if has_fp8() and has_nvfp4():
+        y = model(_x(4, 256, 2))
+        assert y.shape == (4, 128) and bool(torch.isfinite(y).all())
+        assert model[0].checks[0].ok and model[2].checks[0].ok and model[1].checks[0][1] <= 1
+        return
+    # below sm_90 (NVFP4) or sm_89 (MXFP8 E4M3) the layers run one by one: each refused one is checked
+    # for its TS1890 refusal and the next layer takes a fresh input, so every format the GPU has still runs
+    h = model[0](_x(4, 256, 2))
+    assert h.shape == (4, 128) and bool(torch.isfinite(h).all()) and model[0].checks[0].ok
+    h = fp8_or_refused(lambda: model[1](h))
+    if h is None:
+        h = _x(4, 256, 3)
+    else:
+        assert h.shape == (4, 256) and model[1].checks[0][1] <= 1
+    y = nvfp4_or_refused(lambda: model[2](h))
+    if y is not None:
+        assert y.shape == (4, 128) and bool(torch.isfinite(y).all()) and model[2].checks[0].ok
 
 
 @cuda
@@ -471,8 +500,8 @@ def test_dtype_change_keeps_quantized_layers_on_cuda():
             ts = [lin.qw.data, lin.qw.scale] if lin is fp4 else [lin.w.codes, lin.w.scale_codes]
             assert all(t.is_cuda for t in ts), type(lin).__name__
             assert all(p.is_cuda for p in lin.parameters())
-        y = mx8(_x(4, 256, 1))
-        assert y.is_cuda and fp4(_x(4, 256, 2)).is_cuda
+        y = fp8_or_refused(lambda: mx8(_x(4, 256, 1)))     # MXFP8 E4M3: TS1890 below sm_89
+        assert (y is None or y.is_cuda) and fp4(_x(4, 256, 2)).is_cuda
     # a device move still moves them
     mx8.to("cpu")
     fp4.to("cpu")

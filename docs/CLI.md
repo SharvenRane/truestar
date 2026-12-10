@@ -7,7 +7,7 @@ listed in [index.md](index.md#commands); the Python API is in the
 [API reference](api/index.md). Exit codes: 0 clean, 1 a finding, 2 a usage error
 ([AGENT_INTERFACE.md](AGENT_INTERFACE.md)).
 
-63 commands, 428 arguments.
+72 commands, 478 arguments.
 
 | command | what it does |
 |---|---|
@@ -20,6 +20,8 @@ listed in [index.md](index.md#commands); the Python API is in the
 | [`truestar bounds export`](#truestar-bounds-export) | write the rounding model of the model compiled for the CPU |
 | [`truestar bounds certify`](#truestar-bounds-certify) | interval certification of a Linear and ReLU network, exact rounding model against the generic float32 model |
 | [`truestar bounds slopes`](#truestar-bounds-slopes) | sweep K for every bounded tier claim and fit the log log slope |
+| [`truestar certs`](#truestar-certs) | machine checked error certificates of the verifier's bound constants (docs/CERTIFICATES.md) |
+| [`truestar certs check`](#truestar-certs-check) | check every certificate's proof and compare it with the bound the code uses |
 | [`truestar compile`](#truestar-compile) | choose a precision per layer: fastest plan on this GPU whose decision flips against float64 stay within a budget |
 | [`truestar intref`](#truestar-intref) | integer INT8 reference: which rounding convention a device uses |
 | [`truestar intref conventions`](#truestar-intref-conventions) | list rules and conventions as JSON |
@@ -36,7 +38,11 @@ listed in [index.md](index.md#commands); the Python API is in the
 | [`truestar serve`](#truestar-serve) | a small LLM server whose answers do not change with batching, prefix caching or chunked prefill (OpenAI compatible subset) |
 | [`truestar orderprobe`](#truestar-orderprobe) | recover the summation order (tree) a backend uses for a sum, a matmul's K reduction or a softmax denominator |
 | [`truestar selftest`](#truestar-selftest) | install time self test: compiled results against float64 and the bits shipped with this version (docs/SELFTEST.md) |
+| [`truestar vouch`](#truestar-vouch) | CPU self check of this install in 20 to 40 s: one native function, one small model against float64, two runs with the same bits; one JSON verdict (docs/VOUCH.md) |
+| [`truestar witness`](#truestar-witness) | one command outsider check: the published corpus and the selftest against the shipped bits and float64, a one ulp tamper, OWED status (docs/WITNESS.md) |
+| [`truestar sentinel`](#truestar-sentinel) | check the installed CUDA, ROCm, CPU and XLA libraries against float64 on op classes with known silent wrong results (docs/SENTINEL.md) |
 | [`truestar convert-weights`](#truestar-convert-weights) | convert a weights or inputs file to safetensors, checked in float64 (pickle files only with --allow-pickle; docs/SAFE_LOADING.md) |
+| [`truestar import`](#truestar-import) | import a GGUF file (llama.cpp, Ollama) or an MLX folder as a native model (one way; docs/IMPORT.md) |
 | [`truestar manifest`](#truestar-manifest) | write a run manifest: versions, GPU, kernel generators, switches, input hashes (docs/RELEASES.md) |
 | [`truestar certify`](#truestar-certify) | run a model file's compiled program several times and certify that every run gives the same bits, or --verify an earlier certificate |
 | [`truestar backends`](#truestar-backends) | list the backends on this machine as JSON |
@@ -47,6 +53,9 @@ listed in [index.md](index.md#commands); the Python API is in the
 | [`truestar bugreport`](#truestar-bugreport) | write versions, platform, switches set and the last error to a Markdown file for an issue (no personal data, no environment secrets) |
 | [`truestar mcp`](#truestar-mcp) | run the MCP server on stdin/stdout |
 | [`truestar export`](#truestar-export) | export a model to a verified .tstar artifact, or with --to to a deployable file verified in its own runtime |
+| [`truestar receipt`](#truestar-receipt) | verify a PR receipt by rerunning its command, or render it as Markdown (docs/RECEIPTS.md) |
+| [`truestar receipt verify`](#truestar-receipt-verify) | check the receipt's hash and inputs, rerun its command and compare |
+| [`truestar receipt render`](#truestar-receipt-render) | the receipt as Markdown for a pull request |
 | [`truestar port`](#truestar-port) | check that a second implementation computes the same model |
 | [`truestar kernel`](#truestar-kernel) | check a kernel against a reference over many inputs with derived tolerances |
 | [`truestar verify`](#truestar-verify) | judge a foreign kernel (Triton, CUDA, torch.compile output) against float64 derived bounds, next to fixed tolerance protocols |
@@ -82,7 +91,7 @@ compare a model across every backend on this machine
 ```text
 usage: truestar check [-h] [--backends BACKENDS] [--json JSON_PATH] [--repro-dir REPRO_DIR]
                       [--no-repro] [--top TOP] [--format {text,agent}] [--backward] [--train]
-                      [--steps STEPS] [--lr LR] [--sweep NAME:LO..HI] model
+                      [--steps STEPS] [--lr LR] [--sweep NAME:LO..HI] [--receipt PATH] model
 ```
 
 | argument | takes | choices | default | help |
@@ -99,6 +108,7 @@ usage: truestar check [-h] [--backends BACKENDS] [--json JSON_PATH] [--repro-dir
 | `--steps` | STEPS |  | `0` | with --backward: also run this many SGD steps and flag gradient norm drift |
 | `--lr` | LR |  | `0.01` | with --steps: SGD learning rate |
 | `--sweep` | NAME:LO..HI |  |  | find the first size where a backend diverges: get_model() and/or get_inputs() take NAME as a keyword (docs/DEVICES.md) |
+| `--receipt` | PATH |  |  | also write a PR receipt here: command, input and output hashes, verdict, environment (docs/RECEIPTS.md) |
 
 ## truestar probe
 
@@ -235,6 +245,31 @@ usage: truestar bounds slopes [-h] [--claims CLAIMS] [--trials TRIALS] [--no-rou
 | `--claims` | CLAIMS |  |  | comma separated claim names (default all) |
 | `--trials` | TRIALS |  | `6` | trials per K (the largest error is kept) |
 | `--no-round-once` | flag |  |  | skip the round once claims (they need mpmath) |
+| `--json` | JSON_PATH |  |  | also write the JSON here |
+| `--format` | FORMAT | text, agent | `text` | text: a report for people; agent: one JSON document on stdout (docs/AGENT_INTERFACE.md) |
+
+## truestar certs
+
+machine checked error certificates of the verifier's bound constants (docs/CERTIFICATES.md)
+
+```text
+usage: truestar certs [-h] {check} ...
+```
+
+Subcommands: [`truestar certs check`](#truestar-certs-check).
+
+## truestar certs check
+
+check every certificate's proof and compare it with the bound the code uses
+
+```text
+usage: truestar certs check [-h] [--dir DIR] [--id ID] [--json JSON_PATH] [--format {text,agent}]
+```
+
+| argument | takes | choices | default | help |
+|---|---|---|---|---|
+| `--dir` | DIR |  |  | the certificate directory (default proofs/certs of this checkout, else the copy shipped in the package) |
+| `--id` | ID |  |  | check only this certificate id (repeatable) |
 | `--json` | JSON_PATH |  |  | also write the JSON here |
 | `--format` | FORMAT | text, agent | `text` | text: a report for people; agent: one JSON document on stdout (docs/AGENT_INTERFACE.md) |
 
@@ -400,7 +435,8 @@ usage: truestar launch [-h] --nproc NPROC [--nnodes NNODES] [--node-rank NODE_RA
 replay a training step from a spike watch run directory and say whether a spike is numerics, data or the optimizer (docs/SPIKES.md)
 
 ```text
-usage: truestar replay [-h] --step STEP [--spec SPEC] [--json JSON_PATH] [--format {text,agent}] run
+usage: truestar replay [-h] --step STEP [--spec SPEC] [--json JSON_PATH] [--format {text,agent}]
+                       [--allow-pickle] run
 ```
 
 | argument | takes | choices | default | help |
@@ -410,6 +446,7 @@ usage: truestar replay [-h] --step STEP [--spec SPEC] [--json JSON_PATH] [--form
 | `--spec` | SPEC |  |  | spec file (default: the one recorded in the run) |
 | `--json` | JSON_PATH |  |  | also write the agent JSON here |
 | `--format` | FORMAT | text, agent | `text` | text: a report for people; agent: one JSON document on stdout (docs/AGENT_INTERFACE.md) |
+| `--allow-pickle` | flag |  |  | read .pt checkpoints and batches of a run folder written before 0.5, in a separate process; only for a folder you wrote (docs/SAFE_LOADING.md) |
 
 ## truestar conform
 
@@ -570,6 +607,65 @@ usage: truestar selftest [-h] [--device {cpu,cuda}] [--case CASE] [--record PATH
 | `--selftest` | PATH |  |  | with --kit: use this sealed record instead of running now |
 | `--format` | FORMAT | text, json | `text` | text: a report for people; json: the selftest record on stdout |
 
+## truestar vouch
+
+CPU self check of this install in 20 to 40 s: one native function, one small model against float64, two runs with the same bits; one JSON verdict (docs/VOUCH.md)
+
+```text
+usage: truestar vouch [-h] [-o PATH] [--budget SECONDS]
+```
+
+| argument | takes | choices | default | help |
+|---|---|---|---|---|
+| `-o, --output` | PATH |  |  | also write the verdict here |
+| `--budget` | SECONDS |  | `40.0` | the time the check is meant to take (default 40); slower runs say over_budget |
+
+## truestar witness
+
+one command outsider check: the published corpus and the selftest against the shipped bits and float64, a one ulp tamper, OWED status (docs/WITNESS.md)
+
+```text
+usage: truestar witness [-h] [--device {cpu,cuda}] [--case CASE] [--no-selftest] [--corpus PATH]
+                        [--record PATH] [--compare RECORD [RECORD ...]] [--strict] [--key-env NAME]
+                        [--list] [--format {text,json}]
+```
+
+| argument | takes | choices | default | help |
+|---|---|---|---|---|
+| `--device` | DEVICE | cpu, cuda | `cpu` | cpu (default); cuda runs the same cases on the GPU (corpus bits there are owed) |
+| `--case` | CASE |  |  | run only this corpus case id (repeatable; the selftest cases are then skipped) |
+| `--no-selftest` | flag |  |  | run the corpus only, not the selftest cases |
+| `--corpus` | PATH |  |  | another corpus file (default: the one shipped with this version) |
+| `--record` | PATH |  |  | write the sealed record of this run as JSON |
+| `--compare` | RECORD |  |  | compare witness records written on several machines (exit 1 when an exact case's bits differ) |
+| `--strict` | flag |  |  | exit 1 when anything is owed (a case with no recorded bits for this device) |
+| `--key-env` | NAME |  | `TRUESTAR_WITNESS_KEY` | environment variable holding the sealing key (HMAC, or ed25519:<hex>); unset: digest only |
+| `--list` | flag |  |  | list the corpus cases and exit |
+| `--format` | FORMAT | text, json | `text` | text: a report for people; json: the witness record on stdout |
+
+## truestar sentinel
+
+check the installed CUDA, ROCm, CPU and XLA libraries against float64 on op classes with known silent wrong results (docs/SENTINEL.md)
+
+```text
+usage: truestar sentinel [-h] [--device DEVICE] [--case CASE] [--op OP] [--dtype DTYPE]
+                         [--every SECONDS] [--count COUNT] [--record PATH] [--list] [--planted]
+                         [--format {text,json}]
+```
+
+| argument | takes | choices | default | help |
+|---|---|---|---|---|
+| `--device` | DEVICE |  | `cpu` | cpu (default), cuda, cuda:N (NVIDIA or ROCm) or xla (JAX) |
+| `--case` | CASE |  |  | run only this case (repeatable) |
+| `--op` | OP |  |  | run only this op class: gemm, bmm, conv2d, sdpa, softmax, sum (repeatable) |
+| `--dtype` | DTYPE |  |  | run only this dtype: float32, float16, bfloat16, tf32 (repeatable) |
+| `--every` | SECONDS |  |  | run again every SECONDS until stopped (or --count runs) |
+| `--count` | COUNT |  |  | with --every: stop after this many runs |
+| `--record` | PATH |  |  | write the record of the last run as JSON |
+| `--list` | flag |  |  | list the cases and exit |
+| `--planted` | flag |  |  | run the planted library bugs instead: every one must be refused (proof the bounds bite) |
+| `--format` | FORMAT | text, json | `text` | text: a report for people; json: the record on stdout |
+
 ## truestar convert-weights
 
 convert a weights or inputs file to safetensors, checked in float64 (pickle files only with --allow-pickle; docs/SAFE_LOADING.md)
@@ -583,6 +679,25 @@ usage: truestar convert-weights [-h] [--allow-pickle] src dst
 | `src` | positional |  |  | weights or inputs file to convert (safetensors, .npy, .npz or a torch.save file) |
 | `dst` | positional |  |  | safetensors file to write |
 | `--allow-pickle` | flag |  |  | read a pickle file (.pt, .bin) you trust, in a separate process |
+
+## truestar import
+
+import a GGUF file (llama.cpp, Ollama) or an MLX folder as a native model (one way; docs/IMPORT.md)
+
+```text
+usage: truestar import [-h] [-o OUT] [--dtype {f64,f32,bf16,f16}] [--rounding {exact,mlx}]
+                       [--no-check] [--format {text,agent}] {gguf,mlx} path
+```
+
+| argument | takes | choices | default | help |
+|---|---|---|---|---|
+| `fmt` | positional | gguf, mlx |  | the source format |
+| `path` | positional |  |  | the .gguf file, or the MLX folder (config.json and safetensors or .npz) |
+| `-o, --out` | OUT |  |  | write the folder truestar.models.from_pretrained reads (config.json, model.safetensors) |
+| `--dtype` | DTYPE | f64, f32, bf16, f16 |  | dtype of the native model (default: f64 when every tensor is F64, else f32); f64 keeps the exact dequantized values |
+| `--rounding` | ROUNDING | exact, mlx | `exact` | MLX affine layers: exact (default) or mlx, the values mlx.core.dequantize returns |
+| `--no-check` | flag |  |  | skip the NaN and infinity refusal and the float64 load check |
+| `--format` | FORMAT | text, agent | `text` | text: a summary for people; agent: one JSON document on stdout |
 
 ## truestar manifest
 
@@ -603,7 +718,7 @@ run a model file's compiled program several times and certify that every run giv
 
 ```text
 usage: truestar certify [-h] [--device DEVICE] [--dtype DTYPE] [--runs RUNS] [-o OUTPUT]
-                        [--verify CERT] model
+                        [--verify CERT] [--receipt PATH] model
 ```
 
 | argument | takes | choices | default | help |
@@ -614,6 +729,7 @@ usage: truestar certify [-h] [--device DEVICE] [--dtype DTYPE] [--runs RUNS] [-o
 | `--runs` | RUNS |  | `2` | runs to compare, at least 2 (default 2) |
 | `-o, --output` | OUTPUT |  |  | write the certificate here (default: print it) |
 | `--verify` | CERT |  |  | rerun once and compare with this certificate |
+| `--receipt` | PATH |  |  | also write a PR receipt here: command, input and output hashes, verdict, environment (docs/RECEIPTS.md) |
 
 ## truestar backends
 
@@ -711,19 +827,20 @@ usage: truestar mcp [-h] [--impl {auto,sdk,builtin}]
 export a model to a verified .tstar artifact, or with --to to a deployable file verified in its own runtime
 
 ```text
-usage: truestar export [-h] -o OUTPUT [--to {tstar,onnx,litert,tflite,coreml,executorch,pte}]
+usage: truestar export [-h] -o OUTPUT [--to {tstar,onnx,litert,tflite,coreml,executorch,pte,c}]
                        [--runtime RUNTIME] [--force] [--samples SAMPLES] [--json JSON_PATH]
                        [--static-batch] [--max-batch MAX_BATCH]
                        [--dynamic ARG:AXIS[=NAME[MIN..MAX]]] [--second-batch SECOND_BATCH]
-                       [--tolerance TOLERANCE] [--decompose] [--weights NAME] [--size SYM=N] model
+                       [--tolerance TOLERANCE] [--decompose] [--weights NAME] [--size SYM=N]
+                       [--receipt PATH] model
 ```
 
 | argument | takes | choices | default | help |
 |---|---|---|---|---|
 | `model` | positional |  |  | python file defining get_model() and get_inputs() |
 | `-o, --output` | OUTPUT |  |  | artifact path, e.g. model.tstar or model.onnx |
-| `--to` | TO | tstar, onnx, litert, tflite, coreml, executorch, pte | `tstar` | file format (default tstar); onnx, litert, coreml and executorch run the written file in its runtime and refuse it when it fails (docs/EXPORT.md, Deploy targets) |
-| `--runtime` | RUNTIME |  |  | runtime that verifies the file (default: ort:cpu, tflite:interp, pte:cpu) |
+| `--to` | TO | tstar, onnx, litert, tflite, coreml, executorch, pte, c | `tstar` | file format (default tstar); onnx, litert, coreml, executorch and c run the written file in its runtime and refuse it when it fails; c is one C99 file that runs without Python (docs/EXPORT.md, Deploy targets) |
+| `--runtime` | RUNTIME |  |  | runtime that verifies the file (default: ort:cpu, tflite:interp, pte:cpu, c:cc) |
 | `--force` | flag |  |  | write the file even when its runtime check fails (TS1415) |
 | `--samples` | SAMPLES |  | `4` | inputs the file is checked on, the example first (default 4) |
 | `--json` | JSON_PATH |  |  | --to: also write the report as JSON here |
@@ -735,6 +852,48 @@ usage: truestar export [-h] -o OUTPUT [--to {tstar,onnx,litert,tflite,coreml,exe
 | `--decompose` | flag |  |  | import the core ATen graph |
 | `--weights` | NAME |  |  | native function (@truestar.native): a parameter whose example value is stored in the file, for example --weights p (repeatable) |
 | `--size` | SYM=N |  |  | native function: size of a symbol in its second check, or SYM=none to skip it |
+| `--receipt` | PATH |  |  | also write a PR receipt here: command, input and output hashes, verdict, environment (docs/RECEIPTS.md) |
+
+## truestar receipt
+
+verify a PR receipt by rerunning its command, or render it as Markdown (docs/RECEIPTS.md)
+
+```text
+usage: truestar receipt [-h] {verify,render} ...
+```
+
+Subcommands: [`truestar receipt verify`](#truestar-receipt-verify), [`truestar receipt render`](#truestar-receipt-render).
+
+## truestar receipt verify
+
+check the receipt's hash and inputs, rerun its command and compare
+
+```text
+usage: truestar receipt verify [-h] [--no-rerun] [--root ROOT] [--timeout TIMEOUT]
+                               [--json JSON_PATH] [--format {text,agent}] receipt
+```
+
+| argument | takes | choices | default | help |
+|---|---|---|---|---|
+| `receipt` | positional |  |  | the receipt JSON |
+| `--no-rerun` | flag |  |  | stop after the hash and the input hashes |
+| `--root` | ROOT |  |  | the folder the command runs in (default: the one the receipt records) |
+| `--timeout` | TIMEOUT |  | `3600.0` | seconds the rerun may take (default 3600) |
+| `--json` | JSON_PATH |  |  | also write the agent JSON here |
+| `--format` | FORMAT | text, agent | `text` | text: a report for people; agent: one JSON document on stdout (docs/AGENT_INTERFACE.md) |
+
+## truestar receipt render
+
+the receipt as Markdown for a pull request
+
+```text
+usage: truestar receipt render [-h] [-o OUTPUT] receipt
+```
+
+| argument | takes | choices | default | help |
+|---|---|---|---|---|
+| `receipt` | positional |  |  | the receipt JSON |
+| `-o, --output` | OUTPUT |  |  | write the Markdown here (default: print it) |
 
 ## truestar port
 
@@ -764,7 +923,8 @@ check a kernel against a reference over many inputs with derived tolerances
 ```text
 usage: truestar kernel [-h] [--device DEVICE] [--dtypes DTYPES] [--no-shapes] [--repeats REPEATS]
                        [--no-lean] [--no-symbolic] [--allow-tf32] [--strict-bound] [--no-degeneracy]
-                       [--eval-mode] [--json JSON_PATH] [--format {text,agent}] reference candidate
+                       [--no-process-repeat] [--eval-mode] [--json JSON_PATH]
+                       [--format {text,agent}] reference candidate
 ```
 
 | argument | takes | choices | default | help |
@@ -780,6 +940,7 @@ usage: truestar kernel [-h] [--device DEVICE] [--dtypes DTYPES] [--no-shapes] [-
 | `--allow-tf32` | flag |  |  | allow TF32 on a float32 task (by default it is TS1301, divergent) and derive the bound for TF32 |
 | `--strict-bound` | flag |  |  | no bounded exceedance: every element within its bound |
 | `--no-degeneracy` | flag |  |  | skip the check that the task's reference moves when its inputs and weights do (TS1302) |
+| `--no-process-repeat` | flag |  |  | skip the run of the candidate in a second Python process, compared bit for bit with this one (TS203) |
 | `--eval-mode` | flag |  |  | run a Model with BatchNorm layers and its ModelNew in eval mode (running statistics); by default they run in train mode, as a new nn.Module does |
 | `--json` | JSON_PATH |  |  | also write the agent JSON here |
 | `--format` | FORMAT | text, agent | `text` | text: a report for people; agent: one JSON document on stdout (docs/AGENT_INTERFACE.md) |
@@ -815,17 +976,18 @@ usage: truestar verify [-h] [--compile COMPILE_MODE] [--compile-backend COMPILE_
 name the first tensor whose bits differ between two dumps (activations, checkpoints, logprobs), with its ULP size
 
 ```text
-usage: truestar firstdiff [-h] [--reference REFERENCE] [--order ORDER] [--top TOP]
+usage: truestar firstdiff [-h] [--reference REFERENCE] [--order ORDER] [--top TOP] [--allow-pickle]
                           [--json JSON_PATH] [--format {text,agent}] a b
 ```
 
 | argument | takes | choices | default | help |
 |---|---|---|---|---|
-| `a` | positional |  |  | dump A: .safetensors, .pt, .npz, .jsonl or .json |
+| `a` | positional |  |  | dump A: .safetensors, .npz, .jsonl or .json (.pt only with --allow-pickle) |
 | `b` | positional |  |  | dump B |
 | `--reference` | REFERENCE |  |  | a reference dump (e.g. float64) to say which side is closer |
 | `--order` | ORDER |  |  | file (default), natural, or a file with one tensor name per line |
 | `--top` | TOP |  | `10` | further differing tensors to list |
+| `--allow-pickle` | flag |  |  | read .pt/.pth/.bin dumps you trust, in a separate process (docs/SAFE_LOADING.md) |
 | `--json` | JSON_PATH |  |  | also write the agent JSON here |
 | `--format` | FORMAT | text, agent | `text` | text: a report for people; agent: one JSON document on stdout (docs/AGENT_INTERFACE.md) |
 
@@ -845,7 +1007,7 @@ fingerprint a model's outputs to BITS.json
 
 ```text
 usage: truestar bits record [-h] [-o OUTPUT] [--device DEVICE] [--engine {truestar,eager}] [--dump]
-                            [--format {text,agent}] model
+                            [--format {text,agent}] [--receipt PATH] model
 ```
 
 | argument | takes | choices | default | help |
@@ -856,14 +1018,15 @@ usage: truestar bits record [-h] [-o OUTPUT] [--device DEVICE] [--engine {truest
 | `--engine` | ENGINE | truestar, eager | `truestar` | truestar: the compiled program; eager: the PyTorch model as it is |
 | `--dump` | flag |  |  | also save outputs (and with --engine eager every module's output) for firstdiff |
 | `--format` | FORMAT | text, agent | `text` | text: a report for people; agent: one JSON document on stdout (docs/AGENT_INTERFACE.md) |
+| `--receipt` | PATH |  |  | also write a PR receipt here: command, input and output hashes, verdict, environment (docs/RECEIPTS.md) |
 
 ## truestar bits check
 
 rerun and compare with BITS.json (exit 1 when changed)
 
 ```text
-usage: truestar bits check [-h] [--model MODEL] [--ack ACK] [--device DEVICE] [--json JSON_PATH]
-                           [--format {text,agent}] bits
+usage: truestar bits check [-h] [--model MODEL] [--ack ACK] [--device DEVICE] [--allow-pickle]
+                           [--json JSON_PATH] [--format {text,agent}] [--receipt PATH] bits
 ```
 
 | argument | takes | choices | default | help |
@@ -872,8 +1035,10 @@ usage: truestar bits check [-h] [--model MODEL] [--ack ACK] [--device DEVICE] [-
 | `--model` | MODEL |  |  | model file (default: the recorded path) |
 | `--ack` | ACK |  |  | acknowledgement file (default BITS_ACK.txt next to BITS.json) |
 | `--device` | DEVICE |  |  | default: the recorded device |
+| `--allow-pickle` | flag |  |  | read a BITS.pt dump recorded before 0.5 (pickle), in a separate process; record again to get BITS.safetensors (docs/SAFE_LOADING.md) |
 | `--json` | JSON_PATH |  |  | also write the agent JSON here |
 | `--format` | FORMAT | text, agent | `text` | text: a report for people; agent: one JSON document on stdout (docs/AGENT_INTERFACE.md) |
+| `--receipt` | PATH |  |  | also write a PR receipt here: command, input and output hashes, verdict, environment (docs/RECEIPTS.md) |
 
 ## truestar bisect
 

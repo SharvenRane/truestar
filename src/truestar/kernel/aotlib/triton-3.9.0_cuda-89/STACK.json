@@ -1,0 +1,7 @@
+{
+"arch": "89",
+"backend": "cuda",
+"ptxas": "ptxas: NVIDIA (R) Ptx optimizing assembler\nCopyright (c) 2005-2025 NVIDIA Corporation\nBuilt on Tue_May_27_02:18:05_PDT_2025\nCuda compilation tools, release 12.9, V12.9.86\nBuild cuda_12.9.r12.9/compiler.36037853_0\n",
+"torch": "2.15.0+cu132",
+"triton": "3.9.0"
+}

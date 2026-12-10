@@ -364,7 +364,7 @@ def test_a_bad_target_in_an_early_loop_iteration_is_refused(device, bad):
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16, torch.float32])
 @pytest.mark.parametrize("classes", [4096, 1000])
 def test_a_one_chunk_row_is_read_once_same_bits(dtype, classes, monkeypatch):
-    """Fails before: the row kernel had no one pass form (TRUESTAR_CE_ONE_PASS changed nothing).
+    """Fails before: the row kernel had no one pass form (fused_ce.ONE_PASS changed nothing).
     After: a row whose classes fit one chunk (the Llama head's 4096) is loaded once for its loss and
     its gradient, and the loss, dx and dw equal the two pass kernel's bit for bit (1000 classes: the
     masked lanes of a 1024 chunk)."""
@@ -384,7 +384,7 @@ def test_a_one_chunk_row_is_read_once_same_bits(dtype, classes, monkeypatch):
     t[7] = -100
     out = {}
     for one in ("1", "0"):
-        monkeypatch.setenv("TRUESTAR_CE_ONE_PASS", one)
+        monkeypatch.setattr(FC, "ONE_PASS", one == "1")
         out[one] = FC.linear_cross_entropy(x, w, None, t, "mean", -100, grads=True, out_dtype=torch.float32,
                                            grad_dtype=dtype)
     assert seen == [True, False]

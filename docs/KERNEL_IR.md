@@ -615,7 +615,10 @@ been timed yet.
   Folded rows (batch axes folded into M) take none of this: other tiles changed their bits on an
   L4, so until bitwise evidence exists there a deterministic folded contraction has one tile per
   operand class at every row count (`triton_backend.FOLDED_TILE`), no split K, and the table file
-  does not reach it. Its cost at many rows is not timed yet, and the serve step times above were
+  does not reach it. One exception, by construction rather than by table: half precision decode
+  rows (up to 16, with K chunks) take `DECODE_TILE` (16 x 16, two warps, three stages) with K chunk
+  programs; BN, warps, stages and the chunk programs never move a product or a sum, so their bits are
+  FOLDED_TILE's (tests/test_bucket_tiles.py compares a row alone with batches up to 256 rows). Its cost at many rows is not timed yet, and the serve step times above were
   measured with bucket tiles on folded rows. Plain rows up to 64 take the table on every SM count,
   26 SMs as 70; the tiles measured per SM class decide above 64 rows and outside deterministic mode.
   Above 64 rows the measured tiles keep their own K block (`FROZEN_ABOVE_BUCKETS` is off until BK
@@ -736,6 +739,19 @@ for debugging only.
   (3x below 0.5 in float16 and bfloat16, 1.5x below 0.02 in float32) and a row sum 0.5% wrong on
   every row but the 4 that are 1000x larger: 8 compiled runs on CPU and CUDA, all 8 pass the old
   measure, all 8 fail the new one; the correct kernels pass both.
+* Magnitude rescue of a sum (`verify.magnitude_kernel`): an element that fails is measured again with its
+  denominator raised to M, the sum of its sums' term sizes carried through the ops above them. In a
+  16 bit kernel (0.5, row 05-37) a sum whose terms are loads or products of two loads of one dtype
+  gets M = 2 max(t32, K 2^-23) / tol times the sum of its terms' sizes (t32 the float32 tolerance, K
+  the sum's length): every backend accumulates those terms in float32 or wider, and K 2^-23 times
+  the terms is the worst case of any order with truncating adds (a matrix unit's cut groups). The
+  largest accumulation error over the bit accurate V100, A100, H100, B200 and MI300 models with
+  cancelling terms up to K 4096 was 0.17 of that (scripts/checker_sum_sweep.py). Before, such a sum
+  had the 16 bit tolerance times its terms, so a float16 sum 1% to 3% wrong passed: planted sweep
+  157 false passes of 273 wrong outputs before, 40 after, all 40 at K 256 or more on rows whose
+  terms cancel exactly (one sign first, then the other), where 1% of max(|ref|, 1) is inside that
+  worst case. A sum of computed terms (an attention's p times V, which a backend may round to 16 bit
+  before the matrix unit) keeps the 16 bit allowance. The lean test keeps the older M.
 * Tolerance: by the lowest precision among inputs and outputs (`float32` 2e-5, `float16` 2e-3,
   `bfloat16` 1.6e-2, TF32 when allowed 2e-3), times `max(1, log2(longest reduction) / 4)`.
 * float32 dot products use IEEE precision unless `compile(..., allow_tf32=True)`. The kernel

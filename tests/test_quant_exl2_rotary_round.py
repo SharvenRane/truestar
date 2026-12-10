@@ -19,6 +19,7 @@ sys.path.insert(0, os.path.join(HERE, "..", "scripts"))
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="the float16 compiled executor needs CUDA")
 def test_float16_exl2_rotary_attention_passes_its_first_call_check(tmp_path):
+    pytest.importorskip("safetensors", reason="the exl2 folder is read with safetensors (truestar[serving]), not installed")
     import bench_quant_decode as H
     import test_bench_quant_decode_smoke as S
     folder = S._exl2_folder(str(tmp_path))

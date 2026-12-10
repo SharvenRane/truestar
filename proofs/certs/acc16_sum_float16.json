@@ -1,0 +1,271 @@
+{
+ "schema": "truestar.errcert",
+ "version": 1,
+ "id": "acc16_sum_float16",
+ "title": "float16 kernel sum of exact terms: ACC_MARGIN, ACC_ULP and _own_sum_scale (05-37)",
+ "claim": "A sum of K exact terms (16 bit loads, products of two 16 bit loads, or products of two float32 loads rounded once) accumulated in any order or tree by float32 or wider adds that round to nearest or toward zero, stored to the output dtype with one rounding to nearest, is within tol max(|ref|, c S) of the float64 reference ref, where c S is the magnitude kernel/verify.py gives the sum (S = sum |terms|). Checked for K from 1 to 62201 (every K up to 2048, then 16 points per octave); above 62201 the bound clips to tol S and is not a worst case bound (docs/CERTIFICATES.md).",
+ "assumptions": [
+  "no overflow, and no term, partial sum or output below the normal range of its format",
+  "every add of the accumulator rounds to nearest or toward zero onto 24 or more significant bits (u = 2^-23 covers both); a matrix unit's aligned groups are not this model (docs/CERTIFICATES.md)",
+  "the reference is a float64 sum of the same exact terms in some order",
+  "the output store rounds to nearest"
+ ],
+ "basis": [
+  "proofs/lean-analysis/TruestarAnalysis/TreeBound.lean: tree_bound, pow_sub_one_le_gamma"
+ ],
+ "grid": {
+  "case": [
+   "float16_float16_load",
+   "float16_float16_mul",
+   "float16_float32_mul",
+   "float32_float16_mul"
+  ],
+  "K": {
+   "union": [
+    {
+     "range": [
+      1,
+      2048
+     ]
+    },
+    {
+     "geom": [
+      2048,
+      62201,
+      16
+     ]
+    }
+   ]
+  }
+ },
+ "cases": {
+  "float16_float16_load": {
+   "p_out": "11",
+   "nr": "K - 1"
+  },
+  "float16_float16_mul": {
+   "p_out": "11",
+   "nr": "K - 1"
+  },
+  "float16_float32_mul": {
+   "p_out": "24",
+   "nr": "K - 1"
+  },
+  "float32_float16_mul": {
+   "p_out": "11",
+   "nr": "K"
+  }
+ },
+ "let": [
+  [
+   "u",
+   "pow2(-23)"
+  ],
+  [
+   "u64",
+   "pow2(-53)"
+  ],
+  [
+   "uo",
+   "pow2(-p_out)"
+  ],
+  [
+   "g",
+   "gamma(nr, u)"
+  ],
+  [
+   "g64",
+   "gamma(K - 1, u64)"
+  ]
+ ],
+ "scales": {
+  "S": "sum of |terms|",
+  "R": "|ref|, the float64 reference"
+ },
+ "model": [
+  {
+   "name": "s",
+   "op": "exact",
+   "note": "the exact sum of the terms"
+  },
+  {
+   "name": "s_hat",
+   "op": "sum_rounded",
+   "of": "s",
+   "n": "nr",
+   "u": "u",
+   "scale": "S",
+   "note": "the accumulator: K - 1 adds, plus the product's rounding for float32 operands"
+  },
+  {
+   "name": "ref",
+   "op": "sum_rounded",
+   "of": "s",
+   "n": "K - 1",
+   "u": "u64",
+   "scale": "S"
+  },
+  {
+   "name": "o",
+   "op": "round",
+   "of": "s_hat",
+   "p": "p_out",
+   "mode": "nearest"
+  }
+ ],
+ "hypotheses": [
+  {
+   "id": "h_ref",
+   "fact": [
+    "abs",
+    "ref"
+   ],
+   "bound": {
+    "R": 1
+   },
+   "why": "R is |ref|"
+  }
+ ],
+ "steps": [
+  {
+   "id": "acc",
+   "rule": "sum_any_order",
+   "args": {
+    "def": "s_hat"
+   },
+   "fact": [
+    "dist",
+    "s_hat",
+    "s"
+   ],
+   "bound": {
+    "S": "g"
+   }
+  },
+  {
+   "id": "refsum",
+   "rule": "sum_any_order",
+   "args": {
+    "def": "ref"
+   },
+   "fact": [
+    "dist",
+    "ref",
+    "s"
+   ],
+   "bound": {
+    "S": "g64"
+   }
+  },
+  {
+   "id": "abs_s",
+   "rule": "abs_from",
+   "uses": [
+    "h_ref",
+    "refsum"
+   ],
+   "args": {
+    "a": "s"
+   },
+   "fact": [
+    "abs",
+    "s"
+   ],
+   "bound": {
+    "R": 1,
+    "S": "g64"
+   }
+  },
+  {
+   "id": "abs_shat",
+   "rule": "abs_from",
+   "uses": [
+    "abs_s",
+    "acc"
+   ],
+   "args": {
+    "a": "s_hat"
+   },
+   "fact": [
+    "abs",
+    "s_hat"
+   ],
+   "bound": {
+    "R": 1,
+    "S": "g64 + g"
+   }
+  },
+  {
+   "id": "store",
+   "rule": "round",
+   "uses": [
+    "abs_shat"
+   ],
+   "args": {
+    "def": "o"
+   },
+   "fact": [
+    "dist",
+    "o",
+    "s_hat"
+   ],
+   "bound": {
+    "R": "uo",
+    "S": "uo * (g64 + g)"
+   }
+  },
+  {
+   "id": "o_s",
+   "rule": "triangle",
+   "uses": [
+    "store",
+    "acc"
+   ],
+   "args": {
+    "a": "o",
+    "via": "s_hat",
+    "c": "s"
+   },
+   "fact": [
+    "dist",
+    "o",
+    "s"
+   ],
+   "bound": {
+    "R": "uo",
+    "S": "uo * (g64 + g) + g"
+   }
+  },
+  {
+   "id": "o_ref",
+   "rule": "triangle",
+   "uses": [
+    "o_s",
+    "refsum"
+   ],
+   "args": {
+    "a": "o",
+    "via": "s",
+    "c": "ref"
+   },
+   "fact": [
+    "dist",
+    "o",
+    "ref"
+   ],
+   "bound": {
+    "R": "uo",
+    "S": "uo * (g64 + g) + g + g64"
+   }
+  }
+ ],
+ "conclusion": {
+  "fact": [
+   "dist",
+   "o",
+   "ref"
+  ],
+  "link": "verify.acc16_sum",
+  "cover": "max2"
+ }
+}

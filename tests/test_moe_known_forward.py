@@ -270,7 +270,9 @@ def test_real_ergo_experts_import_and_a_planted_subclass_is_refused():
     cfg = me.ErgoConfig(hidden_size=16, moe_intermediate_size=8, num_experts=4)
     ex, planted = _real_and_planted(me.ErgoExperts, cfg)
     code, err = _import_or_refuse(*_with(ex))
-    # Ergo's own forward over its parent's is listed (PER_EXPERT_NORM). Its norm runs in float32 by design
+    # Ergo is listed (PER_EXPERT_NORM): on transformers 5.25 a subclass whose forward runs over the decorated
+    # ErgoExpertProjections, from 5.26 the decorated class itself (has_post_expert_norm=True and its own
+    # _apply_post_expert_norm); a planted forward over either is refused. Its norm runs in float32 by design
     # (``.float()`` in the class), on both sides, so the import meets the eager float64 copy to float32 rounding
     assert code is None and err <= 1e-6, (code, err)
     code, _ = _import_or_refuse(*_with(planted))

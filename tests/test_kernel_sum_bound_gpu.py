@@ -235,7 +235,7 @@ def test_a_triton_exp_over_minus_80_to_88_passes_its_first_call_check_and_10x_is
     xv = float(xs[at])
     bad = got.double().cpu().clone()
     bad[at] = math.exp(xv) * (1 + 10 * (4 + abs(xv)) * 2.0 ** -24)
-    with pytest.raises(verify.KernelMismatchError, match=r"outside the bound derived"):
+    with pytest.raises(verify.KernelMismatchError, match=r"outside the bound derived|worst case error of its float32 arithmetic"):
         _Check(k).check({"x": xs.cuda()}, {"o": bad.float().cuda()})
 
 def test_the_lstm_projection_is_judged_by_the_derived_bound_of_its_computed_terms(monkeypatch):

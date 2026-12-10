@@ -1,0 +1,118 @@
+name: witness
+
+# The one command outsider check (docs/WITNESS.md) on GitHub hosted Linux, Windows and macOS
+# runners, CPU only, so anyone can rerun it for free. Each runner builds the wheel, installs it into
+# a fresh venv with CPU torch and numba, and from a directory outside the checkout runs
+# `truestar witness`: the published corpus (src/truestar/witness/corpus.json) and the selftest
+# cases against the bits shipped in the wheel and the float64 reference, plus the one ulp tamper.
+# The last job compares the three records bit for bit (`truestar witness --compare`): an exact case
+# with other bits on any runner fails it. The records are kept as artifacts for 90 days.
+# Runs on a pull request that touches the source or the corpus, weekly, and by hand.
+on:
+  pull_request:
+    paths:
+      - "src/**"
+      - "scripts/gen_witness_corpus.py"
+      - ".github/workflows/witness.yml"
+  schedule:
+    - cron: "17 7 * * 1"
+  workflow_dispatch:
+    inputs:
+      torch:
+        description: "torch version from the CPU index (default: the canonical 2.15.0)"
+        type: string
+        default: "2.15.0"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: witness-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  TORCH_INDEX: https://download.pytorch.org/whl/cpu
+  TORCH_PIN: ${{ inputs.torch || '2.15.0' }}
+  BUILD_VERSION: "1.6.1"
+  PIP_DISABLE_PIP_VERSION_CHECK: "1"
+  PYTHONIOENCODING: utf-8
+  CUDA_VISIBLE_DEVICES: ""
+
+jobs:
+  witness:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7.1.0
+        with:
+          python-version: "3.12"
+
+      - name: Build the wheel
+        run: |
+          python -m pip install "build==$BUILD_VERSION"
+          python -m build --wheel
+          python -m zipfile -l dist/*.whl | grep -E "witness/corpus.json|selftest/expected.json"
+
+      - name: Fresh venv with CPU torch, numba and the wheel
+        run: |
+          V="$RUNNER_TEMP/fresh"
+          python -m venv "$V"
+          if [ -x "$V/Scripts/python.exe" ]; then BIN="$V/Scripts"; else BIN="$V/bin"; fi
+          echo "$BIN" >> "$GITHUB_PATH"
+          "$BIN/python" -m pip install --upgrade pip
+          "$BIN/python" -m pip install --index-url "$TORCH_INDEX" "torch==$TORCH_PIN"
+          WHL=$(ls dist/*.whl)
+          "$BIN/python" -m pip install "${WHL}[cpu-kernels]"
+          "$BIN/python" -m pip list
+
+      - name: truestar witness, outside the checkout
+        working-directory: ${{ runner.temp }}
+        run: |
+          python -c "import sys, truestar; sys.exit(0 if 'site-packages' in truestar.__file__ else 'not the installed wheel')"
+          truestar witness --record "witness-${{ runner.os }}-${{ runner.arch }}.json"
+
+      - name: Keep the record
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02  # v4.6.2
+        with:
+          name: witness-${{ runner.os }}-${{ runner.arch }}
+          path: ${{ runner.temp }}/witness-*.json
+          if-no-files-found: warn
+          retention-days: 90
+
+  compare:
+    needs: witness
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7.1.0
+        with:
+          python-version: "3.12"
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093  # v4.3.0
+        with:
+          pattern: witness-*
+          path: records
+          merge-multiple: true
+      - name: Same bits on every runner
+        run: |
+          python -m pip install --index-url "$TORCH_INDEX" "torch==$TORCH_PIN"
+          python -m pip install -e .
+          ls -l records
+          truestar witness --compare records/witness-*.json | tee -a "$GITHUB_STEP_SUMMARY"

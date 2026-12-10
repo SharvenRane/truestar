@@ -574,8 +574,14 @@ def test_kimi_delta_attention_lowering_matches_transformers_float64():
         got, state = hf_linattn.kda_chunk(q, k, v, gate, beta, chunk_size=4, use_qk_l2norm_in_kernel=True)
     assert state is None and got.shape == want.shape
     assert _rel(got, want) < 1e-12
+    # row 05-21: the final state was refused (TS1150) until the cached lowering; now it is transformers' own
+    with ir.reference.exact_float32_casts():
+        want, want_state = mod.chunk_kimi_delta_attention(q, k, v, gate, beta, chunk_size=4, output_final_state=True)
+        got, got_state = hf_linattn.kda_chunk(q, k, v, gate, beta, output_final_state=True)
+    assert _rel(got, want) < 1e-12 and _rel(got_state, want_state) < 1e-12
+    # a decay that is not one per key channel is still refused, never read as another layout
     with pytest.raises(UnsupportedOpError) as info:
-        hf_linattn.kda_chunk(q, k, v, gate, beta, output_final_state=True)
+        hf_linattn.kda_chunk(q, k, v, gate[..., 0], beta)
     assert info.value.code == "TS1150"
 
 
@@ -586,8 +592,10 @@ def test_kimi_delta_attention_lowering_matches_transformers_float64():
 # all way tie at the boundary in every batch row. Truestar's topk takes moe.TIE_RULE; the float64 reference
 # of the import check, the export verify and the gradient test must take it too (stable_topk).
 INDEXER_QUERY = {"DeepseekV4Indexer": "q_b_proj", "Glm5NextTextIndexer": "wq_b",
-                 "Qwen4ExpTextQSAIndexer": "index_qk_proj", "MistralLarge4TextIndexer": "wq_b"}
-TIED = sorted(n for n in ("deepseek_v4", "glm5_next", "qwen4_exp", "mistral_large4") if n in IMPORTED)
+                 "Qwen4ExpTextQSAIndexer": "index_qk_proj", "MistralLarge4TextIndexer": "wq_b",
+                 "Qwen4TextQSAIndexer": "index_qk_proj", "Qwen4MoeTextQSAIndexer": "index_qk_proj"}
+TIED = sorted(n for n in ("deepseek_v4", "glm5_next", "qwen4_exp", "mistral_large4", "qwen4", "qwen4_moe")
+              if n in IMPORTED)
 
 
 def _planted(name, batch, seed=0):

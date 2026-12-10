@@ -257,6 +257,11 @@ def test_compiled_blocks_take_the_tiles_same_bits_as_the_loop_nests(monkeypatch,
         if tile == "1":
             for k in ("conv_f32_7x7", "conv_f32_3x3", "conv_f32_1x1"):
                 monkeypatch.delitem(S._REG, k, raising=False)
+            # a kernel this process already loaded (an earlier test in the same xdist worker, or this
+            # test run twice) is reused without calling cpu_shared.need again, so the entries above
+            # would stay deleted: forget the loaded kernels, and the tiled compile registers them
+            from truestar.kernel import compiler as KC
+            KC.clear_memory_cache()
         cp = compile_program(prog, "cpu", "float32")
         outs.append(cp([x])[0])
     monkeypatch.delenv("TRUESTAR_CPU_TILE")

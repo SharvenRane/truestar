@@ -265,42 +265,12 @@ def build(k: ir.Kernel, arch, shapes: Dict[str, Sequence[int]], *, allow_tf32: b
     launch with the target's SMs and shared memory (``config`` forces one), compile every Triton
     function of it (the split K second pass too), assemble with ptxas -v, check shared memory.
     ``same_bits`` builds the cross vendor mode (docs/CROSS_VENDOR.md)."""
-    from . import compiler, reference
     from . import triton_backend as tb
     t = target(arch)
     ok, why = compile_available()
     if not ok:
         raise NvCompileError(f"[TS887] cannot compile for {t.arch}: {why}")
-    opts = {}
-    if allow_tf32:
-        opts["allow_tf32"] = True
-    if deterministic:
-        opts["deterministic"] = True
-    if same_bits:
-        # the cross vendor mode (docs/CROSS_VENDOR.md): what K.compile(..., deterministic=True,
-        # math="round_once", order_free=True, portable_tensor_cores=True) builds
-        k, _ = compiler._order_free_kernel(k)
-        opts.update(deterministic=True, math="round_once", portable_tc=True)
-    ck, in_map, _ = ir.canonicalize(k)
-    if compiler._f32_x3(ck, opts):
-        # what compile() builds on the GPU: float32 attention products as three float16 products
-        # (X3_SOURCE). Without it a build checked the IEEE product, whose tiles hold no float16 parts
-        # (sm_75 float32 head dim 128: 65536 B here against 98304 B on a real T4).
-        opts["f32_x3"] = True
-    key = compiler.kernel_key(k, "triton", opts)
-    with compiler._lock:
-        art = compiler._memory.get(key)
-        if art is None:
-            art = compiler._build(ck, "triton", opts, key)
-            compiler._memory[key] = art
-    p = art.plan
-    env_user = reference.bind_sizes(k, {n: tuple(s) for n, s in shapes.items()})
-    env = {}
-    for b in k.inputs:
-        cb = next(x for x in ck.inputs if x.name == in_map[b.name])
-        for su, sc in zip(b.shape, cb.shape):
-            if isinstance(sc, ir.Sym):
-                env[sc.name] = env_user[su.name]
+    ck, art, p, env = _plan(k, shapes, allow_tf32=allow_tf32, deterministic=deterministic, same_bits=same_bits)
     with tb.target_limits(t.sms, t.smem, t.memory, nvidia=True, cc=divmod(t.cc, 10)):
         cfg = tb.default_config(p, env) if config is None else dict(config)
     fns = _build_launch(k, t, ck, art, p, env, cfg)
@@ -327,6 +297,51 @@ def build(k: ir.Kernel, arch, shapes: Dict[str, Sequence[int]], *, allow_tf32: b
         notes.append(f"ptxas reports register spills on {t.arch}: "
                      + ", ".join(f"{f.name} {f.spill_stores} B" for f in fns if f.spill_stores))
     return NvBuild(k.name, t, p.kind, cfg, fns, notes)
+
+
+def _plan(k: ir.Kernel, shapes: Dict[str, Sequence[int]], *, allow_tf32: bool = False,
+          deterministic: bool = False, same_bits: bool = False):
+    """(canonical kernel, artifact, plan, size env) of what ``build`` compiles for k at ``shapes``:
+    the options compile() takes on the GPU, float32 attention with split products (f32_x3) included."""
+    from . import compiler, reference
+    opts = {}
+    if allow_tf32:
+        opts["allow_tf32"] = True
+    if deterministic:
+        opts["deterministic"] = True
+    if same_bits:
+        # the cross vendor mode (docs/CROSS_VENDOR.md): what K.compile(..., deterministic=True,
+        # math="round_once", order_free=True, portable_tensor_cores=True) builds
+        k, _ = compiler._order_free_kernel(k)
+        opts.update(deterministic=True, math="round_once", portable_tc=True)
+    ck, in_map, _ = ir.canonicalize(k)
+    if compiler._f32_x3(ck, opts):
+        # what compile() builds on the GPU: float32 attention products as three float16 products
+        # (X3_SOURCE). Without it a build checked the IEEE product, whose tiles hold no float16 parts
+        # (sm_75 float32 head dim 128: 65536 B here against 98304 B on a real T4).
+        opts["f32_x3"] = True
+    key = compiler.kernel_key(k, "triton", opts)
+    with compiler._lock:
+        art = compiler._memory.get(key)
+        if art is None:
+            art = compiler._build(ck, "triton", opts, key)
+            compiler._memory[key] = art
+    env_user = reference.bind_sizes(k, {n: tuple(s) for n, s in shapes.items()})
+    env = {}
+    for b in k.inputs:
+        cb = next(x for x in ck.inputs if x.name == in_map[b.name])
+        for su, sc in zip(b.shape, cb.shape):
+            if isinstance(sc, ir.Sym):
+                env[sc.name] = env_user[su.name]
+    return ck, art, art.plan, env
+
+
+def plan_env(k: ir.Kernel, shapes: Dict[str, Sequence[int]], **kw):
+    """(plan, size env) that ``build`` plans for k at ``shapes`` (keywords as ``build``'s
+    allow_tf32, deterministic, same_bits): the plan compile() builds on the GPU, so a float32
+    attention is the split product plan wherever compile() takes it."""
+    _, _, p, env = _plan(k, shapes, **kw)
+    return p, env
 
 
 def ladder_applies(cc) -> bool:

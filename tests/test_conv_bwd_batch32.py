@@ -49,7 +49,9 @@ F32_WGRAD = {
 }
 
 
-def test_bf16_input_grad_table_has_the_batch32_entries():
+def test_bf16_input_grad_table_has_the_batch32_entries(monkeypatch):
+    # FWD_DGRAD_TILES itself: Triton 3.9 and later replace some entries (FWD_DGRAD_TILES_TRITON)
+    monkeypatch.setattr(CB, "_triton_release", lambda: (3, 6))
     for key, (_, new) in B16_DGRAD.items():
         assert CB.fwd_dgrad_config(torch.bfloat16, False, key, key[3], key[4]) == new, key
 

@@ -65,9 +65,50 @@ KCP = 1 << 30    # k per block on a task's own packed copy (one block: measured 
 # 2 threads: 64 x 1024 x 1024, dX = dY W, 0.71 ms packed, 0.61 ms in place; 1024 x 64 x 1024, dW,
 # 0.55 ms packed, 0.79 ms in place)
 INPLACE_K = 256
+PKT = 64   # k per block of the transposing pack (_pack)
+# NARROW only: an A whose k stride is at least this many bytes is copied into contiguous rows
+# before the panel tiles read it (_impl_mm32; a weight gradient dW = dY^T X). Measured on the AMD
+# EPYC 7R13 of the S7 host, 2 threads, 1024 x 64 x 1024 (k stride 4 KiB): 0.88 ms read in place,
+# 0.76 ms copied
+ACOPY_K_STRIDE = 256
 SR = 96          # rows of float32 accumulators a task keeps between k blocks (S)
 SW = 4 * 32      # columns per row of S (four panels)
 _I = _nt.int64
+
+
+def _narrow_registers() -> bool:
+    """Whether the code numba emits has 512 bytes of vector registers rather than 2 KiB: x86 without
+    AVX-512 (16 registers of 32 bytes: AVX2, as the AMD EPYC 7R13 of the S7 bench host) and arm64
+    (32 of 16 bytes). The tiles above keep up to 24 accumulators of 16 float32 (MR rows by two
+    panels, MV_ROWS rows by four): 24 of the 32 zmm registers of AVX-512, but 48 ymm registers on
+    AVX2, which LLVM spills to the stack and reloads on every k step. Read from numba's own target
+    features (NUMBA_CPU_NAME / NUMBA_CPU_FEATURES included), so it matches the code it compiles.
+    TRUESTAR_MM32_NARROW=1 or 0 forces it (tests compare both forms on one machine)."""
+    import os
+    import platform
+    v = os.environ.get("TRUESTAR_MM32_NARROW", "").strip()
+    if v in ("0", "1"):
+        return v == "1"
+    if platform.machine().lower() not in ("x86_64", "amd64", "x86", "i686"):
+        return True
+    try:
+        from numba.core.registry import cpu_target
+        feats = cpu_target.target_context.codegen()._tm_features.split(",")
+    except Exception:   # noqa: BLE001  (a numba without that attribute: the host's own features)
+        try:
+            import llvmlite.binding as _b
+            return not _b.get_host_cpu_features().get("avx512f", False)
+        except Exception:   # noqa: BLE001
+            return False
+    return "+avx512f" not in feats
+
+
+# NARROW: every tile runs with at most 6 accumulators of 16 float32 (12 of the 16 ymm registers of
+# AVX2, the others free for the broadcast and the B vectors): half panels (16 columns) of up to MRN
+# rows, or, for at most MV_ROWS rows, whole panels of those rows (_rows_tiles, _swap_chunk). Every lane still runs its own element's sequence (k in order, one
+# fused multiply add per product), so the bits are those of the wide tiles.
+NARROW = _narrow_registers()
+MRN = 6          # rows of a half panel tile in the narrow form (12 ymm accumulators on AVX2)
 
 
 # ----------------------------------------------------------------------------- register tiles
@@ -321,19 +362,24 @@ def _pack(B, Bl, p0, p1, p2, j0, np_, K, N):
                 for c in range(nc, PW):
                     dst[c] = 0.0
         else:
-            # columns read along k (a weight's rows): each column's k run is read in order
-            for c in range(PW):
-                if c < nc:
-                    if sk == 4:
-                        src = _crow(B, b0 + (c0 + c) * sn, K)
-                        for k in range(K):
-                            Bl[(p * K + k) * PW + c] = src[k]
+            # columns read along k (a weight's rows): a transpose, in blocks of PKT values of k, so
+            # the PKT rows of the panel it writes (PKT x 128 bytes) stay in L1 while every column
+            # fills its lane of them (a column's whole k run at once wrote K rows of 128 bytes per
+            # column: past L1 from K = 384). A copy: the values, and so the bits, are the same.
+            for kb in range(0, K, PKT):
+                kn = min(PKT, K - kb)
+                for c in range(PW):
+                    if c < nc:
+                        if sk == 4:
+                            src = _crow(B, b0 + (c0 + c) * sn + 4 * kb, kn)
+                            for k in range(kn):
+                                Bl[(p * K + kb + k) * PW + c] = src[k]
+                        else:
+                            for k in range(kb, kb + kn):
+                                Bl[(p * K + k) * PW + c] = B[p0, p1, p2, k, c0 + c]
                     else:
-                        for k in range(K):
-                            Bl[(p * K + k) * PW + c] = B[p0, p1, p2, k, c0 + c]
-                else:
-                    for k in range(K):
-                        Bl[(p * K + k) * PW + c] = 0.0
+                        for k in range(kb, kb + kn):
+                            Bl[(p * K + k) * PW + c] = 0.0
 
 
 @numba.njit(inline="always")
@@ -382,6 +428,27 @@ def _ep_block(C, r0, r1, j0, nc, bias, ep, X, Y, biased=False):
 # serial and parallel branches) it made each cpu_mm32 entry compile 2 to 3 times longer, same bits.
 @numba.njit(cache=True)
 def _rows_tiles(A, C, q0, i0, i1, maxr, npan, pb, ps, sbk, j0, nc, S, kcb, bias, ep, X, Y):
+    """_rows_tiles_core, or with NARROW registers the same columns in narrow tiles: half panels
+    of MRN rows, or whole panels when there are at most MV_ROWS rows. Each slice of columns is a
+    call of its own with its own epilogue (elementwise: the same values in any slicing)."""
+    if not NARROW or npan == 0:
+        _rows_tiles_core(A, C, q0, i0, i1, maxr, npan, pb, ps, sbk, j0, nc, S, kcb, bias, ep, X, Y)
+        return
+    few = i1 - i0 <= MV_ROWS
+    end = j0 + nc
+    for p in range(npan):
+        for h in range(1 if few else 2):
+            jj = j0 + p * PW + h * (PW // 2)
+            if jj >= end:
+                return
+            w = PW if few else PW // 2
+            ncq = min(w, end - jj)
+            _rows_tiles_core(A, C, q0, i0, i1, MV_ROWS if few else MRN, 1 if few else 0, pb + p * ps + 64 * h,
+                             ps, sbk, jj, ncq, S, kcb, bias, ep, X, Y)
+
+
+@numba.njit(cache=True)
+def _rows_tiles_core(A, C, q0, i0, i1, maxr, npan, pb, ps, sbk, j0, nc, S, kcb, bias, ep, X, Y):
     """Tiles of rows i0 .. i1 (relative to q0) against npan panels at pb, for C's columns j0 ..
     j0 + nc. k runs in blocks of kcb (a block of the panels stays in the core's L1 cache for every
     tile of rows), each block resuming the float32 accumulators the block before stored in S (SW
@@ -479,9 +546,14 @@ def _panel_task(A, B, C, q0, f, nblk, gsz, nr, N, S):
         else:
             e = i1
         p2 = r2 if B.strides[2] != 0 else 0
-        if B.strides[4] == 4 and nc == npan * PW and K > INPLACE_K:
+        if B.strides[4] == 4 and nc == npan * PW and K > INPLACE_K and not NARROW:
             # contiguous columns and many k: the block read in place, k in blocks of KC (a block
-            # of B's rows stays in cache for every tile of rows; packing it cost more)
+            # of B's rows stays in cache for every tile of rows; packing it cost more). Not with
+            # NARROW registers: there a half panel tile reads 64 bytes per row of B, rows one row
+            # stride apart, and a row stride of 4 KiB (1024 float32 columns) puts every row of a k
+            # block in the same L1 set (measured on the AMD EPYC 7R13 of the S7 host, 2 threads,
+            # 64 x 1024 x 1024, dX = dY W: 1.41 ms in place, 0.78 ms packed). A copy either way:
+            # the same values in the same k order, so the same bits.
             pb = np.int64(B.ctypes.data) + p0 * B.strides[0] + p1 * B.strides[1] + p2 * B.strides[2] + 4 * j0
             _rows_tiles(A, C, q0, i, e, MR, npan, pb, 4 * PW, B.strides[3], j0, nc, S, KC, S, -1, S, S)
         else:
@@ -520,8 +592,31 @@ def _swap_chunk(B, C, nr, At, nmb, g0, g1, S):
             pw = np.int64(B.ctypes.data) + n0 * B.strides[4] + k0 * B.strides[3]
             for mb in range(nmb):
                 psi = pS + ((g - g0) * nmb + mb) * MR * ss
-                _tile(2, nv, pw, B.strides[4], B.strides[3], pat + 4 * (mb * 2 * K * PW + k0 * PW), 4 * K * PW,
-                      4 * PW, kc, psi, ss, psi if kb > 0 else 0, ss, 2)
+                pat0 = pat + 4 * (mb * 2 * K * PW + k0 * PW)
+                if NARROW:
+                    # four half panel tiles of the same rows (NARROW: 6 accumulators each)
+                    for h in range(4):
+                        off = (h // 2) * 4 * K * PW + 64 * (h % 2)
+                        ph = psi + 64 * h
+                        _tile(0, nv, pw, B.strides[4], B.strides[3], pat0 + off, 4 * K * PW, 4 * PW, kc,
+                              ph, ss, ph if kb > 0 else 0, ss, 2)
+                else:
+                    _tile(2, nv, pw, B.strides[4], B.strides[3], pat0, 4 * K * PW, 4 * PW, kc, psi, ss,
+                          psi if kb > 0 else 0, ss, 2)
+    if C.itemsize == 4 and C.strides[1] == 4:
+        # a float32 C with contiguous rows: each row's columns of the chunk written in one run, the
+        # bits with the canonical NaN (as _put stores them), no branch per value (64 x 256 x 1024
+        # on the AMD EPYC 7R13 of the S7 host, 2 threads: 0.37 ms with _put, 0.30 ms)
+        na = g0 * MR
+        nb = min(N, g1 * MR)
+        pc = np.int64(C.ctypes.data)
+        for mb in range(nmb):
+            m0 = mb * 2 * PW
+            for u in range(min(2 * PW, nr - m0)):
+                row = numba.carray(_pi32(pc + (m0 + u) * C.strides[0] + 4 * na), (nb - na,))
+                for c in range(nb - na):
+                    row[c] = _f32bits(S[(((c // MR) * nmb + mb) * MR + c % MR) * SW + u])
+        return
     for g in range(g0, g1):
         n0 = g * MR
         nv = min(MR, N - n0)
@@ -616,11 +711,43 @@ def _impl_mm32(A, B, C, q0, nr):
     nt = max(1, min(nth, ntask))
     if nr * N * K < SERIAL:
         nt = 1
+    if NARROW and not by_row and A.strides[3] >= ACOPY_K_STRIDE and N >= 2 * PW and nt > 1:
+        # A read along k at a large stride (a weight gradient dW = dY^T X: dY's rows are A's k):
+        # every k step of a tile reads a new cache line, and a stride of 4 KiB puts a k block's
+        # lines in one L1 set. A copied once into contiguous rows (Ac[i, k] = A's row q0 + i) and
+        # the tiles read that: a copy, the same values in the same k order, so the same bits.
+        # Measured: see ACOPY_K_STRIDE.
+        Ac = _empty32(nr * K)
+        nrb = (nr + 15) // 16
+        for c in numba.prange(nrb):
+            _acopy_rows(A, Ac, q0, c * 16, min(nr, c * 16 + 16))
+        A2 = Ac.reshape((1, 1, nr, K))
+        for th in numba.prange(nt):
+            _panel_range(A2, B, C, 0, th * ntask // nt, (th + 1) * ntask // nt, nblk, gsz, nr, N)
+        _keep(Ac)
+        return
     if nt == 1:     # on the calling thread: no parallel launch
         _panel_range(A, B, C, q0, 0, ntask, nblk, gsz, nr, N)
         return
     for th in numba.prange(nt):
         _panel_range(A, B, C, q0, th * ntask // nt, (th + 1) * ntask // nt, nblk, gsz, nr, N)
+
+
+@numba.njit(inline="always")
+def _acopy_rows(A, Ac, q0, u0, u1):
+    """Ac[u K + k] = A's flattened row q0 + u at k, rows u0 .. u1 (at most 16): k outer, so each k
+    reads the rows' neighbouring values of one line of A once."""
+    R0, R1, R2, K = A.shape
+    sak = A.strides[3]
+    pas = np.empty(16, dtype=np.int64)
+    for u in range(u0, u1):
+        r = q0 + u
+        t = r // R2
+        pas[u - u0] = np.int64(A.ctypes.data) + (t // R1) * A.strides[0] + (t % R1) * A.strides[1] \
+            + (r % R2) * A.strides[2]
+    for k in range(K):
+        for u in range(u0, u1):
+            Ac[u * K + k] = numba.carray(_pf32(pas[u - u0] + k * sak), (1,))[0]
 
 
 @numba.njit(cache=True)
@@ -715,7 +842,9 @@ def _pnl_task(A, C, q0, f, nblk, gsz, nr, gp, maxr, npn, pp, ps, sbk, S, kcb, bi
             jp = j0 + p * PW
             ncp = min(PW, N - jp)
             if ncp <= PW // 2:
-                _rows_tiles(A, C, q0, i0, i1, MH, 0, pp + (p0 + p) * ps, ps, sbk, jp, ncp, S, kcb, bias, ep, X, Y)
+                # MH rows keep 24 vectors of 8 float32 on AVX2 (NARROW): MRN rows there
+                _rows_tiles(A, C, q0, i0, i1, MRN if NARROW else MH, 0, pp + (p0 + p) * ps, ps, sbk, jp, ncp, S, kcb,
+                            bias, ep, X, Y)
             else:
                 _rows_tiles(A, C, q0, i0, i1, MR, 1, pp + (p0 + p) * ps, ps, sbk, jp, ncp, S, kcb, bias, ep, X, Y)
 

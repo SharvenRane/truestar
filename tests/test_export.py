@@ -238,8 +238,8 @@ def _with_version(blob: bytes, version: int) -> bytes:
 
 
 def test_unknown_versions_are_loud(small_blob):
-    with pytest.raises(S.ArtifactError, match=r"version 3.*newer truestar"):
-        S.loads(_with_version(small_blob, 3))
+    with pytest.raises(S.ArtifactError, match=r"version 4.*newer truestar"):
+        S.loads(_with_version(small_blob, 4))
     with pytest.raises(S.ArtifactError, match="unsupported artifact format version 0"):
         S.loads(_with_version(small_blob, 0))
 

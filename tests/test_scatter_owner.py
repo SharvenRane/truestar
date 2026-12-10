@@ -2,7 +2,7 @@
 
 A dim 0 ``scatter_add`` whose index repeats one id per row (an embedding gradient) runs as one stable
 counting sort of the ids and one prange iteration per output row adding its rows in increasing
-position. These tests hold it to the column walker it replaces (``TRUESTAR_SCATTER_OWNER=0``) and to
+position. These tests hold it to the column walker it replaces (``gather_native.SCATTER_OWNER = False``) and to
 torch's CPU ``scatter_add_``, bit for bit: random ids, many duplicates, a single id, mostly empty
 segments, negative ids, NaN payloads, infinities and -0, strided operands, every integer index type
 and one or two threads. Out of range ids are refused as before, and every scatter of one call that
@@ -37,9 +37,9 @@ def _bits(t):
 
 
 def _walker(x, i, src, monkeypatch):
-    monkeypatch.setenv("TRUESTAR_SCATTER_OWNER", "0")
+    monkeypatch.setattr(GN, "SCATTER_OWNER", False)
     got = GN.scatter_add({"dim": 0}, [x, i, src], "numba")
-    monkeypatch.delenv("TRUESTAR_SCATTER_OWNER")
+    monkeypatch.setattr(GN, "SCATTER_OWNER", True)
     return got
 
 
@@ -229,7 +229,7 @@ def test_compiled_embedding_gradients_sort_the_shared_ids_once(monkeypatch):
         assert all(torch.equal(_bits(a), _bits(b)) for a, b in zip(outs, again))
     other = torch.randint(0, 300, (700,), generator=_g(9))  # new ids in the same buffers: sorted again
     assert not torch.equal(cp([other, d])[1], outs[1])
-    monkeypatch.setenv("TRUESTAR_SCATTER_OWNER", "0")
+    monkeypatch.setattr(GN, "SCATTER_OWNER", False)
     old = compile_program(prog, "cpu", "float32")([ids, d])
     for a, b in zip(outs, old):
         assert torch.equal(_bits(a), _bits(b))

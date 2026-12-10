@@ -491,7 +491,10 @@ def _rms_forward(spec) -> bool:
 
 def test_fused_plan_of_a_llama_step():
     """What each fusion removes, on the plan of a two block Llama step in bfloat16 with AdamW."""
-    step = _llama_step()
+    # without weight copies (on by default for bfloat16 since 2026-12-08): the counts below are of the
+    # update outputs, the param and its two moments; a copy is one more output of the same kernels,
+    # and the plan with copies is held by the weight copy tests below
+    step = _llama_step(weight_copies=False)
     old, old_steps = _specs(step, OFF)
     new, new_steps = _specs(step, ROWS)
     # by default the parts that compute a row reduction inside a kernel with other work are left

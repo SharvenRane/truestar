@@ -198,7 +198,7 @@ def _flat(t, pre=""):
 
 @needs_cuda
 @needs_gloo
-def test_cuda_replica_holds_one_gradient_copy_and_no_first_call_leftovers(tmp_path):
+def test_cuda_replica_holds_one_gradient_copy_and_no_first_call_leftovers(tmp_path, monkeypatch):
     """Fail before (2026-12-01, base 6a40e635): the update ran with the backward outputs alive and a
     bucket staged through the host came back as a second device tensor of the bucket's size.
 
@@ -241,7 +241,7 @@ def test_cuda_replica_holds_one_gradient_copy_and_no_first_call_leftovers(tmp_pa
     for k in got[0]["params"]:
         assert torch.equal(got[0]["params"][k], got[1]["params"][k]), k
     sys.path.insert(0, HERE)
-    os.environ["TRUESTAR_GRAPHS"] = "off"
+    monkeypatch.setenv("TRUESTAR_GRAPHS", "off")   # this process only for this test: later tests in the worker keep automatic graphs
     net, loss = _mlp()
     dev = torch.device("cuda:0")
     ref = truestar.train_step(loss, optim.AdamW(lr=1e-3), clip=1.0, executor="cuda", accumulate=world)

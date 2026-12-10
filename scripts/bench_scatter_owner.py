@@ -1,5 +1,5 @@
 """Speed of the CPU row scatter by owner computes gather (compiler/scatter_owner.py) against the
-column walker it replaces (compiler/gather_native.py with TRUESTAR_SCATTER_OWNER=0, or the torch
+column walker it replaces (compiler/gather_native.py with SCATTER_OWNER = False, or the torch
 step where the walker declines a long index) and against torch's own scatter_add_.
 
 usage: PYTHONPATH=src python scripts/bench_scatter_owner.py [--json out.json] [--reps 15]
@@ -41,11 +41,11 @@ def _time(fn, reps, warm=3):
 
 
 def _walker(x, i, src):
-    os.environ["TRUESTAR_SCATTER_OWNER"] = "0"
+    GN.SCATTER_OWNER = False
     try:
         got = GN.scatter_add({"dim": 0}, [x, i, src], "numba")
     finally:
-        os.environ.pop("TRUESTAR_SCATTER_OWNER", None)
+        GN.SCATTER_OWNER = True
     if got is None:      # the walker declines a long index: the torch step (deterministic) runs it
         return x.clone().scatter_add_(0, i, src), "torch step"
     return got[0], "column walker"

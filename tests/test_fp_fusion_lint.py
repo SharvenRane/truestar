@@ -30,12 +30,14 @@ PINNED = {
     ("compiler/fused_ce.py", "meta"): "_launch's callers pass dict(..., enable_fp_fusion=False)",
     ("compiler/conv_bwd.py", "self.meta"): "_Run.__init__ sets enable_fp_fusion=False in it",
     ("compiler/gather_native.py", "meta"): "_index_copy_launches builds every launch's meta with enable_fp_fusion=False",
+    ("compiler/index_copy_strided.py", "meta"): "_launch builds its meta with enable_fp_fusion=False",
 }
 
 # (file, the subscripted callee): subscript calls that are not Triton launches
 NOT_TRITON = {
     ("compiler/gather_native.py", "_numba_kernels()"): "numba CPU kernel tuple",
-    ("compiler/conv_bwd.py", "k"): "the C launcher of a binary compiled by self.fn[...] (pinned) in _Run",
+    ("compiler/conv_bwd.py", "d"): "the C launch of a binary compiled by self.fn[...] (pinned) in _Run, in the lean launch's form",
+    ("compiler/conv_bwd.py", "o"): "the C launch of a binary compiled by self.fn[...] (pinned) in _Run, in Triton 3.6's spread form",
     ("compiler/lower.py", "rules or RULES"): "lowering rule table (or the caller's own)",
     ("compiler/runtime.py", "iref.IMPLS"): "reference implementation table",
     ("kernel/compiler.py", "make_launch(c)"): "tuple of Python closures",
@@ -162,3 +164,17 @@ def test_the_native_index_copy_launches_carry_the_pin(rows, fused, n, monkeypatc
     i = torch.arange(rows, device="cuda")
     _, launches = GN._index_copy_launches(x, 0, i, torch.ones(rows, 8, device="cuda"))
     assert len(launches) == n and all(meta.get("enable_fp_fusion") is False for *_, meta in launches)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA (the launch is built for a CUDA tensor)")
+def test_the_strided_index_copy_launch_carries_the_pin():
+    """The PINNED entry for index_copy_strided's ``**meta``: its one launch passes enable_fp_fusion=False."""
+    pytest.importorskip("triton")
+    from truestar.compiler import index_copy_strided as ICS
+    x = torch.zeros(2, 3, 16, 8, device="cuda")
+    src = torch.ones(2, 1, 5, 8, device="cuda")[:, :, :3].transpose(1, 2)      # strided [2, 3, 1, 8]
+    i = torch.tensor([4], device="cuda")
+    pl = ICS.plan(x, 2, i, src)
+    assert pl is not None
+    *_, meta = ICS._launch(x, 2, i, src, pl, torch.zeros(1, dtype=torch.int8, device="cuda"))
+    assert meta.get("enable_fp_fusion") is False

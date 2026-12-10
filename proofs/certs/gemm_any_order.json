@@ -1,0 +1,32 @@
+{
+  "schema": "truestar.errcert",
+  "version": 1,
+  "id": "gemm_any_order",
+  "title": "gemmbound: per call enclosure radius of a float32 GEMM, any_order_float32 (c1, c0, SAFETY)",
+  "claim": "Every entry of a float32 GEMM computed as float32 sums of rounded float32 products in any order or tree (n = K roundings per term, K + 1 with a bias) is within r = (c1 (P_hat + K eta / 2) + c0) SAFETY of the exact product, P_hat = fl(|A| |B| (+ |bias|)) computed in float32, with r evaluated in float64 as enclose_matmul does.",
+  "assumptions": [
+    "the standard model with gradual underflow: fl(x op y) = (x op y)(1 + d) + e, |d| <= 2^-24, |e| <= eta / 2 for a product, e = 0 for an addition",
+    "no overflow; no Strassen like algorithm, no TF32 or narrower products",
+    "the radius is evaluated in float64 with rounding to nearest (four roundings)"
+  ],
+  "basis": ["proofs/lean-analysis/TruestarAnalysis/TreeBound.lean: tree_bound, pow_sub_one_le_gamma", "src/truestar/gemmbound.py module docstring"],
+  "grid": {"K": {"union": [{"range": [1, 512]}, {"geom": [512, 8388606, 8]}]}, "bias": [0, 1]},
+  "let": [["u", "pow2(-24)"], ["eta", "pow2(-149)"], ["n", "K + bias"], ["g", "gamma(n, u)"], ["k", "1 / (1 - n * u)"]],
+  "scales": {"P": "the exact |A| |B| (+ |bias|) entry", "PH": "P_hat, its float32 value as computed"},
+  "model": [
+    {"name": "C", "op": "exact", "note": "the exact entry of A B (+ bias)"},
+    {"name": "c_hat", "op": "sum_rounded", "of": "C", "n": "n", "u": "u", "scale": "P", "eta": "eta / 2", "count": "K"},
+    {"name": "p_hat", "op": "sum_rounded", "of": "P", "n": "n", "u": "u", "scale": "P", "eta": "eta / 2", "count": "K",
+     "nonneg": true, "value_scale": "PH"}
+  ],
+  "hypotheses": [],
+  "steps": [
+    {"id": "err", "rule": "sum_any_order", "args": {"def": "c_hat"}, "fact": ["dist", "c_hat", "C"],
+     "bound": {"P": "g", "1": "(1 + g) * K * eta / 2"}},
+    {"id": "p_up", "rule": "nonneg_lower", "args": {"def": "p_hat"}, "fact": ["le", "P"],
+     "bound": {"PH": "k", "1": "k * K * eta / 2"}},
+    {"id": "radius", "rule": "substitute", "uses": ["err", "p_up"], "fact": ["dist", "c_hat", "C"],
+     "bound": {"PH": "g * k", "1": "g * k * K * eta / 2 + (1 + g) * K * eta / 2"}}
+  ],
+  "conclusion": {"fact": ["dist", "c_hat", "C"], "link": "gemmbound.any_order", "cover": "dominate"}
+}

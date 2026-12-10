@@ -16,6 +16,7 @@ from truestar.interop.safetensors import save_file
 from truestar.quant import ckpt
 from truestar.quant import formats as F
 from truestar.quant import native as QN
+from gpucaps import fp8
 
 cuda = pytest.mark.skipif(not torch.cuda.is_available(), reason="quantized kernels need CUDA")
 V, D, I, H, KV, L = 64, 128, 256, 2, 1, 2
@@ -271,6 +272,7 @@ def test_compiled_fp8_block_model_on_cuda_passes_end_to_end_at_the_existing_bar(
 
 
 @cuda
+@fp8
 def test_a_planted_fp8_error_at_real_bug_size_is_still_refused(tmp_path, monkeypatch):
     """Rule 19: a quant_linear output off by 2^-7 relative (an epilogue scale read through a 7 bit
     mantissa; 14x the largest region error measured on the correct model, 0.00056), with the

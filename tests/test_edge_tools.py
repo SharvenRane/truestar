@@ -188,9 +188,9 @@ def test_firstdiff_names_the_first_changed_tensor_in_file_order(tmp_path):
     b = {k: v.clone() for k, v in a.items()}
     b["layers.2"][1, 3] = torch.nextafter(b["layers.2"][1, 3], torch.tensor(9.0))
     b["layers.10"] += 1.0
-    torch.save(a, tmp_path / "a.pt")
+    torch.save(a, tmp_path / "a.pt")      # pickle dumps of a trusted run: the opt in (0.5, docs/SAFE_LOADING.md)
     torch.save(b, tmp_path / "b.pt")
-    rep = compare_files(str(tmp_path / "a.pt"), str(tmp_path / "b.pt"))
+    rep = compare_files(str(tmp_path / "a.pt"), str(tmp_path / "b.pt"), allow_pickle=True)
     f = rep.first
     assert f.name == "layers.2" and f.n_diff == 1 and f.max_ulp == 1 and f.first_index == [1, 3]
     assert rep.status == "divergent"
@@ -198,7 +198,7 @@ def test_firstdiff_names_the_first_changed_tensor_in_file_order(tmp_path):
     ref = {k: v.double() for k, v in a.items()}
     torch.save(ref, tmp_path / "r.pt")
     rep = compare_files(str(tmp_path / "a.pt"), str(tmp_path / "b.pt"), str(tmp_path / "r.pt"),
-                        "natural")
+                        "natural", allow_pickle=True)
     assert [r.name for r in rep.rows] == ["embed", "layers.2", "layers.10"]
     assert rep.rows[2].err_a == 0.0 and abs(rep.rows[2].err_b - 1.0) < 1e-6  # float32 a + 1
 
@@ -234,15 +234,22 @@ def test_firstdiff_reads_safetensors_and_npz(tmp_path):
 
 
 def test_firstdiff_cli_exit_codes(tmp_path):
-    torch.save({"x": torch.ones(3)}, tmp_path / "a.pt")
-    torch.save({"x": torch.ones(3)}, tmp_path / "b.pt")
-    torch.save({"x": torch.tensor([1.0, 1.0, 2.0])}, tmp_path / "c.pt")
-    assert _cli("firstdiff", str(tmp_path / "a.pt"), str(tmp_path / "b.pt")).returncode == 0
-    p = _cli("firstdiff", str(tmp_path / "a.pt"), str(tmp_path / "c.pt"), "--format", "agent")
+    from truestar.interop.safetensors import save_file
+
+    save_file({"x": torch.ones(3)}, str(tmp_path / "a.safetensors"))
+    save_file({"x": torch.ones(3)}, str(tmp_path / "b.safetensors"))
+    save_file({"x": torch.tensor([1.0, 1.0, 2.0])}, str(tmp_path / "c.safetensors"))
+    assert _cli("firstdiff", str(tmp_path / "a.safetensors"), str(tmp_path / "b.safetensors")).returncode == 0
+    p = _cli("firstdiff", str(tmp_path / "a.safetensors"), str(tmp_path / "c.safetensors"), "--format", "agent")
     assert p.returncode == 1
     doc = json.loads(p.stdout)
     assert doc["first_divergent"]["name"] == "x" and doc["first_divergent"]["first_index"] == [2]
-    assert _cli("firstdiff", str(tmp_path / "a.pt"), str(tmp_path / "nope.pt")).returncode == 2
+    assert _cli("firstdiff", str(tmp_path / "a.safetensors"), str(tmp_path / "nope.pt")).returncode == 2
+    torch.save({"x": torch.ones(3)}, tmp_path / "a.pt")    # 0.5: a pickle dump needs --allow-pickle
+    p = _cli("firstdiff", str(tmp_path / "a.pt"), str(tmp_path / "b.safetensors"))
+    assert p.returncode == 2 and "TS1980" in p.stderr
+    assert _cli("firstdiff", str(tmp_path / "a.pt"), str(tmp_path / "b.safetensors"),
+                "--allow-pickle").returncode == 0
 
 
 # ----------------------------------------------------------------------------- bits gate
@@ -485,10 +492,12 @@ def test_evalcert_cli_round_trip(tmp_path):
 def test_mcp_first_divergence_and_bits_check_round_trip(tmp_path):
     from truestar.mcp_server import call_tool
 
-    torch.save({"a": torch.ones(3), "b": torch.zeros(2)}, tmp_path / "x.pt")
-    torch.save({"a": torch.ones(3), "b": torch.tensor([0.0, 1e-30])}, tmp_path / "y.pt")
-    doc, err = call_tool("first_divergence", {"a_path": str(tmp_path / "x.pt"),
-                                              "b_path": str(tmp_path / "y.pt")})
+    from truestar.interop.safetensors import save_file
+
+    save_file({"a": torch.ones(3), "b": torch.zeros(2)}, str(tmp_path / "x.safetensors"))
+    save_file({"a": torch.ones(3), "b": torch.tensor([0.0, 1e-30])}, str(tmp_path / "y.safetensors"))
+    doc, err = call_tool("first_divergence", {"a_path": str(tmp_path / "x.safetensors"),
+                                              "b_path": str(tmp_path / "y.safetensors")})
     assert not err and doc["command"] == "firstdiff" and doc["first_divergent"]["name"] == "b"
     doc, err = call_tool("migrate_check", {"recorded_path": str(tmp_path), "root": str(tmp_path),
                                            "model_path": "m.py"})
@@ -546,10 +555,13 @@ def test_firstdiff_order_file_keeps_unlisted_tensors_and_never_echoes_lines(tmp_
     'identical') and any line of the file came back as a row name."""
     from truestar.firstdiff import compare_files
 
-    torch.save({"l0": torch.ones(2), "l1": torch.ones(2)}, tmp_path / "a.pt")
-    torch.save({"l0": torch.ones(2), "l1": torch.zeros(2)}, tmp_path / "b.pt")
+    from truestar.interop.safetensors import save_file
+
+    save_file({"l0": torch.ones(2), "l1": torch.ones(2)}, str(tmp_path / "a.safetensors"))
+    save_file({"l0": torch.ones(2), "l1": torch.zeros(2)}, str(tmp_path / "b.safetensors"))
     (tmp_path / "order.txt").write_text("l0\nAPI_KEY=not_a_tensor\n")
-    rep = compare_files(str(tmp_path / "a.pt"), str(tmp_path / "b.pt"), order=str(tmp_path / "order.txt"))
+    rep = compare_files(str(tmp_path / "a.safetensors"), str(tmp_path / "b.safetensors"),
+                        order=str(tmp_path / "order.txt"))
     names = [r.name for r in rep.rows]
     assert names == ["l0", "l1"] and rep.first.name == "l1"
     assert "API_KEY=not_a_tensor" not in json.dumps(rep.as_dict())

@@ -127,6 +127,9 @@ _NO_SAMPLE = (None, "", "0", "0.0", b"", b"0", b"0.0")
 _NO_CHECKSUMS = (None, "", "0", "off", "OFF", "no", "false", b"", b"0", b"off", b"OFF", b"no", b"false")
 
 VERDICT_COPY_MAX = 4        # up to this many one byte index verdicts are copied to the host one by one
+# False syncs a replay on the end of the whole graph instead of its index verdicts (a measurement hook,
+# not an environment switch since 2026-12-09: tests and benchmarks set it).
+EARLY_VERDICT = True
 
 
 def _byte_flags(flags) -> bool:
@@ -140,6 +143,16 @@ def _verdict_host(flags) -> torch.Tensor:
     return torch.zeros(max(1, len(flags)), dtype=dt, pin_memory=True)
 
 
+def _side_by_side(flags) -> bool:
+    """True when the one byte flags are consecutive bytes of one device storage, in order."""
+    if len(flags) < 2:
+        return False
+    st = flags[0].untyped_storage().data_ptr()
+    p0 = flags[0].data_ptr()
+    return all(f.is_contiguous() and f.untyped_storage().data_ptr() == st and f.data_ptr() == p0 + k
+               for k, f in enumerate(flags))
+
+
 def _copy_verdicts(flags, host) -> None:
     """Copy the index verdicts into ``host`` (inside the recording). Up to VERDICT_COPY_MAX one byte
     flags go one device to host copy each, with no kernel: the stack and int32 cast before one copy
@@ -147,6 +160,12 @@ def _copy_verdicts(flags, host) -> None:
     stack, cast to the host dtype, and one copy. The host words read nonzero exactly where a flag is
     nonzero, either way."""
     n = len(flags)
+    if host.dtype == torch.int8 and _byte_flags(flags) and _side_by_side(flags):
+        # the index_copy verdicts of one call sit side by side in its flag arena (runtime._flag_slot):
+        # one copy for all of them
+        f0 = flags[0].reshape(1).view(torch.int8)
+        host[:n].copy_(f0.as_strided((n,), (1,)), non_blocking=True)
+        return
     if host.dtype == torch.int8 and n <= VERDICT_COPY_MAX and _byte_flags(flags):
         for k, f in enumerate(flags):
             host[k:k + 1].copy_(f.reshape(1).view(torch.int8), non_blocking=True)
@@ -440,10 +459,10 @@ class GraphedProgram:
         at that point: every check is a top level step that has run), but its host side turnaround
         overlaps the steps after the checks (a decode block's projections and MLP, 2026-12-06: the
         GPU sat idle about 37 us per call of a 425 us batch 8 step on an A10G). Not with compiled in
-        sentinels (``flags``: they need the whole run) or with TRUESTAR_GRAPH_EARLY_VERDICT=0.
+        sentinels (``flags``: they need the whole run) or with ``graphs.EARLY_VERDICT = False``.
         Returns a dict that holds the event under "event" once the recording placed it."""
         out: dict = {}
-        if not pending or flags is not None or os.environ.get("TRUESTAR_GRAPH_EARLY_VERDICT", "1") == "0":
+        if not pending or flags is not None or not EARLY_VERDICT:
             return out
         n = len(pending)
         top = {id(op[0]) for op in self.cp.plan._ops}
