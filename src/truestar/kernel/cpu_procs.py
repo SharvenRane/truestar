@@ -20,6 +20,11 @@ closes their pipes and they exit, giving back their memory (about 300 MB each). 
 starts a new set. Any new job cancels the timer, so a compile burst keeps the same workers. A forked
 child drops the parent's workers (it closes its copies of their pipe ends) and starts its own on demand.
 
+Workers run at the lowest CPU priority (``NICE``, POSIX only): they inherit the program's CPU
+affinity, so at its own priority a compile still running (a warm_start kernel this program never
+calls, say) took cores from the program's threads in the calls after its first one. At nice 19 a
+worker runs on a core the program leaves idle, as it is while the program waits for that job.
+
 A worker compiling a generated kernel gives the shared kernels' symbols a placeholder address
 (cpu_shared.stub_symbols): it never runs the kernel, and numba's cache keeps the object code
 before linking, so the calling process links the real shared kernels when it loads it.
@@ -45,6 +50,7 @@ jobs_sent = [0]                          # jobs handed to workers (tests read it
 _orphans: list = []                      # a forked child's copy of the parent's pool, never used
 pools_started = [0]                      # worker sets started (tests read it)
 IDLE_S = 30.0                            # default seconds without a job before the workers exit
+NICE = 19                                # CPU priority of a worker (_lower_priority): the lowest
 
 
 def workers() -> int:
@@ -386,9 +392,21 @@ def _run(job):
     return path
 
 
+def _lower_priority() -> int:
+    """Lower this worker's CPU priority to NICE (POSIX ``os.nice``; elsewhere nothing). Returns the
+    new niceness, or -1 when the OS has no such call or refused it."""
+    if not hasattr(os, "nice"):
+        return -1
+    try:
+        return os.nice(max(0, NICE - os.nice(0)))
+    except OSError:
+        return -1
+
+
 def _serve() -> None:
     inp, out = sys.stdin.buffer, sys.stdout.buffer
     sys.stdout = sys.stderr      # nothing a job prints may reach the pipe
+    _lower_priority()
     while True:
         try:
             job = _recv(inp)

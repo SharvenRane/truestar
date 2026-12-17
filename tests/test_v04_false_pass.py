@@ -552,16 +552,29 @@ def test_ir6_compiled_cuda_fully_masked_row_is_zero_like_torch():
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")
-def test_ir6_compiled_cuda_masked_sdpa_stays_one_attention_kernel():
+def test_ir6_compiled_cuda_masked_sdpa_stays_one_attention_kernel(monkeypatch):
     from truestar import ir
-    from truestar.compiler import compile_program
+    from truestar.compiler import compile_program, lower
     from truestar.kernel.triton_backend import AttentionPlan
     name, m, args, _ = _compiled_masked_cases()[0]
-    p = ir.import_module(m, tuple(a.float() if a.dtype == torch.float64 else a for a in args))
-    cp = compile_program(p, "cuda", "float32")
+    f32 = tuple(a.float() if a.dtype == torch.float64 else a for a in args)
+    # the boolean mask's range reduction kernels of the l5s3 design (compiler/lower.py
+    # mask_live_ranges, PLAN_06 M7: first and last live key, live count, interior run) run before
+    # the attention: four kernels, then the one attention kernel holding the dead row select;
+    # without them (MASK_RANGES False) the attention is the only kernel, as before
+    for ranges, count in ((True, 5), (False, 1)):
+        monkeypatch.setattr(lower, "MASK_RANGES", ranges)
+        cp = compile_program(ir.import_module(m, f32), "cuda", "float32")
+        kernels = [s for s in cp.plan.steps if s.kind == "kernel"]
+        assert len(kernels) == count and isinstance(kernels[-1].ck.art.plan, AttentionPlan)
+        assert kernels[-1].ck.art.plan.dead is not None
+    # a float (additive) mask has no live ranges: still the one attention kernel
+    monkeypatch.setattr(lower, "MASK_RANGES", True)
+    _, mf, argsf, _ = _compiled_masked_cases()[1]
+    cp = compile_program(ir.import_module(mf, tuple(a.float() if a.dtype == torch.float64 else a for a in argsf)),
+                         "cuda", "float32")
     kernels = [s for s in cp.plan.steps if s.kind == "kernel"]
     assert len(kernels) == 1 and isinstance(kernels[0].ck.art.plan, AttentionPlan)
-    assert kernels[0].ck.art.plan.dead is not None
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")

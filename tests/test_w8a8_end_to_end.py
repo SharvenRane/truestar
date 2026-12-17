@@ -42,6 +42,22 @@ def _folder(tmp_path, spec, monkeypatch):
     return qdir
 
 
+def _fp8_refused_here(spec):
+    """True on a GPU below sm_89 for an fp8 spec: the activation quantizer runs on the e4m3 hardware
+    path and refuses there by name (TS1890, no other format is run in its place), so the end to end
+    runs below assert that refusal instead of a model result."""
+    return spec == "fp8_e4m3:b128" and torch.cuda.get_device_capability() < (8, 9)
+
+
+def _assert_fp8_refused(tmp_path, monkeypatch, spec, dt, exdt):
+    from truestar.compiler import CompiledExecutor
+    from truestar.quant.kernels import QuantKernelError
+    with pytest.raises(QuantKernelError, match="TS1890"):
+        qdir = _folder(tmp_path, spec, monkeypatch)
+        lm = models.from_pretrained(qdir, dtype=dt, executor=CompiledExecutor("cuda", exdt))
+        lm(_ids())
+
+
 def _scale_off(monkeypatch, rel=0.01):
     """A wrong quantized kernel: its scales are ``rel`` off, and its own first call check is off."""
     real = QN.run
@@ -57,6 +73,8 @@ def _scale_off(monkeypatch, rel=0.01):
 @pytest.mark.parametrize("dt,exdt", [("f16", "float16"), ("bf16", "bfloat16")])
 def test_a_correct_w8a8_model_passes_end_to_end_on_cuda(tmp_path, monkeypatch, spec, dt, exdt):
     from truestar.compiler import CompiledExecutor
+    if _fp8_refused_here(spec):
+        return _assert_fp8_refused(tmp_path, monkeypatch, spec, dt, exdt)
     qdir = _folder(tmp_path, spec, monkeypatch)
     lm = models.from_pretrained(qdir, dtype=dt, executor=CompiledExecutor("cuda", exdt))
     assert lm.info.quant == spec
@@ -70,6 +88,8 @@ def test_a_correct_w8a8_model_passes_end_to_end_on_cuda(tmp_path, monkeypatch, s
 def test_a_w8a8_kernel_with_a_1pct_scale_error_is_refused_on_cuda(tmp_path, monkeypatch, spec, dt, exdt):
     from truestar.compiler import CompiledExecutor
     from truestar.compiler.runtime import ProgramMismatchError
+    if _fp8_refused_here(spec):
+        return _assert_fp8_refused(tmp_path, monkeypatch, spec, dt, exdt)
     qdir = _folder(tmp_path, spec, monkeypatch)
     _scale_off(monkeypatch)
     lm = models.from_pretrained(qdir, dtype=dt, executor=CompiledExecutor("cuda", exdt))

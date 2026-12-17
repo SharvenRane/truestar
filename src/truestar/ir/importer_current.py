@@ -210,7 +210,70 @@ def _erfinv(c, a):
     if data is None:
         _unsupported(c, "erfinv of a value that depends on an input (only a value computed from constants is "
                         "supported: it is folded at import in float64)")
-    return _t(c, "erfinv", torch.special.erfinv(data.to(torch.float64)), x.type.dtype)
+    flat = data.to(torch.float64).reshape(-1).tolist()
+    folded = torch.tensor([erfinv64(v) for v in flat], dtype=torch.float64).reshape(data.shape)
+    return _t(c, "erfinv", folded, x.type.dtype)
+
+
+_ERFINV_DIGITS = 110
+
+
+def _pi_decimal(ctx: Context) -> Decimal:
+    """pi by Machin's formula, 16 atan(1/5) - 4 atan(1/239), each atan by its series, in ``ctx``."""
+    def atan_inv(n: int) -> Decimal:
+        x = ctx.divide(Decimal(1), Decimal(n))
+        x2, term, total, k = ctx.multiply(x, x), x, x, 1
+        eps = Decimal(10) ** -(ctx.prec + 2)
+        while abs(term) > eps:
+            term = ctx.minus(ctx.multiply(term, x2))
+            k += 2
+            total = ctx.add(total, ctx.divide(term, Decimal(k)))
+        return total
+    return ctx.subtract(ctx.multiply(Decimal(16), atan_inv(5)), ctx.multiply(Decimal(4), atan_inv(239)))
+
+
+def _erf_decimal(x: Decimal, ctx: Context, two_over_sqrt_pi: Decimal) -> Decimal:
+    """erf(x) by its Maclaurin series, sum (-1)^n x^(2n+1) / (n! (2n+1)), in ``ctx`` (whose precision
+    covers the series' largest term, about exp(x^2), for |x| up to 6)."""
+    x2 = ctx.multiply(x, x)
+    power, total, n = x, x, 0
+    eps = Decimal(10) ** -(ctx.prec + 2)
+    while True:
+        n += 1
+        power = ctx.divide(ctx.minus(ctx.multiply(power, x2)), Decimal(n))
+        term = ctx.divide(power, Decimal(2 * n + 1))
+        total = ctx.add(total, term)
+        if abs(term) < eps and n > 2:
+            break
+    return ctx.multiply(two_over_sqrt_pi, total)
+
+
+def erfinv64(y: float) -> float:
+    """erfinv of a float64 ``y``, the same double on every machine: Newton's method on erf in decimal
+    arithmetic at _ERFINV_DIGITS digits (the decimal module is correctly rounded on every platform),
+    started from torch's float64 erfinv, then one correctly rounded conversion to float64. torch's own
+    float64 erfinv goes through the C library and gave other last bits on x86_64 and arm64
+    (1.1630870719457722 and 1.163087071945772 for erfinv(0.9), Gemma 3n's cut), so a program that
+    folds it had other kernel constants on another CPU. +-1 give +-inf, |y| > 1 and NaN give NaN,
+    and a zero keeps its sign."""
+    y = float(y)
+    if y != y or abs(y) > 1.0:
+        return math.nan
+    if abs(y) == 1.0:
+        return math.copysign(math.inf, y)
+    if y == 0.0:
+        return y
+    ctx = Context(prec=_ERFINV_DIGITS)
+    two_over_sqrt_pi = ctx.divide(Decimal(2), _pi_decimal(ctx).sqrt(ctx))
+    yd = Decimal(y)
+    x = Decimal(float(torch.special.erfinv(torch.tensor(y, dtype=torch.float64))))
+    for _ in range(64):
+        step = ctx.divide(ctx.subtract(_erf_decimal(x, ctx, two_over_sqrt_pi), yd),
+                          ctx.multiply(two_over_sqrt_pi, ctx.exp(ctx.minus(ctx.multiply(x, x)))))
+        x = ctx.subtract(x, step)
+        if step == 0 or abs(step) <= abs(x).scaleb(-(_ERFINV_DIGITS - 10)):
+            break
+    return float(x)
 
 
 def _var(c, a, root: bool):

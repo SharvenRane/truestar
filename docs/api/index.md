@@ -51,7 +51,7 @@ New here? Start with [GETTING_STARTED.md](../GETTING_STARTED.md), then the
 | [`truestar.rlpair`](truestar_rlpair.md) | RL trainer and sampler logprobs compared | 19 | 19 |
 | [`truestar.rlpair_xvendor`](truestar_rlpair_xvendor.md) | RL rollout on one device or vendor, trainer on another | 14 | 14 |
 | [`truestar.changepack`](truestar_changepack.md) | upgrade packs that carry their own revalidation | 13 | 13 |
-| [`truestar.referee`](truestar_referee.md) | the CPU referee for verifiable inference | 12 | 12 |
+| [`truestar.referee`](truestar_referee.md) | the CPU referee for verifiable inference | 28 | 28 |
 | [`truestar.live`](truestar_live.md) | exact redundancy at run time: twin runs and lockstep votes | 23 | 23 |
 | [`truestar.medpath`](truestar_medpath.md) | a medical imaging inference path with the same bits end to end | 31 | 31 |
 | [`truestar.medpath.dicom`](truestar_medpath_dicom.md) | an integer only reader for uncompressed grayscale DICOM | 5 | 5 |

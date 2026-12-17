@@ -8,6 +8,12 @@ import textwrap
 import threading
 
 import pytest
+import platform as _platform
+
+# torch's own CPU kernels on arm64 (torch 2.15 on a Graviton3, 0.6 J4, local_agents/DONE_06_L9.md):
+# strict, so a torch that fixes them fails here and the mark is removed
+_TORCH_ARM64 = pytest.mark.xfail(_platform.machine().lower() in ("arm64", "aarch64"), strict=True,
+                                 reason="torch on arm64: " + "float32 tanh up to 1324 ulp off (0.56 on x86_64), so the forward check of backward_model.py is SUSPECT")
 import torch
 
 import truestar
@@ -563,6 +569,7 @@ def _envelope_ok(doc, command):
     json.dumps(doc, allow_nan=False)
 
 
+@_TORCH_ARM64
 def test_mcp_grad_check_blames_backward_only_bug(client, tmp_path):
     model = _example(tmp_path, "backward_model.py")
     res = client.call("grad_check", {"model_path": model, "backends": ["cpu"]})

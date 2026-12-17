@@ -385,7 +385,7 @@ def _fp4_weights():
 def test_fp4_layers_pass_float64_first_call_check():
     """Each imported MXFP4 / NVFP4 weight on the FP4 kernel (W4A4, tl.dot_scaled): the first call of each
     input shape is checked against the float64 product of the dequantized operands within the derived
-    bound (verdict a); a second call of the same shape is not rechecked. Below sm_90 an NVFP4 layer is
+    bound (verdict a); a second call of the same shape is not rechecked. Below sm_100 an NVFP4 layer is
     refused with TS1890 before anything compiles (tests/gpucaps.py), checked in place of its result,
     and every MXFP4 layer still runs."""
     from truestar.quant import verify as V
@@ -409,7 +409,7 @@ def test_fp4_layers_pass_float64_first_call_check():
             lin2(_x(16, w.shape[1], 3))
         assert err.value.check.code == "TS460"
     assert "ct_mxfp4" in seen     # the MXFP4 fixture runs on every GPU the kernels support
-    print("fp4 layers checked:", seen, "refused with TS1890 (NVFP4 below sm_90):", refused)
+    print("fp4 layers checked:", seen, "refused with TS1890 (NVFP4 below sm_100):", refused)
 
 
 @cuda
@@ -469,7 +469,7 @@ def test_load_into_replaces_linears_with_checked_kernels():
         assert y.shape == (4, 128) and bool(torch.isfinite(y).all())
         assert model[0].checks[0].ok and model[2].checks[0].ok and model[1].checks[0][1] <= 1
         return
-    # below sm_90 (NVFP4) or sm_89 (MXFP8 E4M3) the layers run one by one: each refused one is checked
+    # below sm_100 (NVFP4) or sm_89 (MXFP8 E4M3) the layers run one by one: each refused one is checked
     # for its TS1890 refusal and the next layer takes a fresh input, so every format the GPU has still runs
     h = model[0](_x(4, 256, 2))
     assert h.shape == (4, 128) and bool(torch.isfinite(h).all()) and model[0].checks[0].ok

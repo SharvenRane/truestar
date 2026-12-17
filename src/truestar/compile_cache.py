@@ -153,6 +153,22 @@ def install_triton_dir() -> Optional[str]:
 # ----------------------------------------------------------------------------- keys
 
 
+def _py_sources(top: str) -> List[str]:
+    """Every ``*.py`` file under ``top`` (symbolic links to directories not followed), in the order
+    ``sorted(Path(top).rglob("*.py"))`` gives: by path components, case folded where the platform
+    folds case. One os.scandir walk: cheaper than the pathlib walk, which built a Path per entry."""
+    found, stack = [], [top]
+    while stack:
+        with os.scandir(stack.pop()) as it:
+            for e in it:
+                if e.is_dir(follow_symlinks=False):
+                    stack.append(e.path)
+                elif e.name.endswith(".py"):
+                    found.append(e.path)
+    found.sort(key=lambda p: os.path.normcase(p).split(os.sep))
+    return found
+
+
 def source_digest() -> str:
     """sha256 over the Truestar sources a compiled program and its checks depend on (the compiler,
     kernel and IR packages), so an edit of any of them never reuses a record made before it."""
@@ -161,9 +177,9 @@ def source_digest() -> str:
         base = Path(__file__).parent
         h = hashlib.sha256()
         for pkg in ("compiler", "kernel", "ir"):
-            for p in sorted((base / pkg).rglob("*.py")):
-                h.update(p.relative_to(base).as_posix().encode() + b"\0")
-                h.update(p.read_bytes())
+            for p in _py_sources(str(base / pkg)):
+                h.update(os.path.relpath(p, base).replace(os.sep, "/").encode() + b"\0")
+                h.update(Path(p).read_bytes())
         h.update((base / "compile_cache.py").read_bytes())
         _src_digest = h.hexdigest()
     return _src_digest
@@ -286,6 +302,19 @@ def _cpu_acc() -> str:
     return cpu_backend.acc_mode()
 
 
+def _split_small_m_on() -> bool:
+    try:
+        from .lumen.gemm_f32 import split_small_m_on
+        return split_small_m_on()
+    except Exception:  # noqa: BLE001 (a bad value is refused at the GEMM, not here)
+        return True
+
+
+def _hopper_mma_on() -> bool:
+    from . import hopper_mma
+    return hopper_mma.enabled()
+
+
 def _flags() -> Dict[str, Any]:
     import torch
     from .kernel import verify
@@ -304,6 +333,12 @@ def _flags() -> Dict[str, Any]:
             "lumen": "on" if os.environ.get("TRUESTAR_LUMEN", "0") == "1" else "off", "tune": os.environ.get("TRUESTAR_TUNE"),
             # Lumen decode attention on or off (lumen/decode.py): other kernels than the Triton decode, other bits
             "lumen_decode": "on" if os.environ.get("TRUESTAR_LUMEN_DECODE", "0") == "1" else "off",
+            # the small M split order of the strict float32 GEMM (lumen/gemm_f32.py): other bits and
+            # another workspace; keyed only when on, so every record made with it off keeps its key
+            **({"lumen_split_small_m": "on"} if _split_small_m_on() else {}),
+            # sm_90 dots on Triton's wgmma instead of mma.sync (hopper_mma): other bits there; keyed
+            # only when on, so every record made with the default keeps its key
+            **({"hopper_wgmma": "on"} if not _hopper_mma_on() else {}),
             # kernels with several outputs on, off or forced: another set of kernels (compiler/lower.py)
             "multi_output": os.environ.get("TRUESTAR_MULTI_OUTPUT"),
             # the CPU loop nests on or off: on, a CPU program groups an optimizer update into one kernel
@@ -361,6 +396,7 @@ def _flags() -> Dict[str, Any]:
             "linattn_decode": os.environ.get("TRUESTAR_LINATTN_DECODE") or "fast",
             # IR lowering choices (ir/attention_grad.py, ir/fused_ce.py): another set of ops, other bits
             "fused_attention_grad": "off" if os.environ.get("TRUESTAR_FUSED_ATTENTION_GRAD", "1") == "0" else "on",
+            "pw_grad16": "on" if os.environ.get("TRUESTAR_PW_GRAD16", "0").strip().lower() in ("1", "on", "true", "yes") else "off",
             "linear_ce": "off" if os.environ.get("TRUESTAR_LINEAR_CROSS_ENTROPY", "1").strip().lower()
             in ("0", "off", "false", "no") else "on",
             # which tuning candidates finish decides the launch config (the order free parameters only
@@ -375,6 +411,7 @@ def _flags() -> Dict[str, Any]:
                                                   "TRUESTAR_METAL_ATT_GROUP", "TRUESTAR_METAL_ATT_TILE")],
             # the optimizer update inside the weight gradient kernel on or off (compiler/lower.py)
             "wgrad_update": os.environ.get("TRUESTAR_WGRAD_UPDATE"),
+            "wgrad_fuse_max_k": os.environ.get("TRUESTAR_WGRAD_FUSE_MAX_K"),
             "conv_tail": os.environ.get("TRUESTAR_CONV_TAIL"),
             # programmatic dependent launch: other launches, other kernel binaries (kernel/compiler.py)
             "pdl": os.environ.get("TRUESTAR_PDL")}
@@ -546,6 +583,14 @@ def _warn(msg: str) -> None:
 
 def load(key: str) -> Optional[Dict[str, Any]]:
     """The record for key, or None (missing; or unreadable: warned TS1351, counted, deleted)."""
+    got = load_sealed(key)
+    return None if got is None else got[0]
+
+
+def load_sealed(key: str) -> Optional[Tuple[Dict[str, Any], bool]]:
+    """(the record for key, whether its seal holds), or None as for ``load``. The seal is the keyed
+    hash of the body with this machine's receipt key (``seal``): False when the record has none,
+    another one, or the key cannot be read; only a sealed record's check receipt is reused."""
     path = programs_dir() / f"{key}.json"
     try:
         raw = path.read_bytes()
@@ -574,14 +619,20 @@ def load(key: str) -> Optional[Dict[str, Any]]:
         os.utime(path)                  # least recently used order for trim()
     except OSError:
         pass
-    return body
+    s = rec.get("seal")
+    want = seal(body)
+    if not s or want is None:
+        return body, False
+    import hmac
+    return body, hmac.compare_digest(str(s), want)
 
 
 def store(key: str, body: Dict[str, Any]) -> None:
     """Write the record of ``key`` atomically (temporary file, then replace) and trim the cache once.
 
-    The body is stored with ``key`` and a ``created`` time added, wrapped with the format version
-    and the sha256 of the body.
+    The body is stored with ``key`` and a ``created`` time added, wrapped with the format version,
+    the sha256 of the body and its seal (the keyed hash with this machine's receipt key, when that
+    key can be read).
 
     Args:
         key: the program record key, also the file name.
@@ -591,6 +642,9 @@ def store(key: str, body: Dict[str, Any]) -> None:
     d.mkdir(parents=True, exist_ok=True)
     body = dict(body, key=key, created=time.time())
     rec = {"format": FORMAT, "body": body, "digest": _digest(body)}
+    s = seal(body)
+    if s is not None:
+        rec["seal"] = s
     path = d / f"{key}.json"
     tmp = path.with_suffix(f".{os.getpid()}.{threading.get_ident()}.tmp")
     tmp.write_text(json.dumps(rec, indent=1, sort_keys=True), encoding="utf-8")
@@ -618,7 +672,7 @@ def replace(tmp: Path, path: Path, tries: int = 20) -> None:
 
 class Stats:
     """Counters of this process's compile cache use: hits, misses, rejected, stores, mismatched,
-    evicted and rechecks.
+    evicted, rechecks, reused and refused receipts.
     """
     def __init__(self):
         self.reset()
@@ -628,6 +682,133 @@ class Stats:
         self.hits = self.misses = self.rejected = self.stores = self.mismatched = 0
         self.evicted = 0
         self.rechecks = 0       # a record from another process, verified again and found equal
+        self.reused = 0         # a check receipt of another process reused (TS1356)
+        self.receipt_refused = 0   # a receipt whose seal failed: the call was checked again (TS1357)
+
+
+# ----------------------------------------------------------------------------- check receipts
+#
+# Owner decision 2026-12-10: the float64 check runs on the first ever call per exact key; a later
+# process reuses the stored result (the check receipt) instead of checking again. The key is the
+# record key above (the program with its weights, the compile options and switches, the input
+# signature or values, the GPU model and its driver, the stack: Truestar's sources, torch, CUDA,
+# Triton and the rest of truestar.toolchain) plus the sha256 of every kernel binary the checked
+# call launched, which the reusing process compares with the binaries its own run launched. The
+# receipt is sealed with a keyed hash (HMAC SHA256) under a key kept outside the cache directory;
+# a receipt whose seal fails (edited, written by another machine, no key) or that cannot be read
+# is never reused: the call is checked again and a new receipt written. TRUESTAR_RECHECK=1 checks
+# every first call of a new process again, as before this decision (TS1355).
+
+RECEIPT_VERSION = 1
+RECEIPT_KEY_BYTES = 32
+_seal_keys: Dict[str, Optional[bytes]] = {}
+
+
+def recheck_forced() -> bool:
+    """True when TRUESTAR_RECHECK is 1, on, true or yes (any case): no receipt is reused."""
+    return os.environ.get("TRUESTAR_RECHECK", "0").strip().lower() in ("1", "on", "true", "yes")
+
+
+def receipt_key_path() -> Path:
+    """The file of this machine's receipt key: TRUESTAR_RECEIPT_KEY_FILE, else
+    ``~/.config/truestar/receipt.key``. Outside the cache directory on purpose, so a cache directory
+    copied or edited elsewhere cannot carry a valid seal."""
+    p = os.environ.get("TRUESTAR_RECEIPT_KEY_FILE")
+    return Path(p) if p else Path.home() / ".config" / "truestar" / "receipt.key"
+
+
+def _seal_key() -> Optional[bytes]:
+    """The receipt key (RECEIPT_KEY_BYTES random bytes), made on first use with owner only
+    permissions; None when it cannot be read or made, or has another size (then nothing is sealed
+    and no receipt is reused)."""
+    path = receipt_key_path()
+    k = str(path)
+    if k in _seal_keys:
+        return _seal_keys[k]
+    key = None
+    try:
+        try:
+            key = path.read_bytes()
+        except FileNotFoundError:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            try:
+                fd = os.open(str(path), os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0), 0o600)
+            except FileExistsError:       # another process made it this moment
+                key = path.read_bytes()
+            else:
+                with os.fdopen(fd, "wb") as f:
+                    f.write(os.urandom(RECEIPT_KEY_BYTES))
+                key = path.read_bytes()
+    except OSError:
+        key = None
+    if key is not None and len(key) != RECEIPT_KEY_BYTES:
+        key = None
+    _seal_keys[k] = key
+    return key
+
+
+def seal(body: Dict[str, Any]) -> Optional[str]:
+    """HMAC SHA256 of the record body under this machine's receipt key, or None without a key."""
+    key = _seal_key()
+    if key is None:
+        return None
+    import hmac
+    return hmac.new(key, json.dumps(body, sort_keys=True).encode(), hashlib.sha256).hexdigest()
+
+
+def make_receipt(env: Dict[str, Any], program: str, binaries: Iterable[str]) -> Dict[str, Any]:
+    """The check receipt stored in a record: the date the check ran (UTC), the GPU, its driver, the
+    stack, the program digest and the sorted sha256 of the kernel binaries the checked run launched.
+
+    Args:
+        env: ``environment(device)`` of the checking process.
+        program: the program digest (``program_hash``).
+        binaries: the binary digests (truestar._binsink).
+    """
+    import datetime
+    stack = {k: env.get(k) for k in ("format", "truestar", "sources", "codegen", "tune", "torch", "cuda",
+                                     "triton", "toolchain")}
+    return {"version": RECEIPT_VERSION,
+            "date": datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="seconds"),
+            "gpu": env.get("gpu"), "driver": env.get("driver"), "stack": stack, "program": program,
+            "binaries": sorted(binaries)}
+
+
+def receipt_refusal(body: Dict[str, Any], sealed: bool, env: Dict[str, Any], program: str) -> Optional[str]:
+    """Why the check receipt of ``body`` may not stand for this call's check, or None when it may.
+
+    Args:
+        body: the record body.
+        sealed: whether its seal holds (``load_sealed``).
+        env: ``environment(device)`` of this process.
+        program: this program's digest.
+    """
+    if recheck_forced():
+        return "TRUESTAR_RECHECK=1"
+    r = body.get("receipt")
+    if not isinstance(r, dict) or r.get("version") != RECEIPT_VERSION:
+        return "the record carries no check receipt"
+    if not sealed:
+        return "the receipt's seal does not hold (edited, made on another machine, or no receipt key)"
+    if r.get("program") != program:
+        return "the program digest differs"
+    if r.get("gpu") != env.get("gpu"):
+        return "the GPU model differs"
+    if r.get("driver") != env.get("driver"):
+        return "the driver differs"
+    if r.get("stack") != make_receipt(env, program, ())["stack"]:
+        return "the stack differs"
+    bins = r.get("binaries")
+    if not isinstance(bins, list) or any(not isinstance(b, str) or b.startswith("unknown:") for b in bins):
+        return "a kernel binary of the checked call has no digest"
+    return None
+
+
+def receipt_warn(reason: str, key: str) -> None:
+    """TS1357: a check receipt was found but refused for its seal; the call is checked again."""
+    stats.receipt_refused += 1
+    warnings.warn(f"[TS1357] truestar check receipt {key[:12]}: {reason}; the first call was checked against "
+                  f"float64 again and a new receipt written", CompileCacheWarning, stacklevel=4)
 
 
 stats = Stats()

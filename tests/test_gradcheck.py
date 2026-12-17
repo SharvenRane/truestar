@@ -7,6 +7,12 @@ import sys
 import textwrap
 
 import pytest
+import platform as _platform
+
+# torch's own CPU kernels on arm64 (torch 2.15 on a Graviton3, 0.6 J4, local_agents/DONE_06_L9.md):
+# strict, so a torch that fixes them fails here and the mark is removed
+_TORCH_ARM64 = pytest.mark.xfail(_platform.machine().lower() in ("arm64", "aarch64"), strict=True,
+                                 reason="torch on arm64: " + "float16 conv2d accumulates narrower than float32 (error 0.0023 of sum |a w|, 0.00012 on x86_64)")
 import torch
 import torch.nn.functional as F
 from torch import nn
@@ -146,6 +152,7 @@ def test_clean_models_report_clean(make, inp, dtype):
         assert r.first_divergent is None and not r.codes, rep.to_text()
 
 
+@_TORCH_ARM64
 def test_clean_float16_resnet_reports_clean():
     # Batch 4 at 64 x 64: layer4 sees a 2 x 2 map, so each of its BatchNorms normalizes over 16
     # values per channel. At batch 2 and 32 x 32 (1 x 1, 2 values) the float16 forward holds ReLU
@@ -264,6 +271,7 @@ def _portable_draw(seed, root_fault=0.0):
     return model.half(), x
 
 
+@_TORCH_ARM64
 def test_float16_parent_near_tie_mask_flip_is_suspect_not_divergent():
     """Portable draw 8 (float64 rand weights, so every CPU gets the same bits): every leaf replay
     is clean, the whole model replay is far off float64 because ReLU masks flip at near ties.
@@ -283,6 +291,7 @@ def test_float16_parent_near_tie_mask_flip_is_suspect_not_divergent():
     assert [a["kind"] for a in rep.to_agent()["next_actions"]] == ["accept_near_tie"]
 
 
+@_TORCH_ARM64
 def test_float16_parent_wrong_backward_on_a_tie_draw_stays_divergent():
     """The same draw with a 15% wrong backward in the model's own code (seen only by the whole
     model replay): the backend does not land on the mask forced rounded run, so TS180 stays."""

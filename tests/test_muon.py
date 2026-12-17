@@ -4,12 +4,14 @@ definition, faults named by TS1040 (docs/OPTIM.md "Muon", docs/TRAIN_NUMERICS.md
 
 import importlib.util
 import math
+from pathlib import Path
 
 import pytest
 import torch
 
 import truestar
 from truestar import Tensor, nn, optim
+from truestar.compiler.runtime import NearTieWarning
 from truestar.optim import muon as M
 
 F64 = torch.float64
@@ -178,14 +180,31 @@ def ce32(p: NET32.spec, x: Tensor["B", 16], y: Tensor["B", "i64"]) -> Tensor[()]
     return nn.cross_entropy(NET32(p, x), y)
 
 
-def _compiled_updates_are_orthogonal(executor):
+def _isa_free_inputs():
+    """Parameters and batch for the compiled CPU check whose bits are the same on x86_64 and arm64:
+    torch.randn of one seed gives other bits on a Graviton than on x86_64 (measured, 0.6 J4), so the
+    check ran on other data per ISA. torch.rand is a 24 bit integer times 2^-24, the same everywhere,
+    and the affine maps below are single IEEE operations, so they round alike everywhere."""
+    gen = torch.Generator().manual_seed(0)
+
+    def u(shape, scale):
+        return (torch.rand(*shape, generator=gen) * 2 - 1) * scale
+    p = {k: {kk: u(t.shape, 0.5 / math.sqrt(t.shape[-1]) if kk == "w" else 0.1) for kk, t in v.items()}
+         for k, v in NET32.init(seed=0).items()}
+    return p, u((64, 16), 1.5), torch.randint(0, 8, (64,), generator=gen)
+
+
+def _compiled_updates_are_orthogonal(executor, data=None):
     opt = optim.Muon(lr=0.02, weight_decay=0.01, adam_lr=3e-3)
-    p = {k: {kk: t.float() for kk, t in v.items()} for k, v in NET32.init(seed=0).items()}
     dev = "cuda" if executor == "cuda" else "cpu"
+    if data is None:
+        p = {k: {kk: t.float() for kk, t in v.items()} for k, v in NET32.init(seed=0).items()}
+        gen = torch.Generator().manual_seed(0)
+        x, y = torch.randn(64, 16, generator=gen), torch.randint(0, 8, (64,), generator=gen)
+    else:
+        p, x, y = data
     step = truestar.train_step(ce32, opt, executor=executor)
     ts = step.init({k: {kk: t.to(dev) for kk, t in v.items()} for k, v in p.items()})
-    gen = torch.Generator().manual_seed(0)
-    x, y = torch.randn(64, 16, generator=gen), torch.randint(0, 8, (64,), generator=gen)
     before = {k: v["w"].clone().cpu() for k, v in ts.params.items()}
     ts2, _ = step(ts, x.to(dev), y.to(dev))
     grad = truestar.grad(ce32, wrt="p")
@@ -201,7 +220,24 @@ def _compiled_updates_are_orthogonal(executor):
 @pytest.mark.slow
 @pytest.mark.skipif(not HAVE_NUMBA, reason="needs numba")
 def test_compiled_cpu_updates_pass_the_float64_verdict():
-    _compiled_updates_are_orthogonal("cpu")
+    _compiled_updates_are_orthogonal("cpu", _isa_free_inputs())
+
+
+_TIE_INPUTS = Path(__file__).parent / "data" / "muon_bf16_tie_inputs.pt"
+
+
+@pytest.mark.slow
+@pytest.mark.skipif(not HAVE_NUMBA, reason="needs numba")
+def test_compiled_cpu_bf16_step_on_the_saved_inputs():
+    """The inputs torch.randn gave the check above on a Graviton (saved: parameters, x, y). On them a
+    float32 accumulation order puts the operand of a bfloat16 rounding of the Newton Schulz step on
+    the other side of a midpoint than float64 does; the whole step was refused end to end on x86_64
+    and arm64 alike (%sub_7 3e-4 against a bar of 1.9e-6) while every region matched its own
+    reference (0.6 J4, local_agents/DONE_06_L9.md). The noise verdict now replays the stored 16 bit
+    roundings as decisions: the pick is a near tie, named by TS783, and the step passes."""
+    d = torch.load(_TIE_INPUTS)
+    with pytest.warns(NearTieWarning, match="grid"):
+        _compiled_updates_are_orthogonal("cpu", (d["p"], d["x"], d["y"]))
 
 
 @pytest.mark.skipif(not CUDA, reason="needs CUDA")

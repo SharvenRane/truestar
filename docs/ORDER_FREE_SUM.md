@@ -52,7 +52,7 @@ magnitude, and it costs one int64 add per term.
 | kernel IR `osum` on `cuda` and `rocm` | the tile reduction shapes (`tile_single`, `tile_looped`) of the Triton backend; the term is turned into its grid integer with exact float steps (two power of two scales, truncation, half even correction), the special values with one or reduction |
 | kernel IR `osum` on `cpu` | the numba backend rounds the body to float32, then the same integer steps |
 | kernel IR `osum` on `metal` | the rows and loops shapes: anchor and int64 total per thread, combined by an integer tree in threadgroup memory; the term grid, the int64 to float32 rounding and the final scaling done on the bits (no float conversion or subnormal rule of the GPU involved) |
-| float64 reference | an `osum` is a plain sum in float64. The two can differ by the grid error above, up to `n * 2**(L - 1)`: a row that cancels its large terms, [2^60, -2^60, 1], has osum 0 and float64 sum 1, and the first call check refuses such a program with `ProgramMismatchError` when the loss is over its tolerance (docs/SEMANTICS.md, SEM-OSUM-3) |
+| float64 reference | an `osum` is a plain sum in float64. The two can differ by the grid error above, up to `n * 2**(L - 1)`: a row that cancels its large terms, [2^60, -2^60, 1], has osum 0 and float64 sum 1, and the first call check holds an osum output to that bound (plus the float64 sum's own error): the loss is returned within it with the TS212 warning, an error over the bound is refused (docs/SEMANTICS.md, SEM-OSUM-3; docs/TOLERANCE.md, Order free sums) |
 
 A compiled executor turns the rewrite on with `same_bits=True` (CUDA only, docs/CROSS_VENDOR.md) or
 `policy_invariant=True` (every device, docs/ONPOLICY.md); both pass `order_free=True` to every

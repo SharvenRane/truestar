@@ -535,6 +535,12 @@ One known source of a TS1101 on a CPU: torch's `silu`, `gelu` and `sigmoid` give
 view than on a contiguous tensor for some widths, and the gate half of a fused `gate_up` output is a
 strided view. Apply the activation to `g.contiguous()`; the tree does not change your model.
 
+Attention runs batched matmuls over the heads, and a rank of tp=4 on a model with 4 heads holds one.
+torch's float32 batched matmul gives a head alone other bits than the same head among 4 on arm64, so
+the tree step runs every batched matmul of the model (two tensors of 3 or more dims with one batch
+shape) as `batched_tree` under `TreeBatchedMatmul`, forward and backward: each output a pairwise tree
+of single multiplies, whose bits do not depend on the batch count. The plain step leaves them to torch.
+
 ## Tensor parallel layers at GEMM speed: `treedot` (2026-12-09)
 
 `truestar.parallel.treedot` keeps a canonical tree above a tensor core leaf, so a sharded layer costs a
@@ -616,7 +622,7 @@ Every code with its fix: [ERRORS.md](ERRORS.md).
 restarts the job when one fails. Code: `src/truestar/parallel/launch.py`; tests: `tests/test_launch.py`.
 
 ```
-truestar launch --nproc 2 train.py --lr 3e-4
+truestar launch --nproc 2 train.py -- --lr 3e-4                       # -- before the script's own flags
 truestar launch --nproc 2 --max-restarts 3 train.py                     # restart after a failure
 truestar launch --nproc 2 --max-restarts 1 --restart-nproc 1 train.py   # elastic: go on with 1 rank
 # two machines: the same line on both, each with its node rank

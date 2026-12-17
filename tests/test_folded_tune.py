@@ -332,3 +332,144 @@ def test_a_slice_at_a_time_check_still_refuses_a_tile_with_other_bits_cuda(monke
     assert cfg == tb.default_config(p, env) and "folded check failed" in src
     assert torch.equal(out, ref)
     K.clear_memory_cache()
+
+
+def folded_static(dtype="float32", b=16, t=256, n=2048, k=512):
+    """The folded contraction a training step compiles: every size fixed, so no axis can be checked
+    a slice at a time (_fold_axes finds no symbol)."""
+    g = Graph()
+    x = g.input("x", (b, t, k), dtype)
+    w = g.input("w", (n, k), dtype)
+    (_, kern), = g.fuse({"y": x @ g.transpose(w, 0, 1)})
+    return kern
+
+
+def _room_after_the_call(monkeypatch, KC):
+    """A GPU room rule like a training step's first call: early in the call the whole folded check
+    does not fit (the peak so far is low), at the end of the call it does (the call's peak is known)."""
+    from truestar.kernel import verify
+    _settle(KC)                                  # nothing left over from another test
+    seen = {"late": False}
+    real = KC.CompiledKernel._same_output_bytes
+
+    def spy(self, got, L, a, b):
+        n = real(self, got, L, a, b)
+        seen["need"] = n
+        return n
+    monkeypatch.setattr(KC.CompiledKernel, "_same_output_bytes", spy)
+    old = verify.set_gpu_room(lambda nbytes, device: seen["late"] or nbytes < seen.get("need", 1 << 62))
+    return seen, lambda: verify.set_gpu_room(old)
+
+
+def _settle(KC):
+    """The end of the checked call (compiler/runtime.py); before 2026-12-10 there was none."""
+    fn = getattr(KC, "settle_folded", None)
+    return fn() if fn is not None else 0
+
+
+@gpu
+def test_a_cached_tile_without_room_at_the_launch_is_checked_at_the_end_of_the_call_cuda(monkeypatch, tmp_path):
+    """Fail before / pass after (llama1b block B4 on an L40S, 2026-12-10): a training step's
+    folded products have fixed sizes, so a cached tile whose whole check did not fit early in the
+    first call (and no slice can be checked) ran FOLDED_TILE for the whole process: with a warm
+    tune cache the two SwiGLU products took 2.7 ms each instead of 0.85, while a cold cache (whose
+    search has no room rule) got the tuned tile. The check now runs again at the end of the call,
+    under the same room rule: the cached tile is admitted with the default's bits."""
+    from truestar.kernel import compiler as KC
+    monkeypatch.setenv("TRUESTAR_CACHE_DIR", str(tmp_path))
+    monkeypatch.setenv("TRUESTAR_FOLDED_TUNE", "1")
+    K.clear_memory_cache()
+    KC.FOLDED_CHECKED.clear()
+    kern = folded_static()
+    x, w = _ins_f32()
+    probe = K.compile(kern, "cuda", tune=False, deterministic=True)
+    ref = probe(x=x, w=w)
+    (L0,) = probe._fast.values()
+    assert not probe._fold_axes(L0)          # fixed sizes: no slice at a time check
+    p, env = probe.art.plan, L0.env
+    d = tb.default_config(p, env)
+    planted = dict(d, BM=64, BN=128)
+    assert planted != d and tb.order_key(p, env, planted) == tb.order_key(p, env, d)
+    K.clear_memory_cache()
+    monkeypatch.setattr(tune, "load", lambda key, check=None: dict(planted))
+    seen, undo = _room_after_the_call(monkeypatch, KC)
+    try:
+        ck = K.compile(kern, "cuda", tune=True, deterministic=True)
+        out = ck(x=x, w=w)
+        (_, cfg, src), = ck.launch_configs()
+        assert cfg == d and "no GPU room" in src, (cfg, src)     # the launch itself: no room yet
+        seen["late"] = True
+        assert _settle(KC) == 1
+    finally:
+        undo()
+    (_, cfg, src), = ck.launch_configs()
+    assert cfg == planted and "pinned" not in src, (cfg, src)
+    assert torch.equal(out, ref)
+    assert torch.equal(ck(x=x, w=w), ref)    # the next call runs the cached tile, FOLDED_TILE's bits
+    K.clear_memory_cache()
+
+
+@gpu
+def test_a_check_at_the_end_of_the_call_still_refuses_a_tile_with_other_bits_cuda(monkeypatch, tmp_path):
+    """The late check is the same bitwise check: the planted split K tile is refused (TS1790) and
+    the launch keeps FOLDED_TILE. Without room at the end either, the default stays and nothing is
+    recorded."""
+    from truestar.kernel import compiler as KC
+    monkeypatch.setenv("TRUESTAR_CACHE_DIR", str(tmp_path))
+    monkeypatch.setenv("TRUESTAR_FOLDED_TUNE", "1")
+    K.clear_memory_cache()
+    KC.FOLDED_CHECKED.clear()
+    kern = folded_static()
+    x, w = _ins_f32()
+    probe = K.compile(kern, "cuda", tune=False, deterministic=True)
+    ref = probe(x=x, w=w)
+    (L0,) = probe._fast.values()
+    p, env = probe.art.plan, L0.env
+    planted = _plant(p, env)
+    K.clear_memory_cache()
+    _admit_split_plant(monkeypatch)
+    monkeypatch.setattr(tune, "load", lambda key, check=None: dict(planted))
+    seen, undo = _room_after_the_call(monkeypatch, KC)
+    try:
+        ck = K.compile(kern, "cuda", tune=True, deterministic=True)
+        ck(x=x, w=w)
+        assert _settle(KC) == 0                  # still no room at the end: the default stays
+        assert not KC.FOLDED_CHECKED             # and nothing is recorded
+        (_, cfg, src), = ck.launch_configs()
+        assert cfg == tb.default_config(p, env) and "no GPU room" in src, (cfg, src)
+        K.clear_memory_cache()
+        ck = K.compile(kern, "cuda", tune=True, deterministic=True)
+        ck(x=x, w=w)
+        seen["late"] = True
+        with pytest.warns(KC.FoldedTileRefused, match="TS1790"):
+            assert _settle(KC) == 0
+    finally:
+        undo()
+    (_, cfg, src), = ck.launch_configs()
+    assert cfg == tb.default_config(p, env) and "folded check failed" in src, (cfg, src)
+    assert torch.equal(ck(x=x, w=w), ref)
+    K.clear_memory_cache()
+
+
+@gpu
+def test_a_checked_first_call_settles_the_folded_checks_it_left_cuda(monkeypatch):
+    """compiler/runtime.py runs settle_folded at the end of a checked first call, under its room
+    rule, whenever a launch of the call left a folded check for later (fails before: no such step)."""
+    import torch.nn as nn
+    from truestar import ir as tir
+    from truestar.compiler import compile_program
+    from truestar.kernel import compiler as KC
+    from truestar.kernel import verify
+    calls = []
+    monkeypatch.setattr(KC, "folded_later", lambda: 1, raising=False)
+    # the room rule of the call is still installed when the checks settle
+    monkeypatch.setattr(KC, "settle_folded",
+                        lambda: calls.append(getattr(verify._ROOM, "fn", None) is not None) or 0,
+                        raising=False)
+    m = nn.Linear(64, 32).eval()
+    x = torch.randn(4, 64, generator=torch.Generator().manual_seed(1))
+    cp = compile_program(tir.import_module(m, (x,), name="lin"), "cuda", "float32")
+    cp([x.cuda()])
+    assert calls == [True]
+    cp([x.cuda()])                               # a later, unchecked call settles nothing
+    assert calls == [True]

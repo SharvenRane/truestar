@@ -136,8 +136,8 @@ def test_refused_replay_prints_nothing_of_its_own(monkeypatch, tmp_path):
     monkeypatch.setenv("TRUESTAR_COMPILE_CACHE", "inputs")
     f = truestar.native(_b32, executor=CompiledExecutor("cpu", "float32", verify="first"))
     f(X.float(), W.float())
-    real = CC.load
-    monkeypatch.setattr(CC, "load", lambda key: None if real(key) is None else dict(real(key), outputs="other"))
+    real = CC.load_sealed     # the replay reads through load_sealed; the seal verdict is kept, the bits are other
+    monkeypatch.setattr(CC, "load_sealed", lambda key: (lambda r: r and (dict(r[0], outputs="other"), r[1]))(real(key)))
     mismatched = CC.stats.mismatched
     g = truestar.native(_b32, executor=CompiledExecutor("cpu", "float32", verify="first"))
     with truestar.debug.capture() as got:

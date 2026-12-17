@@ -1,13 +1,13 @@
 """The CPU NaN rules (docs/SEMANTICS.md, SEM-ELEM-12; kernel/cpu_backend.NAN_RULE): in the plain
-loop nests a NaN that + - * /, a sum, sqrt, sin or cos make from non NaN operands is the x86 default
-NaN 0xFFC00000 (0xFFF8000000000000 in float64), 0 / 0 is _div's 0x7FC00000, and a NaN operand comes
+loop nests a NaN that + - *, a sum, sin or cos make from non NaN operands is the x86 default
+NaN 0xFFC00000 (0xFFF8000000000000 in float64), an output with a division or sqrt stores every NaN as
+0x7FC00000 (plain_store), and a NaN operand of the others comes
 back quieted with its sign and payload. x86_64 hardware gives these bits with the plain source; on
 arm64 the generated source routes the ops through helpers. The source checks run on every platform
-(the rule switched by hand), the bit checks on arm64, where the helpers are on."""
+(the rule switched by hand), the bit checks on both: x86_64 must give the bits the helpers give on arm64."""
 
 import math
 import os
-import platform
 import tempfile
 
 import pytest
@@ -21,8 +21,8 @@ from truestar import kernel as K  # noqa: E402
 from truestar.kernel import cpu_backend as cb  # noqa: E402
 from truestar.kernel import ir  # noqa: E402
 
-ARM = platform.machine().lower() in ("arm64", "aarch64")
-arm_only = pytest.mark.skipif(not ARM, reason="x86_64 hardware gives these bits with the plain source")
+# The bit checks run on both ISAs (0.6 J4): x86_64 with the plain source, arm64 with the helpers. An
+# arm64 only mark kept them off x86_64, where a stale expectation (div and sqrt) went unseen.
 
 X86_NAN, CANON = 0xFFC00000, 0x7FC00000
 N = 4099      # vector bodies and scalar tails on every thread
@@ -78,9 +78,12 @@ def test_rule_off_source_has_no_helpers_and_on_source_has_them(monkeypatch):
         assert f"_n{op}(a[i1], b[i1])" in on and "def _nmade(" in on
     assert "_ndiv(" not in _source(monkeypatch, _binary("div"), False)
     assert "_ndiv(a[i1], b[i1])" in _source(monkeypatch, _binary("div"), True)
-    for op in ("sqrt", "sin", "cos"):
+    for op in ("sin", "cos"):
         assert f"_n{op}(" not in _source(monkeypatch, _unary(op), False)
         assert f"_n{op}(a[i1])" in _source(monkeypatch, _unary(op), True)
+    # sqrt keeps _bsqrt (cpu_bits.sqrt), whose NaN is 0x7FC00000 on both ISAs (0.6 J4)
+    on = _source(monkeypatch, _unary("sqrt"), True)
+    assert "_nsqrt(" not in on and "_bsqrt(a[i1])" in on
 
 
 def test_rule_changes_the_cache_key_only_when_on(monkeypatch):
@@ -120,28 +123,37 @@ CASES = [
 ]
 
 
+def _isnan(bits):
+    return (bits & 0x7F800000) == 0x7F800000 and (bits & 0x007FFFFF) != 0
+
+
 def _spread(rows):
     """rows repeated over N elements: every row in vector bodies and in scalar tails."""
     return [rows[p % len(rows)] for p in range(N)]
 
 
-@arm_only
 @pytest.mark.parametrize("k,op", enumerate(("add", "sub", "mul", "div")))
 def test_arithmetic_nan_bits_at_every_position(monkeypatch, k, op):
     monkeypatch.setenv("TRUESTAR_VERIFY", "off")      # the bits are the check here
     rows = _spread(CASES)
     f = K.compile(_binary(op), "cpu")
     y = _bits(f(a=_f32([r[0] for r in rows]), b=_f32([r[1] for r in rows])))
-    assert y.tolist() == [r[2 + k] for r in rows]
+    want = [r[2 + k] for r in rows]
+    if op == "div":
+        # an output with a division stores every NaN as 0x7FC00000 (SEM-ELEM-12, plain_store),
+        # as x86_64 does: measured on a c7i (0.6 J4), inf / -inf and a NaN operand alike
+        want = [CANON if _isnan(w) else w for w in want]
+    assert y.tolist() == want
 
 
-@arm_only
 def test_unary_nan_bits_at_every_position(monkeypatch):
     monkeypatch.setenv("TRUESTAR_VERIFY", "off")
     xs = _spread([INF, NINF, 0xC0000000, PAY, NPAY, SNAN, ONE, NZERO])
     want = {"sin": [X86_NAN, X86_NAN, None, PAY, NPAY, 0x7FC00001, None, NZERO],
             "cos": [X86_NAN, X86_NAN, None, PAY, NPAY, 0x7FC00001, None, ONE],
-            "sqrt": [INF, X86_NAN, X86_NAN, PAY, NPAY, 0x7FC00001, ONE, NZERO]}
+            # an output with sqrt stores every NaN as 0x7FC00000 (SEM-ELEM-12, plain_store), as x86_64
+            # does (measured on a c7i, 0.6 J4)
+            "sqrt": [INF, CANON, CANON, CANON, CANON, CANON, ONE, NZERO]}
     for op, w in want.items():
         y = _bits(K.compile(_unary(op), "cpu")(a=_f32(xs)))
         for p in range(N):
@@ -150,7 +162,6 @@ def test_unary_nan_bits_at_every_position(monkeypatch):
                 assert y[p] == exp, (op, p, hex(y[p]))
 
 
-@arm_only
 def test_plain_sum_nan_bits(monkeypatch):
     monkeypatch.setenv("TRUESTAR_VERIFY", "off")
     monkeypatch.setenv("TRUESTAR_CPU_TILE", "0")      # the plain loop nest stores the sum's bits
@@ -165,7 +176,6 @@ def test_plain_sum_nan_bits(monkeypatch):
     assert y.tolist() == [X86_NAN, PAY, NPAY, INF, NINF, X86_NAN]
 
 
-@arm_only
 def test_float64_made_nan_is_negative(monkeypatch):
     monkeypatch.setenv("TRUESTAR_VERIFY", "off")
     f = K.compile(_binary("sub", "float64"), "cpu")

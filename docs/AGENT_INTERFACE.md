@@ -953,12 +953,14 @@ accepted only when it launched the recorded kernel binaries and returned the rec
 
 | code | severity | name | meaning |
 |---|---|---|---|
-| TS1350 | info | compile_cache_hit | a first call was accepted from a compile cache record that a verified call of this same process wrote or rechecked: the same kernel binaries ran and the outputs are bitwise equal to the recorded ones; a record from another process is never accepted this way (TS1355) |
+| TS1350 | info | compile_cache_hit | a first call was accepted from a compile cache record that a verified call of this same process wrote or rechecked: the same kernel binaries ran and the outputs are bitwise equal to the recorded ones; a record from another process is accepted only through its check receipt (TS1356) |
 | TS1351 | warning | compile_cache_entry_unreadable | a compile cache entry failed to parse, has another format version or a wrong digest; it was ignored, deleted and is rebuilt |
 | TS1352 | info | compile_cache_trimmed | the compile cache was over its size cap (TRUESTAR_CACHE_MAX_MB); the least recently used entries were deleted |
 | TS1353 | warning | compile_cache_write_failed | a compile cache record could not be written (read only or full disk); the call itself succeeded and the next process verifies again |
 | TS1354 | info | compile_cache_replay_mismatch | a compile cache record existed for these inputs but the unchecked call launched other kernel binaries or returned other bits; the call was verified in full instead |
-| TS1355 | info | compile_cache_rechecked | a compile cache record from another process existed for this first call; the call was verified against float64 again (a record never stands for a new process) and the record agreed with it: the same kernel binaries and the same output bits |
+| TS1355 | info | compile_cache_rechecked | a compile cache record from another process existed for this first call and TRUESTAR_RECHECK=1 was set; the call was verified against float64 again and the record agreed with it: the same kernel binaries and the same output bits |
+| TS1356 | info | check_receipt_reused | the float64 check of the first ever call with this exact key (program digest, kernel binary digests, GPU model, driver, stack) stands for this first call: its sealed receipt held, and this run launched the same kernel binaries and gave the recorded output bits; the result records the receipt key and date |
+| TS1357 | warning | check_receipt_refused | a check receipt was found for this first call but its seal does not hold (edited, made on another machine, or no readable receipt key); the call was checked against float64 again and a new receipt written |
 
 ## Dynamic shapes (added 2026-11-24)
 
@@ -1635,3 +1637,18 @@ docs/CERTIFICATES.md. Exit 0 every certificate checks, 1 one does not, 2 a usage
 | TS221 | error | certificate_step_invalid | an error certificate's proof does not check: a step claims less than its rule gives, a side condition fails, or a step uses a fact that does not exist or does not fit the rule |
 | TS222 | error | certificate_code_drift | the bound the code uses is below the bound a certificate proves at some grid point, or the code no longer has the bound the certificate is about |
 | TS223 | error | certificate_malformed | a certificate file is not valid: not JSON, a wrong schema, an unknown rule, link or name, an expression that does not evaluate |
+
+## Referee request log and verify (added 2026-12-09)
+
+`truestar referee verify LOG --format agent` prints one JSON document with the usual envelope (`command`
+`referee verify`, `status` ok, divergent or error, `exit_code`), `device`, `counts` (per status) and
+`requests`: per request `request`, `status` (`agree`, `diverges`, `log_inconsistent`, `refused`), `op_index`
+and `op` (the first op whose bits differ), `culprit` (`log`, `replay` or `both`), `rounds`,
+`hashes_exchanged`, `replay_seconds`, `referee_seconds`, `detail` and `notes`. See docs/REFEREE.md. Exit 0
+every request agrees, 1 one diverges or is not consistent with itself, 2 a usage error or a request that
+cannot be replayed here.
+
+| code | severity | slug | meaning |
+|---|---|---|---|
+| TS2600 | error | referee_log_refused | a request log cannot be read: another format or version, a malformed line, a program id that is not its spec's hash, a repeated request id, or a program no earlier line defines |
+| TS2601 | error | referee_program_refused | a program spec is refused: unknown format, version or operation, a constant that is not a canonical hex float, a value read before it is written, or an op that is not one kernel |

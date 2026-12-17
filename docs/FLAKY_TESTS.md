@@ -108,7 +108,7 @@ there, each for an absent capability with its reason string:
 
 | test id | skips when | reason string names |
 |---|---|---|
-| FP8 only cases of `test_quant.py`, `test_quant_import.py`, `test_quant_tiles.py`, `test_lpgemm.py`, `test_quant_native.py`, `test_fp8_block_tiny_scales.py` (`tests/gpucaps.py`) | the GPU is below sm_89 (no FP8 tensor cores) or below sm_90 for NVFP4 | the compute capability FP8 or NVFP4 needs; mixed format tests do not skip, they check the TS1890 refusal and still run their int8, int4 and MXFP4 parts |
+| FP8 only cases of `test_quant.py`, `test_quant_import.py`, `test_quant_tiles.py`, `test_lpgemm.py`, `test_quant_native.py`, `test_fp8_block_tiny_scales.py` (`tests/gpucaps.py`) | the GPU is below sm_89 (no FP8 tensor cores) or below sm_100 for NVFP4 (sm_90 included) | the compute capability FP8 or NVFP4 needs; mixed format tests do not skip, they check the TS1890 refusal and still run their int8, int4 and MXFP4 parts |
 | `test_attention_bwd_tiles.py::test_the_recompute_schedule_takes_32_key_programs_with_the_bits_of_64` | the old 64 key comparison tile is over the GPU's shared memory (OutOfResources; 2 cases on an A10G under Triton 3.8) | the shared memory error; the bitwise check runs where both tiles fit (L40S) |
 | `test_region_gpu_verify.py` resnet rows, `test_memory_rows.py::test_memory_row[resnet18 rows]` | torchvision is not installed | torchvision |
 | `test_bench_quant_decode_smoke.py::test_static_cache_greedy_tokens_equal_eager`, `test_quant_exl2_rotary_round.py` | transformers or safetensors is not installed | the package |

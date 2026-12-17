@@ -35,8 +35,11 @@ import numpy as np
 from . import checks as checks_mod
 from . import checksums, ir, projcheck, reference, tune, verify
 from .. import progress as _progress
+from .. import _binsink
 
-CODEGEN_VERSION = "27"  # 3: contraction tiles and split K (main); 4: strided loads, conv and window shapes; 5: sentinels in the conv and window shapes; 6: batch axes folded into contraction rows; 7: deterministic K chunks (det_k_chunk); 8: deterministic attention spells out its fused multiply adds; 9: deterministic contractions start their K sum from an opaque zero (triton_backend._acc_zero); 10: every contraction and implicit GEMM convolution does, in the default mode too, and Metal sources turn FP contraction off; 11: the sprint 1 merge (round32 for fused CPU float32 values, rnd_bfloat16 and rnd_float16 inline roundings, twin contractions and row statistic prologues, the frozen K walk buckets, folded grouped query decode, attention log sum exp output, 512 element pointwise tiles, unrolled short reductions); 12: one split KV chunk rule for every mode (decode_kv_chunk) and the chunk merge kernel of the decode attention; 13: strided loads compute in the kernel's math dtype (float64 islands read through a concatenation); 14: every contraction takes the deterministic K walk (batch invariant rows in the default mode); 15: contraction kernels with several outputs of one product (the optimizer update in the weight gradient epilogue) and the programmatic dependent launch header (TRUESTAR_PDL); 16: cross vendor exact kernels (portable tensor cores on AMD integer matrix instructions, round once attention); 17: half precision contractions sum K in deterministic chunks (HALF_K_CHUNK), decode rows split along them, twins too; split KV decodes run whole leaves per program, KV_LEAF and KV_ALL; 18: float32 attention products as three float16 tensor core products (x3); 19: max and min (elementwise, reductions, max pool windows, Lumen tiles) propagate NaN (a development branch; 19 in merge order after decode03's 17 and attn03's 18); 21: a row reduction over a symbolic size of at most UNROLL_MAX terms is written out first to last at run time, as the static kernel of that size is (triton_backend.unrolled_when_short; 21 in merge order after attn03b's 20); 22: a float32 exp of a kernel expression forms x log2 e with log2 e in two float32 parts (triton_backend.EXP_SOURCE: no one way lean from log2 e rounded to float32); 23: a float64 contraction (a float64 island of a float32 program) dots float64 operands into a float64 accumulator, one program along K (triton_backend ContractionPlan.f64, a development branch; 23 in merge order after expcodegen's 22); 24: a launch over tensors past 2**31 elements runs the wide form of its program, int64 strides and program indices (triton_backend.widen, a development branch; narrow programs unchanged); 25: a tap mode implicit GEMM conv addresses and masks its A tile per tile row (triton_conv.ROW_OPERAND; same bits, a new source under the same kernel text, and the conv tiles are tuned again for it); 26: K chunk contractions take tk_addr and FUSE, the split K merge fused into the main kernel by the last program of each tile (triton_backend.splitk_tickets; FUSE 0 keeps kern_splitk, the same bits); 27: float32 split product attention takes 64 row forward tiles and 32 key, one stage backward tiles (the same bits, new launch defaults) (26 and 27 in merge order after the tap conv's 25)
+_BIN_SINK = _binsink.SINK    # (bound once: read on every launch)
+
+CODEGEN_VERSION = "29"  # 3: contraction tiles and split K (main); 4: strided loads, conv and window shapes; 5: sentinels in the conv and window shapes; 6: batch axes folded into contraction rows; 7: deterministic K chunks (det_k_chunk); 8: deterministic attention spells out its fused multiply adds; 9: deterministic contractions start their K sum from an opaque zero (triton_backend._acc_zero); 10: every contraction and implicit GEMM convolution does, in the default mode too, and Metal sources turn FP contraction off; 11: the sprint 1 merge (round32 for fused CPU float32 values, rnd_bfloat16 and rnd_float16 inline roundings, twin contractions and row statistic prologues, the frozen K walk buckets, folded grouped query decode, attention log sum exp output, 512 element pointwise tiles, unrolled short reductions); 12: one split KV chunk rule for every mode (decode_kv_chunk) and the chunk merge kernel of the decode attention; 13: strided loads compute in the kernel's math dtype (float64 islands read through a concatenation); 14: every contraction takes the deterministic K walk (batch invariant rows in the default mode); 15: contraction kernels with several outputs of one product (the optimizer update in the weight gradient epilogue) and the programmatic dependent launch header (TRUESTAR_PDL); 16: cross vendor exact kernels (portable tensor cores on AMD integer matrix instructions, round once attention); 17: half precision contractions sum K in deterministic chunks (HALF_K_CHUNK), decode rows split along them, twins too; split KV decodes run whole leaves per program, KV_LEAF and KV_ALL; 18: float32 attention products as three float16 tensor core products (x3); 19: max and min (elementwise, reductions, max pool windows, Lumen tiles) propagate NaN (a development branch; 19 in merge order after decode03's 17 and attn03's 18); 21: a row reduction over a symbolic size of at most UNROLL_MAX terms is written out first to last at run time, as the static kernel of that size is (triton_backend.unrolled_when_short; 21 in merge order after attn03b's 20); 22: a float32 exp of a kernel expression forms x log2 e with log2 e in two float32 parts (triton_backend.EXP_SOURCE: no one way lean from log2 e rounded to float32); 23: a float64 contraction (a float64 island of a float32 program) dots float64 operands into a float64 accumulator, one program along K (triton_backend ContractionPlan.f64, a development branch; 23 in merge order after expcodegen's 22); 24: a launch over tensors past 2**31 elements runs the wide form of its program, int64 strides and program indices (triton_backend.widen, a development branch; narrow programs unchanged); 25: a tap mode implicit GEMM conv addresses and masks its A tile per tile row (triton_conv.ROW_OPERAND; same bits, a new source under the same kernel text, and the conv tiles are tuned again for it); 26: K chunk contractions take tk_addr and FUSE, the split K merge fused into the main kernel by the last program of each tile (triton_backend.splitk_tickets; FUSE 0 keeps kern_splitk, the same bits); 27: float32 split product attention takes 64 row forward tiles and 32 key, one stage backward tiles (the same bits, new launch defaults) (26 and 27 in merge order after the tap conv's 25); 28: a split KV decode skips a key block whose scores are masked to -inf for every row of its program (triton_backend.DECODE_SKIP_MASKED, a development branch of lane l4s4); 29: a window kernel over a channels last input (its channel dim at stride 1) runs blocks of pixels by channels, the per channel loads one row of the block (triton_conv._lane_axis; the same bits, a new source) (29 in merge order after l4s4's 28)
 
 _BACKENDS = {"cuda": "triton", "gpu": "triton", "triton": "triton", "rocm": "triton", "hip": "triton",
              "cpu": "numba", "numba": "numba", "metal": "metal"}
@@ -65,6 +68,10 @@ class CacheStats:
 
 stats = CacheStats()
 _memory: Dict[str, "_Artifact"] = {}
+# the generated kernel modules _load_module put in sys.modules (the truestar_kernel_* ones that back
+# _memory): clear_memory_cache drops them, else every module loaded in this process, with its compiled
+# kernels, stayed reachable from sys.modules after the cache that used it was cleared
+_kernel_modules: set = set()
 _verified: set = set()  # (artifact key, input signature) already checked against the reference
 # what each check in _verified measured (verify.check_outputs: the output closest to its bar), so a
 # kernel that skips its check because an identical launch was checked keeps the number (profile)
@@ -150,6 +157,8 @@ class collect_checks:
         self.defer = defer
         self.seen: set = set()
         self.pending: list = []
+        # sha256 of every kernel binary a program step launched in the block (truestar._binsink)
+        self.binaries: set = set()
 
     def __enter__(self):
         self._prev = getattr(_tls, "collect", None)
@@ -173,6 +182,9 @@ def clear_memory_cache():
     _memory.clear()
     _verified.clear()
     _checked_errors.clear()
+    for name in _kernel_modules:
+        sys.modules.pop(name, None)
+    _kernel_modules.clear()
     from .. import compile_cache
     compile_cache.forget_process()
 
@@ -210,6 +222,20 @@ def _shares_a_loop(ck: ir.Kernel) -> bool:
     return any(len(g) > 1 for g in tb.looped_groups(p.reduces)) or tb.outputs_in_reduction_loop(p)
 
 
+def _ck_text(ck: ir.Kernel) -> str:
+    """``ck.to_text()``, rendered once per canonical kernel: the cache key and the tuning key both
+    hash it (17 of a ResNet 18's 31 kernels rendered it twice in a warm process, 7 ms each). A
+    canonical kernel is not edited after it is built; the memo also checks the sizes of what the
+    text lists."""
+    shape = (len(ck.outputs), len(ck.inputs), len(getattr(ck, "derived", None) or {}))
+    got = ck.__dict__.get("_ts_text")
+    if got is not None and got[0] == shape:
+        return got[1]
+    text = ck.to_text()
+    ck.__dict__["_ts_text"] = (shape, text)
+    return text
+
+
 def _key_text(ck: ir.Kernel, be: str, opts: Dict) -> str:
     """The text a kernel's cache key hashes: codegen version, backend, options and the canonical
     kernel (its text lists every output with its dtype, axes and expression, so kernels that differ
@@ -218,7 +244,7 @@ def _key_text(ck: ir.Kernel, be: str, opts: Dict) -> str:
     existed (stores interleaved with the next output's loads), so neither its source, its tuned
     configs nor a verification recorded for the old program is reused. One output kernels keep
     their keys."""
-    text = f"v{CODEGEN_VERSION}\n{be}\n{_opts_text(opts)}\n{ck.to_text()}"
+    text = f"v{CODEGEN_VERSION}\n{be}\n{_opts_text(opts)}\n{_ck_text(ck)}"
     if be == "triton" and len(ck.outputs) > 1:
         text += f"\nmulti_output=v{MULTI_OUTPUT_VERSION}"
     if be == "triton" and any(getattr(b, "cl", False) for b in ck.inputs):
@@ -250,6 +276,10 @@ def _key_text(ck: ir.Kernel, be: str, opts: Dict) -> str:
             # names the fast functions and hashes the generated helpers (roundonce.fast_key), so a
             # program built under another FAST_FUNCTIONS or fallback is never reused
             text += f"\nro_fast={roundonce.fast_key()}"
+        if opts.get("deterministic"):
+            # same bits mode stores float32 NaNs as the canonical NaN (triton_backend.store_cast):
+            # another program than the one cached before that rule
+            text += "\nf32_nan_store=v1"
     if opts.get("half_tables"):
         from . import halftable
         # half tables (kernel/halftable.py): another program with the same bits
@@ -268,6 +298,10 @@ def _key_text(ck: ir.Kernel, be: str, opts: Dict) -> str:
         text += f"\ncpu_nan_store=v{cpu_backend.NAN_STORE_VERSION}"
         # Truestar's own transcendental functions (kernel/cpu_math.py) in place of the C library's
         text += f"\ncpu_math=v{cpu_backend.MATH_VERSION}"
+        if cpu_backend.same_bits_mode(opts):
+            # same bits mode: IEEE float32 operations and canonical NaN stores (cpu_backend.SAME_BITS_VERSION),
+            # another program with other bits than before; other modes keep their keys
+            text += f"\ncpu_same_bits=v{cpu_backend.SAME_BITS_VERSION}"
         if cpu_backend.NAN_RULE:
             # the NaN rule helpers (cpu_backend.NAN_RULE, arm64): other NaN bits than the plain
             # source; off on x86_64, whose keys stay the ones from before
@@ -344,6 +378,8 @@ def _load_module(path: Path, name: str, tries: int = 20):
         sys.modules[name] = mod
         try:
             spec.loader.exec_module(mod)
+            if name.startswith("truestar_kernel_"):
+                _kernel_modules.add(name)
             return mod
         except PermissionError:   # Windows: another process is replacing the file this moment
             sys.modules.pop(name, None)
@@ -542,11 +578,17 @@ class CompiledKernel:
         """Key of the kernel's structure for the tuning cache: the cache key with every float
         constant blanked, so editing a scale or an epsilon reuses the tuned launch configs (the
         new binary is still verified on its first call)."""
-        text = _FLOAT_RE.sub("C", self.ck.to_text())
+        text = _FLOAT_RE.sub("C", _ck_text(self.ck))
         # compiled in checks add flag stores, not another loop shape: they share tuned configs
         opts = {k: v for k, v in self.opts.items() if k not in ("checks", "check_loads")}
         text = f"v{CODEGEN_VERSION}\n{self.art.backend}\n{_opts_text(opts)}\n{text}"
         return hashlib.sha256(text.encode()).hexdigest()[:32]
+        text = _FLOAT_RE.sub("C", self.ck.to_text())
+        # compiled in checks add flag stores, not another loop shape: they share tuned configs
+        opts = {k: v for k, v in self.opts.items() if k not in ("checks", "check_loads")}
+        text = f"v{CODEGEN_VERSION}\n{self.art.backend}\n{_opts_text(opts)}\n{text}"
+        got = self.__dict__["_tune_base_key"] = hashlib.sha256(text.encode()).hexdigest()[:32]
+        return got
 
     def launch_configs(self) -> list:
         """[(shape signature, launch config, source)] for every input signature seen so far;
@@ -1269,7 +1311,8 @@ class CompiledKernel:
         cfg = tune.load(key, check)
         if cfg is not None:
             cfg, src = gate(cfg, "cache")
-            self._tuned[key] = cfg
+            if src != FOLDED_NO_ROOM:     # the default run for want of room is no choice: never kept
+                self._tuned[key] = cfg
             return cfg, src
         # a config tuned for another kernel with the same operands and sizes (only the epilogue
         # differs): the operand loads and the tile loop are what the timing measured
@@ -1278,7 +1321,8 @@ class CompiledKernel:
             cfg = tune.load(shape_key, check)
             if cfg is not None:
                 cfg, src = gate(cfg, "shape cache")
-                self._tuned[key] = cfg
+                if src != FOLDED_NO_ROOM:
+                    self._tuned[key] = cfg
                 return cfg, src
         if not worth:
             return (None, fixed) if ordered and not tiled else self._reuse(p, env, L.device)
@@ -1340,9 +1384,21 @@ class CompiledKernel:
                     same = all(torch.equal(a, b) for a, b in zip(*outs_ref))
                 if not same:
                     rec["order_check"] = "failed: kept the default"
-                    if folded or tb.moves_kblock(p, env, best):
-                        _folded_refused(self.name, best, "tuning")
-                    best = tb.default_config(p, env)
+                    gated = folded or tb.moves_kblock(p, env, best)
+                    refused, best = best, tb.default_config(p, env)
+                    alt = None
+                    if gated:
+                        # the timed tiles that beat the default, its K walk first, each under the same
+                        # bitwise check on the seeded operands (a refused BK 64 pick no longer drops
+                        # the launch to the 16 x 64 default when a tile on the default's own K walk
+                        # was faster: S1 GPT-124M and ViT-B/16 weight gradients on an L40S, 2026-12-10)
+                        alt = self._folded_next(got, L, int_prefix, rec, refused, p, env)
+                    if alt is not None:
+                        best = alt
+                        rec["order_check"] = ("failed for the fastest tile; the next fastest that is "
+                                              "bitwise equal to the default kept")
+                    elif gated:
+                        _folded_refused(self.name, refused, "tuning")
                 else:
                     rec["order_check"] = "bitwise equal to the default"
         self.tune_seconds += rec["tune_seconds"]
@@ -1354,6 +1410,38 @@ class CompiledKernel:
             tune.store(shape_key, best, rec)
         self._tuned[key] = best
         return best, "order tuned" if ordered else "tuned"
+
+    def _folded_next(self, got, L, int_prefix, rec: dict, refused: dict, p, env) -> Optional[dict]:
+        """After the search's fastest tile failed the bitwise check (_same_output): the next
+        timed tiles that were faster than the default, those on the default's K walk first (each
+        group fastest first), at most FOLDED_NEXT_TRIES of them, each checked the same way; the
+        first that gives the default's bits, or None (the default stays). Every pick is checked: a
+        tile on the default's K walk is not taken on trust."""
+        from . import triton_backend as tb
+        d = tb.default_config(p, env)
+
+        def moves(c):
+            try:
+                return bool(tb.moves_kblock(p, env, c))
+            except Exception:  # noqa: BLE001 (an unknown tile is tried last)
+                return True
+        # the tiles on the default's K walk first (only those can give its bits as a rule: on
+        # the S1 GPT-124M step the three fastest after the refused pick all moved the K block)
+        timed = sorted(((c, ms) for c, ms in rec.get("timed", ()) if c != refused and c != d),
+                       key=lambda x: (moves(x[0]), x[1]))
+        tries = 0
+        for c, ms in timed:
+            if ms >= rec.get("default_ms", float("inf")):
+                continue
+            if tries >= FOLDED_NEXT_TRIES:
+                break
+            tries += 1
+            ok = self._same_output(got, L, int_prefix, d, c)
+            rec.setdefault("next_checked", []).append([c, ms, ok])
+            if ok:
+                rec["kept_ms"] = ms
+                return c
+        return None
 
     def _folded_gate(self, got, L, int_prefix, key, cfg, src, dry) -> tuple:
         """(config, source) for a folded contraction's cached choice: the choice when it equals the
@@ -1379,10 +1467,16 @@ class CompiledKernel:
                 # (verify.set_gpu_room): the default tile runs, whose bits the cached choice could
                 # only match, and nothing is recorded, so a call with room checks the choice
                 # (2026-12-01: an encoder layer's first call capped at 1.2x eager's steady peak ran
-                # out of GPU memory in this check, tests/test_memory_rows.py)
+                # out of GPU memory in this check, tests/test_memory_rows.py). The check is asked
+                # again at the end of this call (settle_folded), under the same rule, when the
+                # program's peak is known: before, the default stayed for the whole process, so a
+                # warm tune cache ran a training step's SwiGLU products on the 16 x 64 default tile
+                # (llama1b block B4 on an L40S, 2026-12-10: 2.7 ms each against 0.85 tuned, the step
+                # 3.8 ms slower than with a cold cache, whose search runs without this rule)
                 tune.stats.log.append({"kernel": self.name, "plan": "contraction folded", "config": dict(cfg),
                                        "order_check": "not run: no GPU room, kept the default", "source": src})
-                return d, "pinned (no GPU room for the folded check)"
+                _later_add(self, L, key, cfg, src, int_prefix, got)
+                return d, FOLDED_NO_ROOM
             ok = FOLDED_CHECKED[mark] = self._same_output(got, L, int_prefix, d, cfg, piece)
             tune.stats.log.append({"kernel": self.name, "plan": "contraction folded", "config": dict(cfg),
                                    "order_check": "bitwise equal to the default" if ok
@@ -1391,6 +1485,56 @@ class CompiledKernel:
             return cfg, src
         _folded_refused(self.name, cfg, src)
         return d, "pinned (folded check failed)"
+
+    def _admit_later(self, L, key, cfg: dict, src: str, int_prefix: list, got: dict, small: dict) -> bool:
+        """The bitwise check _folded_gate had no GPU room for at the launch, now (settle_folded):
+        when it fits beside the program by the rule installed now (verify.fits_gpu) and passes, the
+        launch moves to the cached tile, whose output equals FOLDED_TILE's bit for bit on the seeded
+        operands, as a check at the launch would have admitted it. ``got``: the launch's operands as
+        meta tensors (shapes, strides and dtypes; the check draws its own values, check_operands);
+        ``small``: one element operands of the same dtypes on the device, to compile the launch.
+        A tile that needs a workspace or a second pass the default's launch did not plan for
+        is not taken (the program's memory plan holds the default's). Returns True when the
+        launch moved."""
+        from . import triton_backend as tb
+        import torch
+        p, env = self.art.plan, L.env
+        d = tb.default_config(p, env)
+        if L.config != d or L.config_source != FOLDED_NO_ROOM or L.lib is not None or L.alt is not None:
+            return False
+        mark = (key, repr(sorted(cfg.items())))
+        ok = FOLDED_CHECKED.get(mark)
+        if ok is None:
+            need = self._same_output_bytes(got, L, d, cfg)
+            piece = None
+            if not verify.fits_gpu(need, L.device):
+                piece = self._fold_piece(got, L, d, cfg)
+                if piece is None:
+                    return False     # still no room: the default stays, nothing recorded
+            ok = FOLDED_CHECKED[mark] = self._same_output(got, L, int_prefix, d, cfg, piece)
+            tune.stats.log.append({"kernel": self.name, "plan": "contraction folded", "config": dict(cfg),
+                                   "order_check": ("bitwise equal to the default" if ok
+                                                   else "failed: kept the default") + " (after the call)",
+                                   "source": src})
+        if not ok:
+            _folded_refused(self.name, cfg, src)
+            L.config_source = "pinned (folded check failed)"
+            return False
+        ws = L.ws_numel
+        L.go, L.into, L.lean = None, None, [None, None]      # bound launches of the old config
+        with torch.cuda.device(L.device):
+            try:
+                self._set_launch(small, L, env, cfg, int_prefix)
+                fits = L.post is None and L.ws_numel <= ws
+            except tb.ConfigResourceError:
+                fits = False
+            if not fits:
+                self._set_launch(small, L, env, d, int_prefix)
+                L.config_source = FOLDED_NO_ROOM
+                return False
+        L.config_source = f"{src}, checked after the call"
+        self._tuned[key] = cfg
+        return True
 
     def _fold_axes(self, L):
         """{symbol name: ([axis of each input in in_order, or None], [axis of each output])} for the
@@ -1457,7 +1601,7 @@ class CompiledKernel:
         from . import triton_backend as tb
         import torch
         p, env = self.art.plan, L.env
-        ins = check_operands([got[n] for n in L.in_order])
+        ins = check_operands([got[n] for n in L.in_order], L.device)
         if piece is not None:
             name, rows = piece
             in_ax, out_ax = self._fold_axes(L)[name]
@@ -1679,14 +1823,21 @@ class CompiledKernel:
             raise TypeError(f"[TS2211] kernel {self.name} was compiled with checks ({checks_mod.text(self.checks)}); "
                             f"pass the flag buffer as _chk")
         # without a flag buffer the run methods are called as before (tests wrap them)
-        if self.art.backend == "triton":
-            outs = self._run_triton(got, L) if _chk is None else self._run_triton(got, L, chk=_chk)
-        elif self.art.backend == "metal":
-            outs = self._run_metal(got, L)
-        else:
-            outs = self._run_cpu(got, L) if _chk is None else self._run_cpu(got, L, _chk)
-        mode = verify.verify_mode()
         col = getattr(_tls, "collect", None)
+        sink = _binsink.SINK
+        prev = sink[0]
+        if col is not None:     # the binaries this launch runs, for the check receipt (_binsink)
+            sink[0] = col.binaries
+        try:
+            if self.art.backend == "triton":
+                outs = self._run_triton(got, L) if _chk is None else self._run_triton(got, L, chk=_chk)
+            elif self.art.backend == "metal":
+                outs = self._run_metal(got, L)
+            else:
+                outs = self._run_cpu(got, L) if _chk is None else self._run_cpu(got, L, _chk)
+        finally:
+            sink[0] = prev
+        mode = verify.verify_mode()
         if col is not None:
             vkey = _vkey(self.key, L, sig, got, self.art.backend)
             col.seen.add(_vkey_text(vkey))
@@ -1942,7 +2093,14 @@ class CompiledKernel:
                 seen[n] = got[n].detach().to("cpu", copy=True) if host else got[n].clone()
         if self.checks and _chk is None:
             raise TypeError(f"[TS2211] kernel {self.name} was compiled with checks; pass the flag buffer as _chk")
-        outs = self._run_triton(got, L, targets) if _chk is None else self._run_triton(got, L, targets, _chk)
+        sink = _binsink.SINK
+        prev = sink[0]
+        if col is not None:     # the binaries this launch runs, for the check receipt (_binsink)
+            sink[0] = col.binaries
+        try:
+            outs = self._run_triton(got, L, targets) if _chk is None else self._run_triton(got, L, targets, _chk)
+        finally:
+            sink[0] = prev
         judged = False
         if mode == "all" or (mode == "first" and not L.verified):
             if check:
@@ -2179,8 +2337,10 @@ class CompiledKernel:
             def eb():
                 ek = verify.elementwise_bound_kernel(self.kernel)
                 return None if ek is None else reference.run_reference_torch(ek, inputs, dev)
+            def ob():
+                return verify.osum_bounds(self.kernel, env, lambda bk: reference.run_reference_torch(bk, inputs, dev))
             self.checked_error = verify.check_outputs(self.kernel, self.backend, dict(outs), refs, self.tolerances(env), mag,
-                                 bool(self.opts.get("allow_tf32")), rounded, sq, lens, eb)
+                                 bool(self.opts.get("allow_tf32")), rounded, sq, lens, eb, ob)
             return
         np_in = {n: _to_f64(v) for n, v in inputs.items()}
         refs = reference.run_reference(self.kernel, np_in)
@@ -2200,8 +2360,10 @@ class CompiledKernel:
         def eb_np():
             ek = verify.elementwise_bound_kernel(self.kernel)
             return None if ek is None else reference.run_reference(ek, np_in)
+        def ob_np():
+            return verify.osum_bounds(self.kernel, env, lambda bk: reference.run_reference(bk, np_in))
         self.checked_error = verify.check_outputs(self.kernel, self.backend, np_out, refs, self.tolerances(env), mag_np,
-                             bool(self.opts.get("allow_tf32")), rounded_np, sq_np, lens, eb_np)
+                             bool(self.opts.get("allow_tf32")), rounded_np, sq_np, lens, eb_np, ob_np)
 
     def _run_triton(self, got, L: "_Launch", outs=None, chk=None):
         import torch
@@ -2464,11 +2626,21 @@ class CompiledKernel:
         else:
             self.art.module.kern(*args)
         res = {}
+        from .cpu_backend import same_bits_mode
+        same_bits = same_bits_mode(self.opts)
         for o, co in zip(self.kernel.outputs, self.ck.outputs):
             arr = outs_np[co.name]
             if not co.axes:
                 arr = arr.reshape(())
             res[o.name] = torch.from_numpy(arr).to(getattr(torch, o.dtype))
+            if o.dtype in ("float16", "bfloat16") and same_bits:
+                # same bits mode (cpu_backend.same_bits_mode): torch's cast keeps a NaN's payload
+                # (a float32 NaN became the bfloat16 0xFFFF); the Triton store writes the canonical
+                # quiet NaN, so the half output's NaNs are set to it here
+                y = res[o.name]
+                nan = torch.isnan(y)
+                if bool(nan.any()):
+                    y.view(torch.int16)[nan] = 0x7E00 if o.dtype == "float16" else 0x7FC0
             if words is not None and "overflow" in self.checks and o.dtype in ("float16", "bfloat16"):
                 # numba stores float32; the rounding to half precision happens here
                 if bool((torch.isinf(res[o.name]) & torch.isfinite(torch.from_numpy(arr))).any()):
@@ -2669,6 +2841,8 @@ def _lean_launch(L, slot, fn, grid, meta, args):
             align = tuple([vals[i] & 15 for i in pos])
             k = lean.kernels.get(align)
             if k is not None:
+                if _BIN_SINK[0] is not None:
+                    _note_binary(k, fn)
                 # the active driver: DriverConfig.active returns its _active once set (a call less)
                 drv = getattr(driver, "_active", None) or driver.active
                 # the device torch.cuda.current_device() returns (Triton's get_current_device),
@@ -2684,11 +2858,23 @@ def _lean_launch(L, slot, fn, grid, meta, args):
                 k.run(g[0], g[1], g[2], stream, k.function, k.packed_metadata, None, None, None, *vals, *lean.tail)
                 return
             k = fn[grid](*args, **meta)
+            if _BIN_SINK[0] is not None:
+                _note_binary(k, fn)
             if k is not None and getattr(k, "function", None) is not None:
                 lean.kernels[align] = k
                 lean.direct[align] = _direct_launch(k)
             return
-    fn[grid](*args, **meta)
+    k = fn[grid](*args, **meta)
+    if _BIN_SINK[0] is not None:
+        _note_binary(k, fn)
+
+
+def _note_binary(k, fn) -> None:
+    """Add the digest of the Triton binary ``k`` (what ``fn[grid]`` returned) to the check collection's
+    binaries (truestar._binsink); a launch whose binary cannot be read is noted as unknown, which no
+    check receipt accepts."""
+    d = _binsink.triton_digest(k) if k is not None else None
+    _BIN_SINK[0].add(d if d is not None else "unknown:" + getattr(fn, "__name__", repr(fn)))
 
 
 _CUDA_DEVICE = []
@@ -3315,6 +3501,8 @@ def prefetch_wait(futs) -> None:
 # (tuning key, config) of a folded contraction's cached tile -> its bitwise check on this process
 # passed (True) or failed (False). Every process checks a cached choice before its first use.
 FOLDED_CHECKED: Dict[tuple, bool] = {}
+# after a refused tuning pick, how many of the next fastest timed tiles are checked (_folded_next)
+FOLDED_NEXT_TRIES = 3
 
 
 class FoldedTileRefused(UserWarning):
@@ -3324,11 +3512,12 @@ class FoldedTileRefused(UserWarning):
 CHECK_SEED = 0x5EED_F01D
 
 
-def check_operands(ins: list) -> list:
+def check_operands(ins: list, device=None) -> list:
     """Operands for a bitwise config check: every float tensor of ``ins`` replaced by standard
     normal values from CHECK_SEED (one generator per device, input i draws after inputs 0..i-1)
     with the same shape, strides (stride 0 included) and dtype; other inputs (indices, flags) are the call's. The
-    same shapes give the same operands in every process."""
+    same shapes give the same operands in every process. ``device``: where the operands are made,
+    for ``ins`` given as meta tensors (settle_folded); None: each operand's own device."""
     import torch
     gens: Dict[str, object] = {}
     out = []
@@ -3336,17 +3525,75 @@ def check_operands(ins: list) -> list:
         if not isinstance(t, torch.Tensor) or not t.is_floating_point():
             out.append(t)
             continue
-        g = gens.get(str(t.device))
+        dev = t.device if device is None or t.device.type != "meta" else device
+        g = gens.get(str(dev))
         if g is None:
-            g = gens[str(t.device)] = torch.Generator(device=t.device).manual_seed(CHECK_SEED)
+            g = gens[str(dev)] = torch.Generator(device=dev).manual_seed(CHECK_SEED)
         # a flat seeded buffer over the operand's whole extent, viewed with its exact sizes and
         # strides: a broadcast (stride 0) or otherwise overlapping operand keeps its layout, and
         # the elements it shares are one value as in the call (writing randn through the view
         # itself fails on overlapping memory)
         extent = 1 + sum((n - 1) * st for n, st in zip(t.size(), t.stride())) if t.numel() else 0
-        base = torch.randn(max(extent, 1), generator=g, device=t.device, dtype=torch.float32).to(t.dtype)
+        base = torch.randn(max(extent, 1), generator=g, device=dev, dtype=torch.float32).to(t.dtype)
         out.append(base.as_strided(t.size(), t.stride()))
     return out
+
+
+# folded checks _folded_gate had no GPU room for, per thread (the room rule is per thread,
+# verify.set_gpu_room): (kernel, launch, tuning key, config, source, integer prefix, meta operands)
+_LATER = threading.local()
+FOLDED_NO_ROOM = "pinned (no GPU room for the folded check)"
+
+
+def _later_add(ck, L, key, cfg, src, int_prefix, got) -> None:
+    """Keep a folded check for settle_folded: the operands as meta tensors (no GPU memory is held;
+    the check draws its own values), the kernel by weak reference. A launch with an index operand
+    (whose values the check takes from the call) is not kept: it stays on the default."""
+    import torch
+    import weakref
+    metas = {}
+    for n in L.in_order:
+        t = got[n]
+        if isinstance(t, torch.Tensor):
+            if not t.is_floating_point():
+                return
+            t = torch.empty_strided(tuple(t.size()), tuple(t.stride()), dtype=t.dtype, device="meta")
+        metas[n] = t
+    q = getattr(_LATER, "q", None)
+    if q is None:
+        q = _LATER.q = []
+    q.append((weakref.ref(ck), L, key, dict(cfg), src, list(int_prefix), metas))
+
+
+def folded_later() -> int:
+    """How many folded checks wait for settle_folded on this thread."""
+    return len(getattr(_LATER, "q", None) or ())
+
+
+def settle_folded() -> int:
+    """Run the folded tile checks the launches of this call had no GPU room for (_folded_gate), now
+    that the call has run: under the room rule still installed (compiler/runtime.py calls this at
+    the end of a checked first call, when the program's peak is known), each check that fits runs
+    on its seeded operands, and a tile that gives FOLDED_TILE's bits replaces the default for the
+    next calls. A check that still does not fit leaves its launch on the default. Returns the
+    number of launches that moved."""
+    import torch
+    q = getattr(_LATER, "q", None)
+    if not q:
+        return 0
+    _LATER.q = []
+    moved = 0
+    for ref, L, key, cfg, src, int_prefix, metas in q:
+        ck = ref()
+        if ck is None or not any(x is L for x in ck._fast.values()):
+            continue
+        # the launch compiles against one element operands of the call's dtypes on its device
+        # (_build_one reads only their dtypes and alignment), never the meta tensors
+        small = {n: (torch.empty(1, dtype=t.dtype, device=L.device) if isinstance(t, torch.Tensor) else t)
+                 for n, t in metas.items()}
+        if ck._admit_later(L, key, cfg, src, int_prefix, metas, small):
+            moved += 1
+    return moved
 
 
 def _folded_refused(name: str, cfg: dict, src: str) -> None:

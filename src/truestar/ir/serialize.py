@@ -504,8 +504,16 @@ def _encode(program: Program) -> Tuple[Dict[str, Any], bytes, str]:
 
 
 def program_hash(program: Program) -> str:
-    """sha256 identifying the program and its weights (metadata and probes excluded)."""
-    return _encode(program)[2]
+    """sha256 identifying the program and its weights (metadata and probes excluded). The same digest
+    as ``_encode``'s, fed chunk by chunk: the weights are not joined into one buffer and copied again
+    behind the metadata first."""
+    enc = _Encoder()
+    pj = enc.program(program, [])
+    h = hashlib.sha256(_canonical(pj))
+    h.update(b"\0")
+    for c in enc.chunks:
+        h.update(c)
+    return h.hexdigest()
 
 
 SEMANTIC_TAG = b"truestar program semantics v1\0"

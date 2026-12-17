@@ -191,7 +191,7 @@ SWITCHES: Dict[str, Switch] = {
         "Turns on the fusion parts that move a row reduction into a kernel with other work; measured "
         "to change the bits of RMSNorm weight gradients, so off by default."),
     "TRUESTAR_FUSE_SKIP": S(
-        "unset", "cat, views, rnd, reduce_inline, reduce_same, reduce_vec, epi_round, rows, rows_same, rowonly_same, rowonly, rowpairs, pairs, redpairs, rowbundles, normfold, normtwin, foldinline, poolwin, winrecomp, chanrecomp, actcl, reduce_same16, clrecomp", "same",
+        "unset", "cat, views, rnd, reduce_inline, reduce_same, reduce_vec, epi_round, rows, rows_same, rowonly_same, rowonly, rowpairs, pairs, redpairs, rowbundles, normfold, normtwin, foldinline, poolwin, winrecomp, chanrecomp, actcl, cotcl, reduce_same16, clrecomp", "same",
         "measure",
         "compiler/lower.py",
         "Leaves the named fusion parts out, to bisect which part a difference comes from (part of the "
@@ -227,6 +227,17 @@ SWITCHES: Dict[str, Switch] = {
         "1", "1, 0", "same", "user", "compiler/lower.py",
         "The optimizer update of a weight runs in the epilogue of the kernel that computes its gradient "
         "(CUDA, with the fpstrict stage hook); the bits of the separate kernels (tests/test_wgrad_update.py)."),
+    "TRUESTAR_WGRAD_FUSE_MAX_K": S(
+        "16384", "an integer, 0", "same", "measure", "compiler/lower.py",
+        "From this many summed terms a 16 bit weight gradient product keeps its own kernel and its "
+        "optimizer update runs after it (the fused epilogue holds the product to a small tile); 0 keeps "
+        "every update in the product's epilogue. The bits of the fused kernel either way."),
+    "TRUESTAR_CONV_TILE_RULE": S(
+        "1", "1, 0", "same", "user", "compiler/conv_bwd.py",
+        "A 16 bit convolution layer that no per layer tile table names takes its input gradient tile "
+        "from a shape rule (kernel size, stride, channel and pixel bands) instead of one class default "
+        "tile; 0 keeps the class default (resnet18 layers whose old entry the rule now gives fall back "
+        "to it too). Every rule tile keeps the bits (tests/test_conv_tile_rule.py)."),
     "TRUESTAR_CONV_TAIL": S(
         "1", "1, 0", "same", "user", "compiler/lower.py",
         "The momentum update of a convolution weight runs right after its native weight gradient, in that "
@@ -402,6 +413,12 @@ SWITCHES: Dict[str, Switch] = {
     "TRUESTAR_FUSED_ATTENTION_GRAD": S(
         "1", "1, 0", "other", "measure", "ir/attention_grad.py",
         "The fused attention backward (three Truestar kernels); 0 keeps the old lowering for timing."),
+    "TRUESTAR_PW_GRAD16": S(
+        "0", "0, 1", "other", "measure", "ir/autodiff.py",
+        "1 rounds the float32 cotangent of a pointwise op that reads a 16 bit operand (a mixed precision "
+        "step's rotary embedding) to that 16 bit dtype before its gradient rule runs, so those backward "
+        "kernels move 16 bit gradients. Off by default: a bits and verification policy change that waits "
+        "on the owner (PLAN_06 M9 fix b). Each program is still checked against float64."),
     "TRUESTAR_LINEAR_CROSS_ENTROPY": S(
         "1", "1, 0", "other", "measure", "ir/fused_ce.py",
         "A training step fuses its linear head and its loss (the logits are never held whole), 16 bit "
@@ -446,10 +463,12 @@ SWITCHES: Dict[str, Switch] = {
         "each output's taps of that row, with no bounds check per tap, same bits; 0 keeps the plain loop "
         "for timing."),
     "TRUESTAR_MM32_NARROW": S(
-        "auto", "auto, 1, 0", "same", "measure", "kernel/cpu_mm32.py",
-        "The float32 matmul register tiles run narrow (at most 6 accumulators of 16 float32: half panels of up to "
-        "6 rows, whole panels of up to 3) where numba's target has no AVX-512 (AVX2 x86, arm64), so they fit the "
-        "vector registers; 1 or 0 forces the narrow or the wide tiles. Same bits (tests/test_cpu_mm32_narrow.py)."),
+        "auto", "auto, 1, 0", "same", "measure", "kernel/cpu_shared.py",
+        "The float32 matmul and convolution register tiles run narrow (matmul: at most 6 accumulators of 16 float32, "
+        "half panels of up to 6 rows, whole panels of up to 3; conv_f32: one block of 16 channels by at most 6 "
+        "pixels) where numba's target has no AVX-512 (AVX2 x86, arm64), so they fit the vector registers; 1 or 0 "
+        "forces the narrow or the wide tiles. Same bits (tests/test_cpu_mm32_narrow.py, "
+        "tests/test_cpu_conv_f32_narrow.py)."),
     "TRUESTAR_CPU_VEXP": S(
         "1", "1, 0", "same", "measure", "kernel/cpu_backend.py",
         "64 bit x86 and arm: the CPU executor's flat loops compute exp vectorized (kernel/cpu_vexp.py, the bits of "
@@ -532,6 +551,16 @@ SWITCHES: Dict[str, Switch] = {
         "rows per KV head, float16 or bfloat16) run on the Lumen decode kernel, checked by its "
         "translation validator on every compile; other bits than the Triton decode, which stays the "
         "default (docs/LUMEN.md, section 12). TRUESTAR_LUMEN=1 turns it on as well."),
+    "TRUESTAR_LUMEN_SPLIT_SMALL_M": S(
+        "off", "off, on", "other", "measure", "lumen/gemm_f32.py",
+        "on: a strict float32 GEMM of 9 to 128 rows and at most 131072 outputs (M x N) with A stored "
+        "[M, K] and K above 256 sums in the declared split order the weight gradients already use: K "
+        "cut into chunks of 256, each the ascending FMA chain from +0, the chunk sums added left to "
+        "right, then the epilogue. Whether it splits follows M, N, K and the layout of A only (never "
+        "the device, the schedule or the launch mode), so the bits are the same run to run and at "
+        "every launch config, but they are other bits than the plain chain, and a row's bits then "
+        "depend on whether its product is in that range. Off by default, so every product stays "
+        "batch invariant (docs/LUMEN.md, the strict float32 GEMM)."),
     "TRUESTAR_PTXAS": S(
         "Triton's bundled ptxas", "file path", "none", "user", "lumen/gemm.py",
         "The ptxas Lumen pins; without one the driver JIT is used and the record says so."),
@@ -545,6 +574,12 @@ SWITCHES: Dict[str, Switch] = {
         "Triton compiles that miss the cache run in worker processes (no torch, no CUDA context), "
         "which write the binary into the same TRITON_CACHE_DIR the calling thread then reads; 0 "
         "compiles in the calling process's threads (GIL bound). Workers exit when the caller exits."),
+    "TRUESTAR_HOPPER_WGMMA": S(
+        "0", "0, 1", "other", "user", "hopper_mma.py",
+        "On an sm_90 GPU (H100, H200) Truestar's Triton kernels compile with Triton's DISABLE_MMA_V3, "
+        "so every tl.dot takes mma.sync as on every other NVIDIA GPU, and a smaller tile keeps the "
+        "bits of a larger one. 1 keeps Triton's own choice there (wgmma for 64 and 128 row tiles at "
+        "4 or 8 warps): faster dots, bits that depend on the tile. No effect on other GPUs."),
     "TRUESTAR_AOT": S(
         "1", "1, 0", "same", "user", "kernel/aotlib.py",
         "Triton compile requests that match a binary of the shipped ahead of time library "
@@ -637,10 +672,20 @@ SWITCHES: Dict[str, Switch] = {
     "TRUESTAR_CACHE_MAX_MB": S(
         "4096", "MB", "none", "user", "compile_cache.py",
         "Size cap of the compile cache; least recently used entries are deleted (TS1352)."),
+    "TRUESTAR_RECHECK": S(
+        "0", "0, 1", "checks", "user", "compile_cache.py",
+        "1 checks the first call of every new process against float64 again, even when a sealed check "
+        "receipt of the first ever call with the same key (program, kernel binaries, GPU model, driver, "
+        "stack) is on disk (TS1355); 0 reuses that receipt (TS1356, owner decision 2026-12-10)."),
+    "TRUESTAR_RECEIPT_KEY_FILE": S(
+        "~/.config/truestar/receipt.key", "file path", "none", "user", "compile_cache.py",
+        "The key that seals check receipts (made on first use, 32 random bytes, owner only). Kept outside "
+        "the cache directory: a receipt whose seal fails is never reused (TS1357)."),
     "TRUESTAR_COMPILE_CACHE": S(
         "1", "1, 0, inputs", "same", "user", "compile_cache.py",
-        "Cross process reuse; a record is accepted only when the outputs are bitwise the recorded ones "
-        "from the same kernel binaries. 0 turns reuse off, inputs keys records on input values too."),
+        "Cross process reuse; a record (and its check receipt, TRUESTAR_RECHECK) is accepted only when the "
+        "outputs are bitwise the recorded ones from the same kernel binaries. 0 turns reuse off, inputs keys "
+        "records on input values too."),
     "TRUESTAR_CACHE": S(
         "~/.cache/truestar", "directory", "none", "user", "conform/llamacpp.py",
         "Downloads and builds of the conform and NPU tools (llama.cpp, AI Hub jobs)."),
@@ -760,7 +805,7 @@ def group(name: str, sw: Switch) -> str:
     """The section of docs/SWITCHES.md an entry is listed in (one of GROUPS)."""
     if sw.kind == "bench":
         return "Benchmark harness"
-    if name.startswith("TRUESTAR_VERIFY") or name in ("TRUESTAR_BIAS_LOG", "TRUESTAR_SENTINELS"):
+    if name.startswith("TRUESTAR_VERIFY") or name in ("TRUESTAR_BIAS_LOG", "TRUESTAR_SENTINELS", "TRUESTAR_RECHECK"):
         return "Verification"
     if name.startswith("TRUESTAR_LUMEN") or name == "TRUESTAR_PTXAS":
         return "Lumen"

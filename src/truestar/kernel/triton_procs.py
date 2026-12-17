@@ -300,7 +300,11 @@ def compile_early(fn, args, meta, capability) -> None:
             specialization.append(f'("custom_pipeline", {hook()[1]})')
         options, signature, constexprs, attrs = fn._pack_args(backend, kwargs, bound_args, specialization, options)
         src = ASTSource(fn, signature, constexprs, attrs)
-        env_vars = get_cache_invalidating_env_vars()
+        from .. import hopper_mma
+        if hopper_mma.wants(target) and hopper_mma.ours(fn):   # the key the warmup will form there
+            env_vars = hopper_mma.env_vars_for(target)
+        else:
+            env_vars = get_cache_invalidating_env_vars()
         tdir = os.environ.get("TRITON_CACHE_DIR")
         from . import aotlib
         if not tdir or aotlib.contains(src, target, options.__dict__, env_vars):   # nothing to compile
@@ -361,6 +365,8 @@ def _child() -> None:
     os.dup2(2, 1)
     import triton
     from triton.compiler.compiler import ASTSource
+
+    from .. import hopper_mma
     mods = {}
     while True:
         head = inp.read(4)
@@ -370,6 +376,7 @@ def _child() -> None:
             path, modname, fname, sig, consts, attrs, target, options, env_vars, tdir = \
                 pickle.loads(inp.read(struct.unpack("<I", head)[0]))
             os.environ["TRITON_CACHE_DIR"] = tdir
+            hopper_mma.apply_env_vars(env_vars)    # sm_90: DISABLE_MMA_V3 as the key says
             m = mods.get((path, modname))
             if m is None:
                 spec = importlib.util.spec_from_file_location(modname, path)

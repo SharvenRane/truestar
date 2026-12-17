@@ -4,8 +4,10 @@ Date: 2026-11-24
 
 Round once math is an opt in mode in which `exp`, `log`, `tanh`, `erf`, `rsqrt` and `sigmoid` give
 the same bits on every device, and those bits are the correctly rounded result. That is measured for
-each function on its own; a float32 kernel that fuses one of them with further arithmetic, and
-layer norm, can differ between the CPU and CUDA by 1 ulp (see "What does not work"). It is research item
+each function on its own; with round once math alone, a float32 kernel that fuses one of them with
+further arithmetic, and layer norm, can differ between the CPU and CUDA by 1 ulp (see "What does not
+work"); with `deterministic=True` as well (same bits mode) a fused kernel gives one answer on both (see
+"Fused kernels in same bits mode"). It is research item
 1.7 of the November research list (idea from arXiv 2510.09180: correct rounding for the basic
 operations is what makes results bit identical across hardware; no code or coefficients were taken
 from it or from any math library).
@@ -451,6 +453,42 @@ vendor attestation of a training run could be recorded (scripts/attest_cross_mac
   and erf(-0) (the torch evaluator keeps it); kernel outputs do not. This is existing kernel layer
   behavior, not fixed here.
 
+### Fused kernels in same bits mode (0.6, 2026-12-09)
+
+With `deterministic=True` as well (the referee's set `deterministic=True, math="round_once",
+order_free=True`, and the cross vendor mode), a fused kernel gives one answer on the CPU and on the
+GPU. The 'cpu' backend then computes as the Triton kernel does: every add, sub, mul, div, maximum and
+minimum is one IEEE float32 operation (the float64 result of two float32 operands rounded once to
+float32, which is the correctly rounded float32 result since 53 >= 2 x 24 + 2), every Python float
+constant is the float32 it rounds to, a row length is a float32 and a reduction's value is a float32.
+Every float output stores a NaN as the canonical quiet NaN on both backends: the Triton float32 store
+selects 0x7FC00000 on the integer bits (`_ts_to_f32c`), the numba float32 store writes it on the
+integer bits, and a numba float16 or bfloat16 output gets 0x7E00 or 0x7FC0 after torch's cast.
+
+Why. Measured on an NVIDIA L4 against its host CPU before this rule (numba, torch 2.15.0, Triton
+3.9.0): `sigmoid(x) - x / 3` in one float32 kernel differed in 353 of 2,368 elements (37 x 64) and
+8,304 of 37,000 (37 x 1000), a float32 layer norm in 493 of 2,368, `(x * 0.1 + 0.3) * x + 1.7` in 798
+of 2,368, while each operation alone agreed. Every difference was 1 ulp. The cause was the numba
+kernel's arithmetic, not a contraction: its LLVM IR had `fdiv double` and `fsub double` and no
+`contract`, `fast` or `reassoc` flag and no fused multiply add (numba compiles with fastmath off), and
+the Triton PTX had `div.rn.f32` and `sub.rn.f32` and no `fma.rn.f32` (enable_fp_fusion=False). The
+CPU result was the float64 value of the whole expression rounded once (0 of 2,368 differ from that),
+the GPU result the float32 operations one at a time (0 of 2,368 differ from that): numba types a
+float32 divided by a Python float, or anything with a float64 accumulator or a helper's value, as
+float64 until the store (see "Which compositions can be tabled"). NaN bits differed too: the
+Triton float32 store wrote 0x7FFFFFFF (an NVIDIA add or multiply of a NaN) where the CPU wrote
+0x7FC00000, and the numba bfloat16 store wrote 0xFFFF where Triton wrote 0x7FC0.
+
+Outside same bits mode nothing changes: the default mode, round_once alone and deterministic alone
+keep their mixed float32 and float64 CPU arithmetic, their NaN stores and their cache keys
+(`tests/test_same_bits_fused.py::test_default_and_round_once_alone_keep_their_programs`). The rule is
+`cpu_backend.SAME_BITS_VERSION` in the key of every numba kernel of the mode, and `f32_nan_store` in
+the key of its Triton kernels. Tests: a fused kernel equals its operations run as separate kernels on
+the CPU and on the GPU (sigmoid minus a quotient, layer norm with and without weight and bias at
+widths 64, 1000 and 4096), and eleven fused cases in float32, float16 and bfloat16 at widths 64 and
+1000 on inputs with infinities, signed zeros, subnormals, huge values and NaNs of several payloads
+give the same bits on the GPU as on the CPU, every NaN canonical.
+
 ## What is proven and what is sampled
 
 | claim | how | result |
@@ -548,6 +586,8 @@ float32 result, and torch 2.15 on this box casts a float32 NaN to the bfloat16 0
 round once store writes the canonical 0x7FC0. So a 'cpu' round once kernel with a bfloat16 output
 writes other NaN bits than the Triton one (every other bit is the same). The via tables hold the
 canonical NaN; a kernel's store is not touched by tables, so each backend keeps its own NaN bits.
+In same bits mode (with `deterministic=True`, "Fused kernels in same bits mode" above) the 'cpu'
+half store writes the canonical NaN too.
 
 ### Which compositions can be tabled
 
@@ -651,10 +691,13 @@ gain there is open: an A/B on the L40S is owed (OWED_GPU.md).
   arithmetic (for example sigmoid(x) minus x / 3), and float32 layer norm, gave 1 ulp different bits
   on CUDA (L4 and A10G) than on the CPU on 8 to 28 percent of elements, in the referee's same bits
   mode. float16 and bfloat16 programs agreed at small widths (a float16 layer norm at width 1000 did
-  not). GPU against GPU is not affected (docs/CROSS_VENDOR.md). Open for 0.6.
+  not). GPU against GPU is not affected (docs/CROSS_VENDOR.md). Fixed in 0.6 for same bits mode
+  (`deterministic=True` as well, "Fused kernels in same bits mode" above); round once math alone keeps
+  this difference.
 * **Canonical NaN in one fused kernel.** silu (h * sigmoid(h)) on -inf and NaN inputs stored
   0x7FFFFFFF in float32 on CUDA and 0xFFFF in bfloat16 on the CPU, not the canonical quiet NaN this
-  page promises for elementwise kernels; finite and infinite results agree. Open for 0.6.
+  page promises for elementwise kernels; finite and infinite results agree. Fixed in 0.6 for same bits
+  mode (every float output stores the canonical NaN there); round once math alone keeps these NaN bits.
 * **Stores in float16 or bfloat16 round twice.** A kernel computes in float32, so a round once
   function's correctly rounded float32 is rounded again when stored as float16. Over all float16
   inputs that differs from the directly rounded result for exp 2, log 1, erf 2 and sigmoid 7 inputs

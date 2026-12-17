@@ -1,8 +1,8 @@
-"""Command line parsers of the edge tools: verify, firstdiff, bits, bisect, migrate-check, evalcert.
+"""Command line parsers of the edge tools: verify, firstdiff, bits, bisect, migrate-check, evalcert, referee.
 
 Kept apart from the tools themselves so building the `truestar` parser never imports torch (the
 MCP server and `truestar codes` build it). Docs: docs/VERIFY.md, docs/BISECT.md,
-docs/MIGRATE_CHECK.md, docs/EVAL_CERT.md.
+docs/MIGRATE_CHECK.md, docs/EVAL_CERT.md, docs/REFEREE.md.
 """
 
 from __future__ import annotations
@@ -18,6 +18,45 @@ def add_parsers(sub) -> None:
     add_bisect(sub)
     add_migrate(sub)
     add_evalcert(sub)
+    add_referee(sub)
+
+
+def add_referee(sub) -> None:
+    """`truestar referee` arguments (docs/REFEREE.md): record, verify, cost, demo."""
+    p = sub.add_parser("referee", help="request log and standalone verify: replay a logged request on a CPU "
+                                       "or another GPU and name the first op whose bits differ")
+    s2 = p.add_subparsers(dest="ref_cmd", required=True)
+    r = s2.add_parser("record", help="run a program spec on inputs and append the request to a log")
+    r.add_argument("spec", help="program spec JSON (truestar.referee.program version 1 or 2), or a .tstar artifact "
+                                "whose IR program is logged node by node")
+    r.add_argument("inputs", help=".npz file with one array per program input (float32 or float16), named as the "
+                                  "spec or the IR program names them")
+    r.add_argument("--tf32", action="store_true", help=".tstar only: let float32 products round their operands "
+                                                       "to TF32 (refused without it)")
+    r.add_argument("--log", required=True, help="the request log (.jsonl), created when missing")
+    r.add_argument("--device", default="cpu", help="cpu or cuda[:i] (default cpu)")
+    r.add_argument("--id", dest="request_id", default=None, help="the request id (default r plus a count)")
+    v = s2.add_parser("verify", help="replay logged requests here and report agreement or the first "
+                                     "divergent op")
+    v.add_argument("log", help="the request log (.jsonl)")
+    v.add_argument("--device", default="cpu", help="where to replay: cpu (default) or cuda[:i]")
+    v.add_argument("--request", action="append", default=None, help="verify only this request id (repeatable)")
+    v.add_argument("--json", dest="json_path", help="also write the agent JSON here")
+    v.add_argument("--format", choices=("text", "agent"), default="text",
+                   help="text: a report for people; agent: one JSON document on stdout (docs/AGENT_INTERFACE.md)")
+    c = s2.add_parser("cost", help="measure the cost table of record and verify on this machine")
+    c.add_argument("--quick", action="store_true", help="one small cell, one repeat")
+    c.add_argument("--repeats", type=int, default=3, help="timed repeats per measurement (median reported)")
+    c.add_argument("--no-memory", action="store_true", help="skip the peak memory probes")
+    c.add_argument("--json", dest="json_path", help="also write the table as JSON here")
+    c.add_argument("--device", default="cpu", help="where each request is recorded: cpu (default) or cuda[:i]")
+    c.add_argument("--verify-device", default=None, help="where each verify replays, default the --device")
+    d = s2.add_parser("demo", help="write a small request log of the demo program to try verify on")
+    d.add_argument("log", help="the request log to write (.jsonl)")
+    d.add_argument("--device", default="cpu", help="where the requests are recorded: cpu (default) or cuda[:i]")
+    d.add_argument("--requests", type=int, default=2, help="how many requests (default 2)")
+    d.add_argument("--tamper", type=int, default=None, metavar="K",
+                   help="change one ulp of one element of op 2 in request K, as a faulty worker would")
 
 
 def add_verify(sub) -> None:

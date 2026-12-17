@@ -73,10 +73,10 @@ def _cast_impl(attrs, args, shape):
 
 
 def _log_softmax_impl(attrs, args, shape):
-    x = args[0]
-    d = attrs["dim"]
-    shifted = x - x.amax(dim=d, keepdim=True)
-    return shifted - torch.log(torch.exp(shifted).sum(dim=d, keepdim=True))
+    # the IR's own definition (ir/grad_rules_extra.py, softmax_stable.py): -log1p(rest) on the entry
+    # holding more than half its row's mass
+    from .. import softmax_stable
+    return softmax_stable.log_softmax(args[0], attrs["dim"])
 
 
 def _all_reduce_impl(attrs, args, shape):
@@ -119,15 +119,12 @@ def _grad_cast(e, n, g):
 
 
 def _grad_log_softmax(e, n, g):
-    """y = log_softmax(x): x_bar = g - exp(y) sum(g) along the dim."""
+    """y = log_softmax(x): the IR's rule (ir/grad_rules_extra.log_softmax_cotangent), g - exp(y) sum(g)
+    along the dim with the stable form where exp(y) > 1/2."""
+    from ..ir.grad_rules_extra import log_softmax_cotangent
     (x,) = n.inputs
     y = n.output
-
-    def fn():
-        d = n.attrs["dim"] % max(x.type.rank, 1)
-        total = e.op("sum", g, dims=[d], keepdim=True)
-        return e.op("sub", g, e.op("mul", e.op("exp", y), total))
-    return [fn]
+    return [lambda: log_softmax_cotangent(e, x, y, g, n.attrs["dim"])]
 
 
 TRAIN_GRAD_RULES: Dict[str, Any] = {"cast": _grad_cast, "log_softmax": _grad_log_softmax}

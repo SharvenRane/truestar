@@ -183,6 +183,41 @@ GATE: Dict[str, Dict[str, Any]] = {
     "bench_memory.py": {"stamp": "wrapper", "kind": "memory", "group": "A2", "covers": {
         "eager": "torch.optim.SGD", "eager_no_grad": "torch.no_grad()", "eager_checkpoint": "torch.utils.checkpoint",
         "eager_optim_in_backward": "register_post_accumulate_grad_hook"}},
+    # scoring v2 three framework rows (scripts/bench_v2_common.py): the gate pass runs every framework
+    # of a row in one bench_run.py result, one JSON line per side (framework@side)
+    "bench_v2_s4.py": {"stamp": "wrapper", "kind": "decode", "group": "S4", "covers": {
+        "eager_cuda_graph": "CUDAGraph", "compile_max_autotune": "max-autotune",
+        "compile_reduce_overhead": "reduce-overhead"}},
+    "bench_v2_s5.py": {"stamp": "wrapper", "kind": "gemm", "group": "S5", "covers": {
+        "cublas": "cublas", "compile_max_autotune": "max-autotune"}},
+    "bench_v2_s6.py": {"stamp": "wrapper", "kind": "launch", "group": "S6", "covers": {
+        "eager": "eager", "compile_reduce_overhead": "reduce-overhead"}},
+    "bench_v2_s1.py": {"stamp": "wrapper", "kind": "train", "group": "S1", "covers": {
+        "eager": "eager", "eager_cuda_graph": "eager_graph_step", "compile_default": "compile",
+        "compile_max_autotune": "max-autotune"}},
+    "bench_v2_s3.py": {"stamp": "wrapper", "kind": "attention", "group": "S3", "covers": {
+        "sdpa_best_available": "sdpa_best", "deterministic_baseline": "use_deterministic_algorithms",
+        "flex_attention_autotuned": "flex_attention"}},
+    "bench_v2_s8.py": {"stamp": "wrapper", "kind": "moe", "group": "S8", "covers": {
+        "eager": "hf_eager", "grouped_mm": "grouped_mm", "compile_max_autotune": "max-autotune"}},
+    # A1: every row (ts cold / warm, pt package load, jx export load) carries the cold torch.compile
+    # default and max-autotune sides of bench_compile_cold.py and a warm cache side
+    "bench_v2_a1.py": {"stamp": "wrapper", "kind": "compile_time", "group": "A1", "covers": {
+        "compile_default": "compile_default", "compile_max_autotune": "max-autotune",
+        "compile_warm_cache": "warm_cache"}},
+    # A2: rated per row kind from the memory records the gate pass writes (bench_memory.py's scheme)
+    "bench_v2_a2.py": {"stamp": "wrapper", "kind": "memory", "group": "A2", "covers": {
+        "eager": "part_donate", "eager_no_grad": "part_plan", "eager_checkpoint": "part_recompute",
+        "eager_optim_in_backward": "register_post_accumulate_grad_hook"}},
+    "bench_v2_s2_train.py": {"stamp": "wrapper", "kind": "train", "group": "S2", "covers": {
+        "eager": "eager", "eager_cuda_graph": "eager_graph_step", "compile_default": "default",
+        "compile_max_autotune": "max-autotune"}},
+    "bench_v2_s2_infer.py": {"stamp": "wrapper", "kind": "infer", "group": "S2", "covers": {
+        "eager": "eager", "eager_cuda_graph": "eager_graph", "compile_max_autotune": "max-autotune"}},
+    "bench_v2_s2_conv.py": {"stamp": "wrapper", "kind": "conv_backward", "group": "S2", "covers": {"cudnn": "cudnn"}},
+    "bench_v2_s7.py": {"stamp": "wrapper", "kind": "cpu", "group": "S7", "covers": {
+        "eager": "eager", "compile_default": "compile_default"}},
+    "bench_v2_a8.py": {"stamp": "wrapper", "kind": "data", "group": "A8", "covers": {"torch_dataloader": "DataLoader"}},
 }
 
 # R21-M11: the side names (fnmatch patterns) that carry each required baseline class of a script's
@@ -228,6 +263,60 @@ SIDES: Dict[str, Dict[str, Any]] = {
     "bench_memory.py": {"measured": ("truestar*",), "eager": ("eager",), "eager_no_grad": ("eager_no_grad",),
                         "eager_checkpoint": ("eager_checkpoint",),
                         "eager_optim_in_backward": ("eager_optim_in_backward",), "per_row_kind": True},
+    # v2: one JSON line per side; a row is (group, set, row, class), a side is framework@side. JAX sides
+    # carry samples but are neither Truestar's measured side nor a PyTorch baseline class.
+    "bench_v2_s4.py": {"measured": ("truestar@*",), "eager_cuda_graph": ("torch@eager_graph",),
+                       "compile_max_autotune": ("torch@compile_maxat", "torch@flex_maxat*"),
+                       "compile_reduce_overhead": ("torch@compile_ro", "torch@flex_ro"),
+                       "row_side": ("framework", "side"), "row_group": ("group", "set", "row", "class")},
+    "bench_v2_s5.py": {"measured": ("truestar@*",), "cublas": ("torch@cublas*", "torch@scaled_mm*"),
+                       "compile_max_autotune": ("torch@compile_max_autotune*",),
+                       "row_side": ("framework", "side"), "row_group": ("group", "set", "row", "class")},
+    "bench_v2_s6.py": {"measured": ("truestar@*",), "eager": ("torch@eager", "torch@eager_loop_*"),
+                       "compile_reduce_overhead": ("torch@compile_reduce_overhead",),
+                       "row_side": ("framework", "side"), "row_group": ("group", "set", "row", "class")},
+    # S1 train: the flex row's eager classes run its causal attention through SDPA (eager_sdpa,
+    # eager_graph_sdpa); its compiled classes run FlexAttention (compile_flex*)
+    "bench_v2_s1.py": {"measured": ("truestar@*",), "eager": ("torch@eager", "torch@eager_sdpa"),
+                       "eager_cuda_graph": ("torch@eager_graph", "torch@eager_graph_sdpa"),
+                       "compile_default": ("torch@compile", "torch@compile_flex"),
+                       "compile_max_autotune": ("torch@compile_max_autotune", "torch@compile_flex_max_autotune"),
+                       "row_side": ("framework", "side"), "row_group": ("group", "set", "row", "class")},
+    # S3: the sdpa rows' sides come from bench_attention_fwdbwd.build_sides, the mask rows' are *_mask
+    "bench_v2_s3.py": {"measured": ("truestar@*",), "sdpa_best_available": ("torch@sdpa_best", "torch@sdpa_best_mask"),
+                       "deterministic_baseline": ("torch@sdpa_det", "torch@sdpa_det_mask"),
+                       "flex_attention_autotuned": ("torch@flex", "torch@flex_max_autotune_no_cudagraphs"),
+                       "row_side": ("framework", "side"), "row_group": ("group", "set", "row", "class")},
+    "bench_v2_s8.py": {"measured": ("truestar@*",), "eager": ("torch@hf_eager",),
+                       "grouped_mm": ("torch@hf_grouped_mm", "torch@grouped_mm_eager"),
+                       "compile_max_autotune": ("torch@compile_max_autotune",),
+                       "row_side": ("framework", "side"), "row_group": ("group", "set", "row", "class")},
+    "bench_v2_a1.py": {"measured": ("truestar@*",), "compile_default": ("torch@compile_default",),
+                       "compile_max_autotune": ("torch@compile_max_autotune",),
+                       "compile_warm_cache": ("torch@*warm_cache",),
+                       "row_side": ("framework", "side"), "row_group": ("group", "set", "row", "class")},
+    # memory records: raw {framework@side: rounds}, checked per row kind (_memory_reasons); a file of side
+    # lines without them is checked per row (row_side) against every class of the kind
+    "bench_v2_a2.py": {"measured": ("truestar@*",), "eager": ("torch@eager",), "eager_no_grad": ("torch@eager_no_grad",),
+                       "eager_checkpoint": ("torch@eager_checkpoint", "torch@eager_ckpt"),
+                       "eager_optim_in_backward": ("torch@eager_optim_in_backward",), "per_row_kind": True,
+                       "row_side": ("framework", "side"), "row_group": ("group", "set", "row", "class")},
+    # S2 (three kinds, three scripts), S7 (CPU), A8 (data loaders, samples/s): the same v2 row layout
+    "bench_v2_s2_train.py": {"measured": ("truestar@*",), "eager": ("torch@eager", "torch@eager_cl"),
+                             "eager_cuda_graph": ("torch@eager_graph", "torch@eager_graph_cl"),
+                             "compile_default": ("torch@compile", "torch@compile_default_cl"),
+                             "compile_max_autotune": ("torch@autotune", "torch@compile_max_autotune_cl"),
+                             "row_side": ("framework", "side"), "row_group": ("group", "set", "row", "class")},
+    "bench_v2_s2_infer.py": {"measured": ("truestar@*",), "eager": ("torch@eager", "torch@eager_cl"),
+                             "eager_cuda_graph": ("torch@eager_graph", "torch@eager_graph_cl"),
+                             "compile_max_autotune": ("torch@compile_maxat", "torch@compile_max_autotune_cl"),
+                             "row_side": ("framework", "side"), "row_group": ("group", "set", "row", "class")},
+    "bench_v2_s2_conv.py": {"measured": ("truestar@*",), "cudnn": ("torch@cudnn", "torch@cudnn_bench", "torch@cudnn_det"),
+                            "row_side": ("framework", "side"), "row_group": ("group", "set", "row", "class")},
+    "bench_v2_s7.py": {"measured": ("truestar@*",), "eager": ("torch@eager",), "compile_default": ("torch@compile_default",),
+                       "row_side": ("framework", "side"), "row_group": ("group", "set", "row", "class")},
+    "bench_v2_a8.py": {"measured": ("truestar@*",), "torch_dataloader": ("torch@dataloader*",),
+                       "row_side": ("framework", "side"), "row_group": ("group", "set", "row", "class")},
 }
 
 _ENV_CACHE: Optional[Dict[str, Any]] = None

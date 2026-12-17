@@ -1000,3 +1000,41 @@ def test_gpu_the_witness_check_still_refuses_a_wrong_update(monkeypatch):
         ck.check(ins, bad)
     assert "witness bits differ" in (getattr(ck, "witness_error", None) or "")
     assert verify.split_product_epilogue(ck.kernel)[2] == verify.UNSTORED_PRODUCT
+
+
+def _static_step(opt, amp, n=64):
+    model = _mlp()
+    prog = ir.import_module(copy.deepcopy(model), (torch.randn(n, 32),))
+    return T.build_train_step(prog, T.CrossEntropy(), OPTS[opt](), params=model, amp=amp)
+
+
+def _run_static(cs, steps, n=64, lr=1e-2):
+    outs = []
+    for q in range(steps):
+        x, y = _batch(n=n, seed=q, device="cuda")
+        outs.append([_bits(t) for t in cs(x, y, lr=lr)])
+    return outs, {k: _bits(t) for k, t in cs.carried_state().items()}
+
+
+@gpu
+@pytest.mark.parametrize("opt", ["sgd", "adamw"])
+def test_gpu_a_long_k_half_gradient_runs_its_update_apart_with_the_fused_bits(opt, monkeypatch):
+    """PLAN_06 M9 fix (a), compiler/lower.py _wgrad_long_k: from TRUESTAR_WGRAD_FUSE_MAX_K summed terms a
+    16 bit weight gradient keeps its own product kernel (its own tile) and its update runs after it.
+    The bits are the fused kernel's: same outputs and carried state over 4 steps, every call checked.
+    A float32 product (no autocast) keeps the update in its epilogue whatever K."""
+    torch.backends.cuda.matmul.allow_tf32 = False
+    monkeypatch.setenv("TRUESTAR_ROWFOLD", "0")
+    amp = T.AutocastPolicy.cuda(torch.bfloat16)
+    monkeypatch.setenv("TRUESTAR_WGRAD_FUSE_MAX_K", "0")
+    fused = CompiledTrainStep(_static_step(opt, amp), "cuda", "float32", verify="all")
+    assert len(_wgrad_steps(fused.cp)) == _fused_weights()
+    monkeypatch.setenv("TRUESTAR_WGRAD_FUSE_MAX_K", "64")        # K = 64 tokens: at the limit
+    apart = CompiledTrainStep(_static_step(opt, amp), "cuda", "float32", verify="all")
+    assert _wgrad_steps(apart.cp) == []
+    assert _run_static(fused, 4) == _run_static(apart, 4)
+    monkeypatch.setenv("TRUESTAR_WGRAD_FUSE_MAX_K", "65")        # one below the limit: fused again
+    assert len(_wgrad_steps(CompiledTrainStep(_static_step(opt, amp), "cuda", "float32").cp)) == _fused_weights()
+    monkeypatch.setenv("TRUESTAR_WGRAD_FUSE_MAX_K", "16")
+    f32 = CompiledTrainStep(_static_step(opt, None), "cuda", "float32")
+    assert len(_wgrad_steps(f32.cp)) == _fused_weights()

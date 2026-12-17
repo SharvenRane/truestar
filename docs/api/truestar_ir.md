@@ -555,7 +555,7 @@ Example:
 
 ## run
 
-function: `run(prog, *inputs, return_all=False, device=None, overrides=None, capture=None, keep_patches=False)`
+function: `run(prog, *inputs, return_all=False, device=None, overrides=None, capture=None, keep_patches=False, keep=None)`
 
 ```text
 Execute ``prog`` in float64. Returns a list of outputs (or every value with return_all).
@@ -568,6 +568,9 @@ Args:
     overrides: see below.
     capture: see below.
     keep_patches: see below.
+    keep: names of node results to return as well, as ``(outputs, {name: value})``; every other
+        value is still freed after its last reader, so the run holds its usual peak plus the kept
+        values only (``kept_peak_bytes``), where return_all holds every value at once.
 
 ``overrides``: ``id(value)`` of top level values to the tensor to use instead of
 what their node computes, after the node's shape and dtype check. The compiler replays a

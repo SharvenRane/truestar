@@ -26,6 +26,7 @@ import math
 import torch
 import torch.nn.functional as F
 
+from .. import softmax_stable as _stable
 from . import reference, shapes
 from .core import ShapeError, TensorType, dims_equal
 from .grad_rules import REVERSE_KEEPS_WHOLE, grad_rule, lowering
@@ -63,9 +64,11 @@ def rows(logits: torch.Tensor, target: torch.Tensor, ignore_index: int):
     counted = t != ignore_index
     hit = counted & (t >= 0) & (t < c)
     lsm = torch.log_softmax(logits, dim=1)
-    picked = lsm.gather(1, torch.where(hit, t, 0).unsqueeze(1)).squeeze(1)
+    # -log p_t, as log1p(other / p_t) where p_t > 1/2 (softmax_stable.pick): -lsm_t is 0 there once
+    # 1 + other rounds to 1
+    nll = _stable.nll(lsm, torch.where(hit, t, 0).unsqueeze(1))
     zero = torch.zeros((), dtype=logits.dtype, device=logits.device)
-    return torch.where(hit, -picked, zero), counted
+    return torch.where(hit, nll, zero), counted
 
 
 def reduce_rows(nll: torch.Tensor, counted: torch.Tensor, reduction: str) -> torch.Tensor:
@@ -140,6 +143,19 @@ def _lower(e, n):
         e.op("sum", nll, dims=None, keepdim=False, out=n.output)
 
 
+def target_minus_one(e, sm, onehot, onehot_f):
+    """softmax - one hot of a [N, C] cross entropy: sm - onehot_f, except a target entry with
+    sm > 1/2, which is -(the sum of its row's other entries). sm - 1 there is 0 once sm rounds to 1
+    (float32 from a margin of 16.6, float64 from 36.7) while the other entries keep their values,
+    so the row stops summing to zero (softmax_stable.py). Every other entry is sm - onehot_f, the
+    same bits as before."""
+    grad_sm = e.op("sub", sm, onehot_f)
+    zero = e.const(0.0, sm)
+    other = e.op("sum", e.op("where", onehot, zero, sm), dims=[1], keepdim=True)
+    big = e.op("logical_and", onehot, e.op("gt", sm, e.const(0.5, sm)))
+    return e.op("where", big, e.op("sub", zero, other), grad_sm)
+
+
 @grad_rule(OP)
 def _grad(e, n, g):
     """d_logits = (softmax(logits) * hit - one_hot(target)) * counted * d_loss / max(count, 1).
@@ -159,7 +175,7 @@ def _grad(e, n, g):
         onehot_f = e.op("cast", onehot, dtype=dt)
         hit = e.op("sum", onehot_f, dims=[1], keepdim=True)            # [N, 1], 1 or 0
         sm = e.op("mul", e.op("softmax", logits, dim=1), hit)
-        grad_sm = e.op("sub", sm, onehot_f)
+        grad_sm = target_minus_one(e, sm, onehot, onehot_f)
         counted_f = e.op("cast", e.op("reshape", counted, shape=[n_rows, 1]), dtype=dt)
         grad_sm = e.op("mul", grad_sm, counted_f)
         if reduction == "mean":
@@ -294,18 +310,21 @@ def linear_reference(x, w, b, target, reduction: str, ignore_index: int, grads: 
         del logits
         h = hit[lo:hi]
         idx = torch.where(h, t[lo:hi], 0).unsqueeze(1)
-        total = total + torch.where(h, -lsm.gather(1, idx).squeeze(1), zero).sum()
-        if grads:
-            # (softmax - one hot) on rows whose target is a class, 0 on every other row
-            g = torch.exp(lsm)
-            del lsm
-            g.scatter_add_(1, idx, -torch.ones_like(idx, dtype=x.dtype))
-            g = g * h.unsqueeze(1).to(x.dtype)
-            dx[lo:hi] = mm(g, w)
-            dw += mm(g.transpose(0, 1), x[lo:hi])
-            if db is not None:
-                db += g.sum(0)
-            del g
+        if not grads:
+            total = total + torch.where(h, _stable.nll(lsm, idx), zero).sum()
+            continue
+        # (softmax - one hot) on rows whose target is a class, 0 on every other row; the target's
+        # entry and the loss in their stable forms where p_t > 1/2 (softmax_stable.pick)
+        nll, g, gt = _stable.pick(lsm, idx)
+        del lsm
+        total = total + torch.where(h, nll, zero).sum()
+        g.scatter_(1, idx, gt.unsqueeze(1))
+        g = g * h.unsqueeze(1).to(x.dtype)
+        dx[lo:hi] = mm(g, w)
+        dw += mm(g.transpose(0, 1), x[lo:hi])
+        if db is not None:
+            db += g.sum(0)
+        del g
     n = counted.sum().to(x.dtype)
     loss = total / n if reduction == "mean" else total
     if not grads:
@@ -363,7 +382,7 @@ def _linear_lower(e, n):
     dt = logits.type.dtype
     onehot_f = e.op("cast", onehot, dtype=dt)
     hit = e.op("sum", onehot_f, dims=[1], keepdim=True)
-    g = e.op("sub", e.op("mul", e.op("softmax", logits, dim=1), hit), onehot_f)
+    g = target_minus_one(e, e.op("mul", e.op("softmax", logits, dim=1), hit), onehot, onehot_f)
     g = e.op("mul", g, e.op("cast", e.op("reshape", counted, shape=[n_rows, 1]), dtype=dt))
     if reduction == "mean":
         g = e.op("div", g, e.op("maximum", count, one))

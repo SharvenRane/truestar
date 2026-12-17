@@ -39,10 +39,10 @@ if "log_softmax" not in shapes.RULES:
     shapes.RULES["log_softmax"] = _log_softmax_shape
 if "log_softmax" not in reference.IMPLS:
     def _log_softmax_impl(attrs, args, shape):
-        x = args[0]
-        d = attrs["dim"]
-        shifted = x - x.amax(dim=d, keepdim=True)
-        return shifted - torch.log(torch.exp(shifted).sum(dim=d, keepdim=True))
+        # x - max - log(sum(exp(x - max))), and -log1p(rest) on the entry holding more than half its
+        # row's mass (softmax_stable.py): log(1 + rest) is 0 once 1 + rest rounds to 1
+        from .. import softmax_stable
+        return softmax_stable.log_softmax(args[0], attrs["dim"])
     reference.IMPLS["log_softmax"] = _log_softmax_impl
 
 
@@ -107,17 +107,28 @@ def _cast(e, n, g):
     return [lambda: e.op("cast", g, dtype=x.type.dtype)]
 
 
+def log_softmax_cotangent(e, x, y, g, dim: int):
+    """x_bar of y = log_softmax(x) along ``dim``: g - p sum(g) with p = exp(y), and where p > 1/2
+    g (1 - p) - p (sum(g) - g) with 1 - p = -expm1(y). The first form computes a cross entropy
+    target's gradient as p_t - 1, which is 0 once p_t rounds to 1 (float32 from a margin of 16.6,
+    float64 from 36.7) while the other classes keep theirs, so the gradient stops summing to zero
+    (softmax_stable.py). Entries with p <= 1/2 are the first form's operations, the same bits."""
+    d = dim % max(x.type.rank, 1)
+    total = e.op("sum", g, dims=[d], keepdim=True)
+    p = e.op("exp", y)
+    old = e.op("sub", g, e.op("mul", p, total))
+    q = e.op("neg", e.op("expm1", y))
+    new = e.op("sub", e.op("mul", g, q), e.op("mul", p, e.op("sub", total, g)))
+    return e.op("where", e.op("gt", p, e.const(0.5, p)), new, old)
+
+
 @grad_rule("log_softmax")
 def _log_softmax(e, n, g):
-    """y = log_softmax(x): x_bar = g - exp(y) sum(g) along the dim."""
+    """y = log_softmax(x): x_bar = g - exp(y) sum(g) along the dim, the stable form where exp(y) > 1/2
+    (log_softmax_cotangent)."""
     (x,) = n.inputs
     y = n.output
-
-    def fn():
-        d = n.attrs["dim"] % max(x.type.rank, 1)
-        total = e.op("sum", g, dims=[d], keepdim=True)
-        return e.op("sub", g, e.op("mul", e.op("exp", y), total))
-    return [fn]
+    return [lambda: log_softmax_cotangent(e, x, y, g, n.attrs["dim"])]
 
 
 # ----------------------------------------------------------------------------- binary

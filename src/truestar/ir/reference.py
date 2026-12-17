@@ -617,13 +617,14 @@ def _call_args(node, args):
 
 def _run(prog: Program, inputs: Sequence[torch.Tensor], known=None, return_all: bool = False, device=None,
          overrides: Optional[Dict[int, torch.Tensor]] = None, capture: Optional[Dict[int, Any]] = None,
-         keep_patches: bool = False):
+         keep_patches: bool = False, keep=None):
     dev = torch.device("cpu") if device is None else torch.device(device)
     if dev.type == "meta" and (overrides or capture):
         raise ValueError("[TS023] overrides and capture need a real device")
     if dev.type != "cpu":
         return _run_on_device(prog, inputs, known, return_all, dev, overrides=overrides, capture=capture,
-                              keep_patches=keep_patches)
+                              keep_patches=keep_patches, keep=keep)
+    keep = None if keep is None else frozenset(keep)
     bindings = bind_symbols(prog, inputs, known)
     env: Dict[int, torch.Tensor] = {}
     patch = _patch_inputs(prog, return_all, keep_patches)
@@ -678,7 +679,7 @@ def _run(prog: Program, inputs: Sequence[torch.Tensor], known=None, return_all: 
             if capture is not None or overrides is not None:   # what the node computed, then any override
                 out = _decision_hooks(node, args, o, out, overrides, capture, "cpu")
             env[id(o)] = out
-            if return_all:
+            if return_all or (keep is not None and o.name in keep):
                 named[o.name] = out
         del args, result, results
         if not return_all:
@@ -688,6 +689,8 @@ def _run(prog: Program, inputs: Sequence[torch.Tensor], known=None, return_all: 
     outs = [env[id(v)] if id(v) in env else _to_host(lazy[id(v)]) for v in prog.outputs]
     if not keep_patches:
         outs = [_dense(o) for o in outs]
+    if keep is not None and not return_all:
+        return outs, {k: _dense(t) for k, t in named.items()}
     return (outs, named) if return_all else outs
 
 
@@ -711,7 +714,7 @@ def _to_host(t: torch.Tensor) -> torch.Tensor:
 
 def run(prog: Program, *inputs: torch.Tensor, return_all: bool = False, device=None,
         overrides: Optional[Dict[int, torch.Tensor]] = None, capture: Optional[Dict[int, Any]] = None,
-        keep_patches: bool = False):
+        keep_patches: bool = False, keep=None):
     """Execute ``prog`` in float64. Returns a list of outputs (or every value with return_all).
 
     Args:
@@ -722,6 +725,9 @@ def run(prog: Program, *inputs: torch.Tensor, return_all: bool = False, device=N
         overrides: see below.
         capture: see below.
         keep_patches: see below.
+        keep: names of node results to return as well, as ``(outputs, {name: value})``; every other
+            value is still freed after its last reader, so the run holds its usual peak plus the kept
+            values only (``kept_peak_bytes``), where return_all holds every value at once.
 
     ``overrides``: ``id(value)`` of top level values to the tensor to use instead of
     what their node computes, after the node's shape and dtype check. The compiler replays a
@@ -749,7 +755,7 @@ def run(prog: Program, *inputs: torch.Tensor, return_all: bool = False, device=N
     if not isinstance(prog, Program) and hasattr(prog, "stages"):    # a ProgramChain (ir/split_import.py)
         return prog.run(*inputs, device=device)
     return _run(prog, inputs, None, return_all, device=device, overrides=overrides, capture=capture,
-                keep_patches=keep_patches)
+                keep_patches=keep_patches, keep=keep)
 
 
 # ----------------------------------------------------------------------------- the same math on a GPU
@@ -864,6 +870,17 @@ def device_peak_bytes(prog: Program, inputs, known=None) -> int:
     at each node by the same liveness as ``_run_on_device`` (floats as float64), plus twice the
     node's largest result for the temporaries inside one implementation. The compiler uses it to
     decide whether a whole program check fits beside the program on its GPU (runtime.gpu_room)."""
+    return _live_peak(prog, inputs, known, frozenset())
+
+
+def kept_peak_bytes(prog: Program, inputs, keep, known=None) -> int:
+    """``device_peak_bytes`` for ``run(prog, *inputs, keep=keep)``: the same liveness, except that a
+    kept node result is never freed. The branch flip diagnosis of the end to end check (runtime
+    ``_branch_flips``) asks it before its run that keeps the decisions and their operands."""
+    return _live_peak(prog, inputs, known, frozenset(keep))
+
+
+def _live_peak(prog: Program, inputs, known, keep: frozenset) -> int:
     bindings = bind_symbols(prog, inputs, known)
 
     def size(v) -> int:
@@ -883,7 +900,8 @@ def device_peak_bytes(prog: Program, inputs, known=None) -> int:
             cur += b
         peak = max(peak, cur + 2 * max(outs, default=0))
         for x in list(node.inputs) + list(node.outputs):
-            if x is not None and last.get(id(x), -1) <= i and id(x) in live:
+            if (x is not None and last.get(id(x), -1) <= i and id(x) in live
+                    and not (x.kind == "op" and x.name in keep)):
                 cur -= live.pop(id(x))
     return peak
 
@@ -905,7 +923,8 @@ def all_values_bytes(prog: Program, inputs, known=None) -> int:
 
 
 def _run_on_device(prog: Program, inputs, known, return_all: bool, dev: torch.device, overrides=None,
-                   capture=None, keep_patches: bool = False):
+                   capture=None, keep_patches: bool = False, keep=None):
+    keep = None if keep is None else frozenset(keep)
     bindings = bind_symbols(prog, inputs, known)
     env: Dict[int, torch.Tensor] = {}
     patch = _patch_inputs(prog, return_all, keep_patches)
@@ -944,7 +963,7 @@ def _run_on_device(prog: Program, inputs, known, return_all: bool, dev: torch.de
                 with torch.device(dev):
                     out = _decision_hooks(node, args, o, out, overrides, capture, dev)
             env[id(o)] = out
-            if return_all:
+            if return_all or (keep is not None and o.name in keep):
                 named[o.name] = out
         del args
         if not return_all:
@@ -955,6 +974,8 @@ def _run_on_device(prog: Program, inputs, known, return_all: bool, dev: torch.de
             for v in prog.outputs]
     if not keep_patches:
         outs = [_dense(o) for o in outs]
+    if keep is not None and not return_all:
+        return outs, {k: _dense(t) for k, t in named.items()}
     return (outs, named) if return_all else outs
 
 
@@ -1200,11 +1221,33 @@ def _cast(attrs, args, shape):
             y = x.clamp(-m, m).to(dtype).to(compute_dtype())
             return torch.where(torch.isfinite(x), y, torch.full_like(y, math.nan))
         if torch.finfo(dtype).bits < 32:
-            return x.to(dtype).to(compute_dtype())
+            y = x.to(dtype)
+            nan = torch.isnan(x)
+            if dtype in (torch.float16, torch.bfloat16) and bool(nan.any()):
+                y = torch.where(nan, nan_to_16(x, dtype), y)
+            return y.to(compute_dtype())
         return x.to(compute_dtype())
     if x.dtype.is_floating_point:
         return float_to_int(x, dtype)
     return x.to(dtype)
+
+
+def nan_to_16(x: torch.Tensor, dtype: torch.dtype) -> torch.Tensor:
+    """The float16 or bfloat16 NaN a cast gives each element of x (SEM-CAST-5): the sign and the top
+    payload bits of x's float32 NaN, quiet. bfloat16 keeps the top 16 bits of the float32 pattern
+    with the quiet bit set, float16 the sign, the quiet bit and the top 10 fraction bits. PyTorch's
+    own conversion gave other bits on other CPUs: its x86 vector path turns every NaN into the
+    bfloat16 pattern 0xFFFF, a negative NaN, where its scalar path and arm64 give 0x7FC0 for the
+    default NaN, so the witness corpus recorded on x86 failed on a Graviton. The patterns are built
+    as integers and viewed as the 16 bit dtype, so no float conversion of a NaN is involved past the
+    float32 one (which keeps the sign and the top payload bits on x86_64 and arm64)."""
+    b = x.to(torch.float32).contiguous().view(torch.int32).to(torch.int64)
+    if dtype == torch.bfloat16:
+        h = ((b >> 16) & 0xFFFF) | 0x0040
+    else:
+        h = ((b >> 16) & 0x8000) | 0x7E00 | ((b >> 13) & 0x03FF)
+    h = torch.where(h >= 0x8000, h - 0x10000, h)
+    return h.to(torch.int16).view(dtype)
 
 
 # Integer dtypes whose float conversion float_to_int defines: the signed conversion each goes

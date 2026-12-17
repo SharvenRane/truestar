@@ -8,7 +8,8 @@ Each case's output hash on this GPU must equal the committed docs/cross_chip/xnv
 RTX 5070 Ti (sm_120) and equal on a Tesla T4 (sm_75, Kaggle, Triton 3.7.1) for every case that builds there
 (``not_on_cc``: float32 attention's default config does not fit sm_75's shared memory). Float32 attention gives
 other bits on sm_86 and sm_89 (A10G, L4, L40S, 2026-12-09, the same on all three): ``other_bits_on_cc`` pins those
-architectures to their own measured hash, so a change there still fails.
+architectures to their own measured hash, so a change there still fails. Under Triton 3.9.0 the H100 (sm_90, 2026-12-10,
+every Truestar dot on mma.sync) gives float32 attention bits of its own too, pinned the same way in that record.
 Regenerate only when two NVIDIA architectures agree on a fresh run (``python tests/test_xnvidia_default.py out.json``, the xvendor rule).
 
 The pin is per Triton version (docs/CROSS_CHIP.md: the default mode claim is across NVIDIA GPUs at one Triton version).

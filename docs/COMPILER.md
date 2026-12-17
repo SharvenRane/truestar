@@ -465,7 +465,8 @@ program ([TOLERANCE.md](TOLERANCE.md)): within it, it is returned with a TS784 w
 evaluation is from float64. `accept_ill_conditioned=True` accepts outputs within 4 times that distance
 (`cp.conditioning`, TS782). No output over the bar is accepted silently. A float32 call that writes the caller's state (`update=`,
 `donate=True`, a training step) is judged by the noise verdict: each output within 8 times that distance, with
-decisions taken the other way at near ties named in `cp.near_ties` (TS783). Policy and constants:
+decisions taken the other way at near ties named in `cp.near_ties` (TS783); a cast to bfloat16 or float16 that
+the step stored is one too (which grid neighbour it picked). Policy and constants:
 [history/TRAINING_LOG.md](history/TRAINING_LOG.md), Verified by default, and [TOLERANCE.md](TOLERANCE.md).
 
 ### What is verified, and what is not
@@ -473,9 +474,11 @@ decisions taken the other way at near ties named in `cp.near_ties` (TS783). Poli
 With `first`, the first call of a compiled program in a process runs all three layers, also when the program
 comes from the persistent compile cache (a restarted process, a resumed training run, a loaded `.tstar`, a
 `graphed()` program). Sources, binaries and tuned configs still come from disk, so a new process does not
-compile or tune again; it verifies again, then compares the record with what the call did (TS1355 when equal,
-TS1354 and a rewrite when not). A record is accepted without the float64 checks (TS1350) only when this same
-process wrote or rechecked it. Later calls run without the float64 reference, on whatever values they get, so a
+compile or tune again. The float64 check runs on the first ever call per exact key (owner decision 2026-12-10):
+another process reuses its sealed check receipt (TS1356, `"reused"`) when its own run launches the same kernel
+binaries and returns the recorded bits, and checks again when anything in the key changed or the receipt's seal
+fails (TS1357). `TRUESTAR_RECHECK=1` checks every new process again and compares the record (TS1355 when equal,
+TS1354 and a rewrite when not). Later calls run without the float64 reference, on whatever values they get, so a
 fault that shows only on later values is not caught by `first`; `verify="all"` checks every call. Programs
 whose verdict depends on the order or decisions of their inputs (comparisons, `argmax`, `sort`, `topk`, max
 pool winners) are keyed on the input values.
@@ -534,12 +537,15 @@ are both 0.00754 off float64 on `layers.1.linear1.weight`'s gradient (bar 0.0015
 decision the float64 reference matches every output to 1.72e-6. Tests:
 `tests/test_near_tie_diagnosis.py`.
 
-The first of those two reference runs keeps every value of the program at once. When its float64 size
-(`ir.reference.all_values_bytes`) is over `FLIPS_HOST_FRACTION` (0.5) of the host memory available at
-that moment, the diagnosis is skipped and the error says so with both sizes: no decision is then
-accepted as a near tie, and a mixed precision output is judged by the cut verdict or refused (TS1480).
-The S1 GPT-124M training step needs about 160 GiB for it, so before this rule its first call was killed
-for memory on 64 GB and 128 GB hosts (2026-12-09). Tests: `tests/test_flips_budget.py`.
+The first of those two reference runs keeps only what the diagnosis reads: each recorded decision and
+its two operands (`ir.reference.run(..., keep=...)`); every other value is freed after its last reader,
+as in a plain reference run. The S1 GPT-124M training step held about 160 GiB of float64 when that run
+kept every value of the program (2026-12-09: its first call was killed for memory on 64 GB and 128 GB
+hosts); with the kept set it needs the plain run's peak (15.2 GiB) plus the decisions and operands.
+When the estimate of that run (`ir.reference.kept_peak_bytes`) is still over `FLIPS_HOST_FRACTION`
+(0.5) of the host memory available at that moment, the diagnosis is skipped and the error says so with
+both sizes: no decision is then accepted as a near tie, and a mixed precision output is judged by the
+cut verdict or refused (TS1480). Tests: `tests/test_flips_budget.py`.
 
 A mismatch raises `ProgramMismatchError` and the result is not returned. The error names the region
 (`rnn/loop %h/body`), the kernel and every op fused in it with its source line. To name the single
@@ -562,7 +568,8 @@ off and is for debugging only.
 
 ### What is verified, and what is not: once per process, the compile cache included (2026-11-28)
 
-Owner decision, 2026-11-28: a cache record never stands for a new process.
+Owner decision, 2026-12-10 (replaces the 2026-11-28 rule that a record never stands for a new process): the
+float64 check runs on the first ever call per exact key, and a later process reuses its sealed check receipt.
 
 **Verified.** With `TRUESTAR_VERIFY=first` (the default) the first call of a compiled program in a
 process runs all three layers against float64. This holds when the program comes from the
@@ -570,8 +577,24 @@ persistent compile cache too: a restarted process, a training run restarted from
 from the very state the record was made on), an exported `.tstar` loaded and run, the serve
 engine's step program, a `graphed()` program and the automatic graphs (the recording follows the
 verified ordinary call). Kernel sources, Triton binaries and tuned configs still come from disk,
-so a new process does not compile or tune again; it does verify again. After that verification
-the record is compared with what the call did: equal kernel binaries and output bits (or the
+so a new process does not compile or tune again.
+
+**Check receipts.** The check runs on the first ever call per exact key: the program digest (structure
+and weights), the compile options and switches, the input signature (or values), the GPU model and
+driver, the stack (Truestar's compiler sources, torch, CUDA, Triton and the toolchain) and the
+sha256 of every kernel binary the checked call launched. Its record carries a receipt with those
+fields and the date, sealed with a keyed hash (HMAC SHA256) under a machine key kept outside the cache
+directory (`TRUESTAR_RECEIPT_KEY_FILE`, default `~/.config/truestar/receipt.key`, 32 random bytes made
+on first use). A later process with the same key runs the call without the float64 reference and
+accepts it only when it launched the same kernel binaries (by sha256) and returned the recorded
+output bits (or the canary's, for a signature keyed record): TS1356, `cp.compile_cache["verify"] ==
+"reused"`, with `cp.compile_cache["receipt"]` naming the receipt's key and date. Any change of the key
+is another key, so its first call is checked; other binaries or bits are TS1354, a full check and a
+rewrite. A receipt whose seal fails (edited, copied from another machine, or no readable key) is never
+reused: TS1357, a full check and a new receipt; an unreadable record is TS1351 as before.
+
+**`TRUESTAR_RECHECK=1`** keeps the earlier rule: a new process verifies its first call again and the
+record is compared with what the call did: equal kernel binaries and output bits (or the
 canary's, for a signature keyed record) is TS1355, `cp.compile_cache["verify"] == "rechecked"`;
 anything else is TS1354 and the record is rewritten from this call. A record whose stored canary
 integers do not fit the call cannot run its canary and is refused the same way. A record is
@@ -956,16 +979,17 @@ generation, compiling and tuning: kernel sources, Triton and numba binaries, tun
 records (the launches and error numbers of a verified first call, plus a fingerprint of its outputs on a canary
 input), keyed on the program and weights, compile options, input shapes and dtypes, switches, a hash of the
 compiler sources, and the torch, CUDA, driver and Triton versions, the installed Triton build, JAX, jaxlib and
-HIP versions (`truestar.toolchain`) and the GPU. A record never replaces the
-float64 check of a new process. Records are written atomically with a sha256: an unreadable one is TS1351 and
+HIP versions (`truestar.toolchain`) and the GPU. A record stands for the
+float64 check of a new process only through its sealed check receipt (TS1356; `TRUESTAR_RECHECK=1` checks again). Records are written atomically with a sha256: an unreadable one is TS1351 and
 rebuilt, a failed write is TS1353 and the call still returns. The directory is capped at
 `TRUESTAR_CACHE_MAX_MB` (default 4096), least recently used first (TS1352). `cp.compile_cache["verify"]` says
-what the first call took (`miss`, `stored`, `rechecked`, `hit`, `mismatch`, `off`); `truestar cache info`,
+what the first call took (`miss`, `stored`, `reused`, `rechecked`, `hit`, `mismatch`, `off`); `truestar cache info`,
 `clear` and `trim` inspect, empty and cap the directory. `TRUESTAR_COMPILE_CACHE=0` turns cross process reuse
 off, `=inputs` also keys records on input values.
 
-Two real processes on one temporary cache directory show it: the first stores a record, the second loads it and
-still verifies its first call once (`rechecked`, TS1355) and returns the same bits.
+Three real processes on one temporary cache directory show it: the first checks its first call and stores a
+record with a sealed receipt, the second reuses that receipt (`reused`, TS1356, with the receipt's key and date)
+and returns the same bits, the third runs with `TRUESTAR_RECHECK=1` and checks again (`rechecked`, TS1355).
 
 ```python
 import json
@@ -986,18 +1010,20 @@ x = torch.randn(4, 16)
 cp = compile_program(ir.import_module(m, (x,)), "cpu", "float32")
 out = cp([x])[0]
 sha = hashlib.sha256(out.contiguous().view(torch.uint8).numpy().tobytes()).hexdigest()
-print(json.dumps({"verify": cp.compile_cache["verify"], "sha": sha}))
+print(json.dumps({"verify": cp.compile_cache["verify"], "receipt": cp.compile_cache.get("receipt"), "sha": sha}))
 """
 
 src = os.path.dirname(os.path.dirname(os.path.abspath(truestar.__file__)))
-env = dict(os.environ, PYTHONPATH=src, TRUESTAR_CACHE_DIR=tempfile.mkdtemp(prefix="truestar_cache_"))
+tmp = tempfile.mkdtemp(prefix="truestar_cache_")
+env = dict(os.environ, PYTHONPATH=src, TRUESTAR_CACHE_DIR=tmp, TRUESTAR_RECEIPT_KEY_FILE=os.path.join(tmp, "receipt.key"))
 runs = []
-for _ in range(2):
-    p = subprocess.run([sys.executable, "-c", CHILD], env=env, capture_output=True, text=True)
+for recheck in ("0", "0", "1"):
+    p = subprocess.run([sys.executable, "-c", CHILD], env=dict(env, TRUESTAR_RECHECK=recheck),
+                       capture_output=True, text=True)
     assert p.returncode == 0, p.stderr[-2000:]
     runs.append(json.loads(p.stdout.strip().splitlines()[-1]))
-assert runs[0]["verify"] == "stored" and runs[1]["verify"] == "rechecked"
-assert runs[0]["sha"] == runs[1]["sha"]
+assert [r["verify"] for r in runs] == ["stored", "reused", "rechecked"]
+assert runs[1]["receipt"]["date"] and runs[0]["sha"] == runs[1]["sha"] == runs[2]["sha"]
 ```
 
 ## Memory
@@ -1288,11 +1314,10 @@ record, at most 1 MiB). The record stores the canary's output fingerprint: per t
 shape and two position weighted integer sums of its bit patterns, computed on the device (modulo
 2^64, so the reduction order does not matter; one changed bit anywhere changes both sums).
 
-**Superseded 2026-11-28 (owner decision): a record never stands for a new process.** The first
-call of a new process is verified against float64 whatever the cache holds, then the record is
-compared with it (TS1355 rechecked, or TS1354 and rewritten); see Verification, "What is verified,
-and what is not". What follows describes the record and the canary; only a record this same
-process wrote or rechecked is still accepted as below.
+**Since 2026-12-10 (owner decision)** a record of another process is accepted only through its sealed
+check receipt (TS1356; with `TRUESTAR_RECHECK=1` it is verified again and compared, TS1355 or TS1354);
+see Verification, "Check receipts". What follows describes the record and the canary, which the
+receipt's replay uses the same way.
 
 A later first call with the same key in the process that wrote or rechecked the record, whatever
 its input values, runs the canary on fresh tensors and is accepted (TS1350,
@@ -1389,9 +1414,11 @@ Three costs of a restarted process were removed:
 * **Triton's cache key** (`triton_key()`, a hash of Triton's sources and of the whole libtriton
   binary, about 80 ms per process here): `kernel/triton_index.py` keys each compile request of a
   generated kernel on what Triton's key covers, with Triton's files identified by a stat, and
-  builds Triton's `CompiledKernel` straight from the recorded directory of Triton's cache. Only
-  for the Truestar managed Triton directory; an unknown, missing or unreadable record goes through
-  Triton's own compile.
+  builds Triton's `CompiledKernel` straight from the recorded directory of Triton's cache. The Truestar
+  managed Triton directory keeps its index next to it; since 0.6 a `TRITON_CACHE_DIR` the user set is
+  indexed too, under `triton/index_user/` in the Truestar cache (before, such a process paid
+  `triton_key()` on every warm start: 0.32 s on the L40S bench box, 2026-12-10). An unknown, missing
+  or unreadable record goes through Triton's own compile.
 
 What is left in a warm CUDA process: importing Triton (about 70 ms, it imports its experimental
 packages too), cuBLAS initialisation at the first library call (about 70 ms, every framework pays

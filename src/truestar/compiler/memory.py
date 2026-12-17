@@ -244,15 +244,17 @@ def elementwise_inputs(ck) -> List[int]:
     reduction anywhere, the input has the output's shape and dtype, and every load of it is at the
     output's own index. Each output element is then computed only from loads at that element, by the
     program instance that stores it, before it stores it, so writing over the input is safe."""
-    hit = _EW_CACHE.get(id(ck))
-    if hit is not None and hit[0] is ck:
-        return hit[1]
-    res = _elementwise_inputs(ck)
-    _EW_CACHE[id(ck)] = (ck, res)
+    res = getattr(ck, "_ew_inputs", None)
+    if res is None:
+        res = ck._ew_inputs = _elementwise_inputs(ck)
     return res
 
 
-_EW_CACHE: Dict[int, Tuple[Any, List[int]]] = {}
+# The answers of elementwise_inputs and elementwise_inputs_multi are kept on the compiled kernel
+# itself (_ew_inputs, _ew_inputs_multi), so they go when it goes. A module dict keyed by id(ck)
+# held every kernel ever planned, with its generated module and compiled launches, for the life of
+# the process (a suite worker reached about 14 GB of host memory), and the two functions shared
+# that one dict, so a kernel asked by both got the other answer.
 
 
 def _update_epilogue(ck) -> bool:
@@ -318,9 +320,9 @@ def elementwise_inputs_multi(ck) -> List[List[int]]:
     program computes every output's block before it stores any of them (triton_backend.gen_tile),
     so each element of that input is read, by the one program instance that will write it, before
     any store of the launch: writing over it is safe whichever outputs read it."""
-    hit = _EW_CACHE.get(id(ck))
-    if hit is not None and hit[0] is ck:
-        return hit[1]
+    hit = getattr(ck, "_ew_inputs_multi", None)
+    if hit is not None:
+        return hit
     k = ck.kernel
     none: List[List[int]] = [[] for _ in k.outputs]
     res = none
@@ -367,7 +369,7 @@ def elementwise_inputs_multi(ck) -> List[List[int]]:
         res = [[pos[nm] for nm in names if nm in safe and tuple(k.inputs[pos[nm]].shape) == tuple(o.shape)
                 and k.inputs[pos[nm]].dtype == o.dtype]
                for o, names in zip(k.outputs, own)]
-    _EW_CACHE[id(ck)] = (ck, res)
+    ck._ew_inputs_multi = res
     return res
 
 
@@ -848,14 +850,16 @@ def dry_run(plan, dims: List[int], bindings: Dict[str, int], metas: List[torch.T
                     logits_dtype=st.node.attrs.get("logits_dtype"), cublas=bool(getattr(opts, "cublas", False)),
                     grad_dtype=st.node.attrs.get("grad_dtype"),
                     bias=None if st.in_slots[2] is None else env[st.in_slots[2]], target=env[st.in_slots[3]],
-                    reduction=st.node.attrs.get("reduction"))))
+                    reduction=st.node.attrs.get("reduction"),
+                    work_rows=getattr(st, "attrs", st.node.attrs).get("work_rows"))))
                 f.note = "linear cross entropy workspace"
             if st.node.op == "attention_grad" and dev == "cuda":   # its workspace (attention_bwd.py)
                 from .attention_bwd import workspace_bytes
                 f.extra = sum(block_bytes(b, dev) for b in workspace_bytes(
                     *(env[s_] for s_ in st.in_slots[:5]), has_lse=getattr(st, "lse_slot", None) is not None,
                     tf32=bool(getattr(opts, "allow_tf32", False)),
-                    portable=bool(getattr(opts, "same_bits", False) or getattr(opts, "portable_tensor_cores", False))))
+                    portable=bool(getattr(opts, "same_bits", False) or getattr(opts, "portable_tensor_cores", False)),
+                    mask=env[st.in_slots[5]] if len(st.in_slots) > 5 and st.in_slots[5] is not None else None))
                 f.note = "attention backward workspace"
             if st.node.op == "scatter_add" and dev == "cuda" and st.attrs.get("dim", 0) % max(1, env[st.in_slots[0]].dim()) == 0:
                 from .gather_native import scatter_rows_applies, scatter_rows_workspace

@@ -42,7 +42,7 @@ saved position. ``StreamLoader`` streams records from shard files with the same 
 
 ## Loader
 
-class: `Loader(source, batch_size, *, seed=0, shuffle=True, drop_last=False, rank=0, world=1, transform=None, collate=None, workers=0, mode='thread', prefetch=2, pin_memory=False, device=None, as_torch=True, shared_memory=True)`
+class: `Loader(source, batch_size, *, seed=0, shuffle=True, drop_last=False, rank=0, world=1, transform=None, collate=None, workers=0, mode='thread', prefetch=2, pin_memory=False, device=None, as_torch=True, shared_memory=True, device_scale=None)`
 
 ```text
 Batches of ``source`` for one data parallel rank.
@@ -56,7 +56,14 @@ at most ``prefetch`` per worker; the output order never depends on them. ``pin_m
 tensors in page locked memory when CUDA is available (``self.pinned`` says whether it did) and
 ``device`` moves them there without blocking. ``shared_memory`` (process workers only): workers
 write batches of numeric arrays into a ring of shared memory slots that the loader maps without a
-copy, instead of pickling them through a pipe; the batches are the same bits either way.
+copy, instead of pickling them through a pipe; the batches are the same bits either way. With
+``pin_memory`` and ``device`` as well, the slots are page locked once when they are made and each
+batch is copied to the device straight from its slot; the slot goes back to the ring only after
+that copy has finished. ``device_scale={field: s}`` ships an integer field (uint8, int8, int16) as it is
+and turns it into float32 ``field * float32(s)`` where the batch lands (on ``device``, else on the
+CPU): the same bits as ``np.multiply(field, np.float32(s), dtype=np.float32)`` in the worker, with
+a quarter of the bytes on the way for uint8 images. Process workers start the next epoch's first
+batches while the current epoch drains.
 
 One ``for batch in loader`` serves the rest of the current epoch, then moves to the next epoch.
 
@@ -78,6 +85,9 @@ Args:
     device: where to move each batch, for example "cuda"; default None keeps it on the CPU.
     as_torch: True (default) gives torch tensors; False keeps numpy arrays.
     shared_memory: True (default; process workers only) passes batches through shared memory.
+    device_scale: None (default), or {field: scale} with field a tuple position (int), a dict key
+        (str), or None when a batch is one array; each such field (uint8, int8 or int16)
+        becomes float32 ``field * float32(scale)`` after the move to ``device``.
 Returns:
     The loader. Iterating it yields batches in the structure of a sample (a tensor, a tuple or a
     dict of tensors). ``len(loader)`` is the batches per epoch on this rank, ``epoch`` and
@@ -86,11 +96,12 @@ Returns:
     (or ``with``) stops the workers.
 Raises:
     TS1380 (DataError): for a bad setting (``batch_size``, ``world``, ``rank``, ``mode``,
-        ``workers`` or ``prefetch``).
+        ``workers``, ``prefetch`` or ``device_scale``).
     TS1381 (DataError): when the source is invalid, for example an array source read out of range.
     TS1384 (DataError): while iterating, when loading a batch raised or a worker process died;
         the message names the epoch, batch and samples.
-    TS1385 (DataError): while iterating, when the default collate cannot stack the samples.
+    TS1385 (DataError): while iterating, when the default collate cannot stack the samples, or a
+        ``device_scale`` field is missing or not a uint8, int8 or int16 array.
     TS1382 (DataError): from ``load_state_dict``, when the saved position has other settings.
     TS1383 (DataError): from ``load_state_dict``, when the dataset changed.
 Example:

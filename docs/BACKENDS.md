@@ -242,7 +242,7 @@ half panels of up to 6 rows, or whole panels of up to 3. Same per lane sequence,
 call the C library: exp, expm1, log, tanh, erf, sin and cos are Truestar's float64 functions, made
 of correctly rounded IEEE operations and constants derived from exact arithmetic, so one of
 Truestar's own generated CPU kernels gives the same bits on every OS and CPU by design; CI compares
-the recorded bits on Linux and Windows x86_64 (macOS and arm64 not recorded yet) (the Windows C library's erf, for one, rounds erf(-5.855) to -1.0 where the correctly rounded
+the recorded bits on Linux and Windows x86_64 (and, for 0.6, on a Graviton3 arm64, where the witness corpus and the kernel set digest match x86_64; macOS not recorded yet) (the Windows C library's erf, for one, rounds erf(-5.855) to -1.0 where the correctly rounded
 value is -0.9999999999999999). Error bounds and method per function: the module docstring and
 docs/SEMANTICS.md SEM-ELEM-9.
 
@@ -255,6 +255,13 @@ log_softmax and exp. Measured on a Xeon 8488C (Linux, torch 2.15.0+cpu, numba 0.
 AVX-512 code, while switching only Truestar's own kernels to AVX2 code left every output bit equal.
 Both runs were within float32 rounding of float64 and passed the first call check: different
 roundings, not an error. [MEDPATH.md](MEDPATH.md) states its model stage the same way.
+
+On arm64 the gap is wider, and it is torch's error, not a different rounding. Measured on a Graviton3
+(c7g, torch 2.15.0+cpu) against float64, in float32 units in the last place: tanh up to 1324 (0.56
+on x86_64) and log up to 102760 (28312 on x86_64); float16 conv2d accumulates narrower than
+float32 (error 0.0023 of the sum of |a w|, against 0.00012 on x86_64); float64 tan returns 0 for a
+subnormal argument. A model built on these ops checks SUSPECT (TS017) on arm64 where it is OK on
+x86_64, which is the check doing its job. Truestar's own kernels are not affected.
 
 **Vector math in the flat loops (kernel/cpu_vexp.py), 64 bit x86 and arm.** An exp in a flat loop
 over at least 128 elements (softmax, the GELU backward, SiLU arguments) runs for the whole row in a
@@ -306,6 +313,14 @@ loop nest's accumulator, so the bits are those of `TRUESTAR_CPU_TILE=0` at any t
 (tests/test_cpu_conv_f32.py compares them with the exact reference of tests/cpu_acc_ref.py).
 Measured on the Xeon 8488C, 2 threads, resnet18 at batch 1, 3 x 64 x 64 (scripts/bench_cpu.py,
 output sha 7883896f1f both): 92 ms in the loop nests, 4.1 ms with these tiles (eager 5.9 ms there).
+Without AVX-512 (`cpu_shared.CONV32_NARROW`, the matmul tiles' test, `TRUESTAR_MM32_NARROW` forces
+it) 8 pixels by 32 channels need 32 ymm registers and LLVM spilled them on every tap, so each tile
+holds one block of 16 channels by 6 or 4 pixels of a row, or 3 by 2 or 2 by 3 pixels: the tile of
+`conv_f32_w`, one tap per step of its loop with the window offset read from a table, picked per
+conv by the fewest computed pixels weighted by the measured time per pixel. Same per lane sequence,
+same bits (tests/test_cpu_conv_f32_narrow.py, narrow against wide at 1, 2 and 4 threads). The 3 x 3
+convs of resnet18 at 224 pixels on 2 cores of the AMD EPYC 7R13 went from 25 to 32 GMAC/s to 68 to
+92 (dev timing); the whole model from 66.9 to 23.7 ms.
 
 **Calls from several threads (kernel/cpu_threads.py).** numba runs the parallel loops on one of three
 threading layers. TBB and OpenMP take launches from several Python threads at once; numba's own

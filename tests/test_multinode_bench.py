@@ -71,12 +71,25 @@ def test_a_side_whose_units_do_not_split_sits_that_world_size_out():
     assert B.side_set(["truestar_u4_ovl_c50"], 8) == []
 
 
-def _free_port():
-    s = socket.socket()
-    s.bind(("127.0.0.1", 0))
-    p = s.getsockname()[1]
-    s.close()
-    return p
+def _rendezvous_port():
+    """A port for rank 0's rendezvous that no other process of the suite picks between this probe and
+    the bind. A port the kernel handed out as free (bind to 0) is in the ephemeral range, where every
+    outgoing connection and every other xdist worker's probe draws too: under -n 16 another process
+    took it in that window (EADDRINUSE, x86 suite of 2026-12-10, and rank 1 then waited out the
+    timeout). This one is below the ephemeral ranges (Linux 32768 and up, macOS 49152 and up), in a
+    block of 32 of its own per xdist worker, and free when probed."""
+    w = os.environ.get("PYTEST_XDIST_WORKER", "gw0")
+    first = 21000 + 32 * (int(w[2:]) if w[2:].isdigit() else 0)
+    for p in range(first, first + 32):
+        s = socket.socket()
+        try:
+            s.bind(("127.0.0.1", p))
+        except OSError:
+            continue
+        finally:
+            s.close()
+        return p
+    raise RuntimeError(f"no free port in {first} to {first + 31}")
 
 
 @pytest.mark.skipif(shutil.which("sh") is None or sys.platform == "win32",
@@ -88,7 +101,7 @@ def test_two_hosts_on_one_machine_run_end_to_end_and_are_bitwise(tmp_path, monke
     B = _load("native_dp_bench")
     monkeypatch.chdir(ROOT)
     monkeypatch.setenv("PYTHONPATH", os.path.join(ROOT, "src"))
-    port = _free_port() - 2
+    port = _rendezvous_port() - 2          # the bench meets at --port plus the world size (2)
     res = B.main(["--device", "cpu", "--model", "mlp", "--dim", "64", "--batch", "32", "--worlds", "2",
                   "--reps", "3", "--check-steps", "2", "--threads", "1", "--arms", "ts,ts_shard1,ts_shard2,ddp",
                   "--hosts", "127.0.0.1,127.0.0.1", "--gpus-per-node", "1", "--port", str(port),

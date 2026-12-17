@@ -329,12 +329,22 @@ def attention_program(kind):
 
 @pytest.mark.parametrize("device,dtype", RESNET_CONFIGS)
 @pytest.mark.parametrize("kind", ["plain", "causal", "bool_mask", "float_mask", "scaled"])
-def test_attention_variants(device, dtype, kind):
+def test_attention_variants(device, dtype, kind, monkeypatch):
     prog = attention_program(kind)
     cp = check_program(prog, [rnd(3, 2, 5, 8), rnd(3, 2, 7, 8), rnd(3, 2, 7, 6)], device, dtype)
     assert cp.report.fallbacks == []
-    if device == "cuda":
+    if device == "cuda" and kind != "bool_mask":
         assert [k["shape"] for k in cp.report.kernels] == ["attention"]
+    elif device == "cuda":
+        # a boolean mask: the mask range reduction kernels of the l5s3 design (compiler/lower.py
+        # mask_live_ranges, PLAN_06 M7: each row's first and last live key, its live count and its
+        # interior run, four tile kernels over the mask alone) run before the one attention kernel
+        assert [k["shape"] for k in cp.report.kernels] == ["tile"] * 4 + ["attention"]
+        from truestar.compiler import lower
+        monkeypatch.setattr(lower, "MASK_RANGES", False)    # without them: the attention alone, as before
+        dense = check_program(attention_program(kind), [rnd(3, 2, 5, 8), rnd(3, 2, 7, 8), rnd(3, 2, 7, 6)],
+                              device, dtype)
+        assert [k["shape"] for k in dense.report.kernels] == ["attention"]
 
 
 @pytest.mark.parametrize("device", DEVICES)
@@ -718,12 +728,12 @@ def test_report_is_machine_readable():
 # region and the op, and that the same program is fine once the break is removed.
 
 
-def _small_mlp():
+def _small_mlp(r=rnd):
     b = Builder("guarded")
     x = b.input("x", torch.float32, ("B", 8))
-    h = b.op("linear", x, b.param("w1", rnd(16, 8)), b.param("b1", rnd(16)))
+    h = b.op("linear", x, b.param("w1", r(16, 8)), b.param("b1", r(16)))
     h = b.op("relu", h)
-    h = b.op("linear", h, b.param("w2", rnd(4, 16)), None)
+    h = b.op("linear", h, b.param("w2", r(4, 16)), None)
     return b.build([b.op("softmax", h, dim=-1)])
 
 
@@ -849,9 +859,19 @@ def test_wrong_wiring_between_regions_is_caught_end_to_end():
 
 def test_without_the_check_the_wrong_result_would_ship(monkeypatch):
     """Control for the tests above: the same broken rule returns a wrong answer when verification is
-    turned off, so it is the built in check that catches it and nothing else."""
-    prog = _small_mlp()
-    x = rnd(5, 8)
+    turned off, so it is the built in check that catches it and nothing else.
+
+    Its inputs come from a generator of its own (the module's seed 0, scale 1 as rnd), not from the
+    module generator ``g``, whose draws depended on which tests ran before it in the same process.
+    torch.rand is a 24 bit integer times 2^-24, the same on every ISA, and ``* 2 - 1`` is exact, so
+    the inputs are the same everywhere: torch.randn of one seed gives other bits on arm64 (0.6 J4,
+    local_agents/DONE_06_L9.md), where this control once measured 3.6e-4."""
+    gen = torch.Generator().manual_seed(0)
+
+    def r(*shape):
+        return torch.rand(*shape, generator=gen) * 2 - 1
+    prog = _small_mlp(r)
+    x = r(5, 8)
     want = ir.run(prog, x)[0]
     monkeypatch.setitem(lower.RULES, "relu", _leaky)
     monkeypatch.setenv("TRUESTAR_VERIFY", "0")

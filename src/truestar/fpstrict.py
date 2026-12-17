@@ -116,6 +116,11 @@ def install() -> bool:
     rt = getattr(knobs, "runtime", None)
     if rt is None or not hasattr(rt, "add_stages_inspection_hook"):
         return False
+    try:   # sm_90: Truestar's kernels take mma.sync, never wgmma (hopper_mma.py)
+        from . import hopper_mma
+        hopper_mma.install()
+    except Exception:  # noqa: BLE001 (another Triton layout: its own instruction choice)
+        pass
     cur = rt.add_stages_inspection_hook
     if cur is _hook:
         return True

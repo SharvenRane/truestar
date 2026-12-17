@@ -69,6 +69,7 @@ from .compare import (
     worst,
 )
 from .opdrill import MAX_OPS, OpResult, _align, _comparable, _isolate, _leaves, _make_tracer
+from .softmax_stable import stable_reference
 from .trainmode import active as active_trainmode, train_outputs
 
 
@@ -469,7 +470,11 @@ def _replaying(call: Call):
 
 
 def _replay_cpu64(module: nn.Module, call: Call, upstream) -> Optional[_Replay]:
-    return _replay_backward(module, call, upstream, "cpu", torch.float64)
+    # float64 log_softmax and cross_entropy in their stable forms (softmax_stable.py): torch's
+    # target gradient p_t - 1 is 0 from a margin of 36.7 in float64 too, an error a float64 backend
+    # shares, so comparing with it could not see it
+    with stable_reference():
+        return _replay_backward(module, call, upstream, "cpu", torch.float64)
 
 
 _CONV_OPS = {"aten.convolution", "aten.convolution_backward", "aten._convolution",
@@ -546,7 +551,9 @@ def _replay_emulated(module64: nn.Module, call: Call, upstream, dtype: torch.dty
     c = dataclasses.replace(call, args=map_tensors(call.args, rnd),
                             kwargs=map_tensors(call.kwargs, rnd))
     ups = [None if g is None else rnd(g) for g in upstream]
-    with _rounding_mode(dtype, *tf32), (extra_mode or contextlib.nullcontext()):
+    # a correct `dtype` implementation computes cross entropy in the stable form too: the textbook
+    # p_t - 1 rounded to `dtype` is not the noise floor a backend may hide behind
+    with _rounding_mode(dtype, *tf32), (extra_mode or contextlib.nullcontext()), stable_reference():
         return _replay_backward(module64, c, ups, "cpu", torch.float64)
 
 
@@ -1044,17 +1051,18 @@ def _grad_check(model, inputs, kwargs, backends, loss_fn, steps, lr, repro_dir, 
             tm.attach(ref_model)
             tm.recording = True
         try:
-            with torch.enable_grad(), _GradRecorder(ref_model) as rec:
+            with torch.enable_grad(), _GradRecorder(ref_model) as rec, stable_reference():
                 out = ref_model(*a64, **k64)
         finally:
             if tm is not None:
                 tm.recording = False
         outs = flatten_tensors(out)
         targets = _targets(outs, seed)
-        loss = lf(outs, targets)
-        if not loss.requires_grad:
-            raise ReferenceFailed("the loss does not depend on any trainable parameter or input")
-        loss.backward()
+        with stable_reference():
+            loss = lf(outs, targets)
+            if not loss.requires_grad:
+                raise ReferenceFailed("the loss does not depend on any trainable parameter or input")
+            loss.backward()
     except ReferenceFailed:
         raise
     except Exception as exc:

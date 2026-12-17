@@ -25,6 +25,9 @@ from .tile import Program, lower_tile
 from .spec import emulate, reference, fma32
 from .backend import LumenKernel, Routed, compile, enabled, route
 from . import gemm, gemm_f32
+from . import launch_digests as _launch_digests
+
+_launch_digests.install()     # kernel binary digests for check receipts, outside the proof sources
 
 
 def matmul(a, b, *args, **kwargs):

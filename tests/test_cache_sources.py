@@ -61,3 +61,19 @@ def test_a_file_outside_the_hashed_packages_does_not_change_the_key(fresh_digest
     outside = next(p for p in sorted(base.glob("*.py")) if p.name not in ("compile_cache.py", "__init__.py"))
     before = CC.source_digest()
     assert _digest_with(outside, b"\n# unrelated\n", monkeypatch) == before
+
+
+def test_the_digest_is_the_one_the_pathlib_walk_gave(fresh_digest):
+    """source_digest walks the packages with os.scandir (a warm process start pays the walk): same
+    files, same order, same bytes as the sorted pathlib rglob it replaced, so no record key moves."""
+    import hashlib
+    base = Path(CC.__file__).parent
+    h = hashlib.sha256()
+    for pkg in ("compiler", "kernel", "ir"):
+        for p in sorted((base / pkg).rglob("*.py")):
+            h.update(p.relative_to(base).as_posix().encode() + b"\0")
+            h.update(p.read_bytes())
+    h.update((base / "compile_cache.py").read_bytes())
+    assert CC.source_digest() == h.hexdigest()
+    for pkg in ("compiler", "kernel", "ir"):
+        assert CC._py_sources(str(base / pkg)) == [str(p) for p in sorted((base / pkg).rglob("*.py"))]

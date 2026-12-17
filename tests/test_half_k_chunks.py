@@ -165,7 +165,15 @@ def test_a_split_twin_gives_the_bits_of_the_unsplit_twin_for_every_row_count(det
         assert torch.equal(out[0], alone[0]), M                               # batch invariant
         err = ((out.double() - ref[:M]).abs().max() / ref[:M].abs().max()).item()
         assert err < 4e-2, (M, err)
-    assert any(lc[1]["SPLIT_K"] > 1 for lc in f.launch_configs()), f.launch_configs()
+    if any(lc[1]["SPLIT_K"] > 1 for lc in f.launch_configs()):
+        return
+    # The GPU's own pick did not split K at these row counts (an L4, 58 SMs, keeps SPLIT_K 1 where an
+    # L40S, 142 SMs, splits): the split twin is then forced, so every GPU checks the claim itself.
+    two = K.compile(kern, "cuda", deterministic=det, tune=False, _config=tb._cfg(16, 64, 128, 4, 3, split=2))
+    for M in (1, 2, 8, 16, 17, 64):
+        xs = x[:M].contiguous()
+        assert torch.equal(two(x=xs, w1=w1, w3=w3), one(x=xs, w1=w1, w3=w3)), M   # split = unsplit bits
+    assert all(lc[1]["SPLIT_K"] == 2 for lc in two.launch_configs()), two.launch_configs()
 
 
 @pytest.mark.parametrize("opts", [{"portable_tc": True}, {"portable_tc": True, "amd_arch": "gfx1103"}])

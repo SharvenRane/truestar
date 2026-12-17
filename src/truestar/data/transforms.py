@@ -9,6 +9,7 @@ from __future__ import annotations
 import numpy as np
 
 from .. import rng
+from .collate import _empty, in_slot
 from .order import mix_array
 
 
@@ -108,7 +109,7 @@ class RandomCropFlip:
         flip = key_ints_batch(keys, 1, 2, "truestar.data/flip")[:, 0].astype(bool)
         padded = np.zeros((n, c, h + 2 * p, w + 2 * p), dtype=imgs.dtype)
         padded[:, :, p:p + h, p:p + w] = imgs
-        out = np.empty_like(imgs)
+        out = _empty(imgs.shape, imgs.dtype) if in_slot() else np.empty_like(imgs)   # in a worker's slot
         for j, ((dy, dx), f) in enumerate(zip(off.tolist(), flip.tolist())):
             crop = padded[j, :, dy:dy + h, dx:dx + w]
             out[j] = crop[:, :, ::-1] if f else crop

@@ -1,7 +1,7 @@
-"""Docs that run: every Python block in the READMEs and docs/*.md, and every example, run on a CPU.
+"""Docs that run: every Python block and shell command of the READMEs and docs/, and every example, on a CPU.
 
     PYTHONPATH=src python scripts/check_docs_snippets.py [--only TEXT] [--json out.json]
-        [--timeout 120] [--list]
+        [--timeout 120] [--list] [--keep-going]
 
 What it runs, one item at a time, each in a fresh process from a temporary directory (with a copy of
 examples/, so relative example paths resolve and nothing lands in the checkout):
@@ -17,15 +17,23 @@ examples/, so relative example paths resolve and nothing lands in the checkout):
 * the pages in PAGE_SCRIPTS (docs/PORTING.md, docs/MIGRATING.md and docs/tutorials/): every block of the page, in order,
   as one script, which must exit 0. These pages are tutorials, so a block may not lean on a name the
   reader supplies.
-* the shell commands of the pages in SHELL_PAGES (README.md, docs/GETTING_STARTED.md,
-  docs/DEBUGGER.md, docs/EXPORT.md, docs/TASKS.md, docs/RECORD_DIFF.md, docs/RANGE.md, docs/INVARIANCE.md,
-  docs/GRAD_CHECK.md, docs/KERNEL_CHECK.md, docs/PORT_CHECK.md, docs/PROFILE.md, docs/BISECT.md,
-  docs/EVAL_CERT.md, docs/CONFORM.md, docs/CHANGE_PACK.md): every ``truestar ...`` and ``python ...`` line of their plain,
-  ``sh`` and ``bash`` blocks (in a transcript block, the ``$ `` lines; a ``truestar NAME:`` line is output), in page order, in one
-  directory, after the page's setup code. A line exits 0, or the N of an ``# exit N`` comment on it,
-  or the code SHELL_EXITS gives it, with no traceback. ``PYTHONPATH=dir`` on a line puts that folder
-  in front of this checkout's src. Lines that need what a CPU box lacks are in SKIP, or in
-  SHELL_NEEDS with the optional module they wait for.
+* the shell commands of EVERY page (README_DRAFT.md, README.md, docs/**/*.md; one ``PAGE:shell`` item
+  per page that has any; docs/FIRST_TEN_MINUTES.md is run whole by its own test, SHELL_COVERED): every
+  ``truestar ...`` and ``python ...`` line of their plain, ``sh``, ``bash``, ``shell`` and ``console``
+  blocks (in a transcript block, the ``$ `` lines; a ``truestar NAME:`` line is output), in page order,
+  in one directory, after the page's setup code in SHELL_PAGES (the files the page assumes: a model
+  file copied from examples/, links to checkout folders, a record an earlier step writes). A line
+  exits 0, or the N of an ``# exit N`` comment ending it, or the code SHELL_EXITS gives it (each entry
+  agrees with the page's prose), with no traceback. Where the page shows the line's output (the lines
+  under a ``$ `` line, or a ``text`` block right after the shell block) every shown line must appear
+  in the output, in order; ``...`` stands for lines or parts of a line that vary. Words are read as a
+  POSIX shell would (globs expand, a trailing ``|| exit N`` is dropped); ``PYTHONPATH=dir`` on a line
+  puts that folder in front of this checkout's src. Lines that need what a CPU box lacks (a GPU or
+  other hardware, a file or model the reader brings, a placeholder, the network, a long sweep, a
+  server that runs until stopped) are in SKIP with that reason, or in SHELL_NEEDS with the optional
+  module they wait for, or the tool (TOOL_NEEDS: a C++ compiler for torch.compile on the CPU, found with
+  shutil.which); a page whose every line is skipped is a skip, never a pass.
+  ``--keep-going`` reports every bad line of a page, not only the first.
 
 The GPU is hidden with ``CUDA_VISIBLE_DEVICES=-1``, threads are capped, and each item has a timeout.
 (An empty ``CUDA_VISIBLE_DEVICES=`` is not enough: with torch 2.11 on Windows the CUDA runtime still
@@ -125,11 +133,156 @@ SKIP = [
      "needs a case file holding a device's integer output; matching is tested in tests/test_intref.py"),
     ("docs/INTREF.md", "(no jobs)", "hardware",
      "reads the job cache of runs on a phone NPU; the --summary line after it runs from the recorded numbers"),
+    # shell lines of the pages A10d added (0.6): each names what this CPU box lacks
+    ("README_DRAFT.md", "truestar check planted_model.py", "schematic",
+     "the draft's illustration file, not in the repository; the same check runs on examples/cpu_check.py "
+     "further down the page"),
+    ("README_DRAFT.md", "--backends cpu,cuda", "gpu", "asks for the cuda backend"),
+    ("docs/AGENT_INTERFACE.md", "--backends cpu,cuda --format agent", "gpu", "asks for the cuda backend"),
+    ("docs/ATTEST.md", "-- python -m build", "network",
+     "builds a wheel with the `build` package, which pip installs with its build dependencies from the network"),
+    ("docs/ATTEST.md", "truestar attest verify build.dsse.json", "network",
+     "verifies the build record the line before writes with a network wheel build"),
+    ("docs/ATTEST.md", "python -m pytest tests/test_attest_stock.py", "covered",
+     "a test file of the suite, run there; the page runs it in a separate venv with tools pip installs"),
+    ("docs/BACKENDS.md", "--backends cuda,cuda+inductor", "gpu", "CUDA, ONNX Runtime CUDA and TensorRT backends"),
+    ("docs/BENCHMARKING.md", "--publish <date>_<commit>", "placeholder",
+     "`<date>_<commit>` is the reader's pass name, and the line writes into the checkout's results/bench"),
+    ("docs/BENCHMARKING.md", "replay --out out/ [--only S4,A2]", "placeholder",
+     "`[--only S4,A2]` is optional syntax; the line reruns every recorded benchmark of the pass on a GPU"),
+    ("docs/BENCHMARKING.md", "bench_lumen_gemm.py --precision fp32", "gpu", "times GEMMs on an NVIDIA GPU"),
+    ("docs/BENCHMARKING.md", "benchspec.py --check gemm.json", "gpu", "checks gemm.json, which the GPU line before writes"),
+    ("docs/BITS_SCOPE.md", "record --label X.Y.Z", "placeholder",
+     "`X.Y.Z` is the release being recorded, and the line writes the checkout's recorded bits file"),
+    ("docs/CONFORM_LLAMACPP.md", "--llama-cpp ~/llama.cpp", "reader",
+     "needs the reader's GGUF file or Hugging Face folder and a llama.cpp build"),
+    ("docs/CONFORM_LLAMACPP.md", "--threads 1,8 --batch 512,1", "reader",
+     "needs the reader's GGUF file and a llama.cpp build"),
+    ("docs/CONFORM_SERVING.md", "conform vllm DIR [--format agent]", "placeholder",
+     "`DIR` is the battery's output folder on the GPU host, `[--format agent]` optional syntax; the saved runs "
+     "two lines down run"),
+    ("docs/COREML.md", "coreml collect DIR", "hardware", "converts and runs the battery in Core ML on a Mac (coremltools)"),
+    ("docs/COREML.md", "conform coreml DIR [--format agent]", "placeholder",
+     "`DIR` is the folder the Mac's collect line writes, `[--format agent]` optional syntax"),
+    ("docs/CROSS_CHIP.md", "fingerprint --json mine.json --fresh-cache", "gpu",
+     "fingerprints this machine's CUDA GPU; the compare line after it runs on two recorded fingerprints"),
+    ("docs/DAY_ONE.md", "--platform <cuda|rocm|metal|tpu|cpu>", "placeholder", "`<platform>` and `<name>` are the reader's"),
+    ("docs/DAY_ONE.md", "python -m pip install", "network", "installs pinned packages from the network on the rented GPU host"),
+    ("docs/DAY_ONE.md", "dayone.py --platform cuda", "gpu", "the day one row of a CUDA GPU"),
+    ("docs/DAY_ONE.md", "nv_compile_matrix.py --targets sm_80", "gpu",
+     "a step of the rented CUDA host's recipe (the pinned ptxas of its Triton)"),
+    ("docs/DAY_ONE.md", "truestar fingerprint --json fp.json", "gpu", "fingerprints a CUDA GPU"),
+    ("docs/DETERMINISM_COST.md", "bench_determinism.py remote-ops --skip-ops", "gpu", "times decode on a remote L4 GPU"),
+    ("docs/DETERMINISM_COST.md", "bench_determinism.py remote-ops --decode", "gpu",
+     "times the ops rows on a remote L4 GPU, about 45 minutes"),
+    ("docs/DETERMINISM_COST.md", "bench_determinism.py remote-engines", "gpu", "runs vLLM and SGLang on a GPU"),
+    ("docs/DISTRIBUTED.md", "dsim --seeds 10000", "benchmark", "10000 simulated jobs, 1228 s on a 32 vCPU box"),
+    ("docs/FIX.md", "truestar fix model.py --backends cuda", "gpu", "asks for the cuda backend"),
+    ("docs/GPU_AUDIT.md", "gpuaudit run --device cuda:0", "gpu", "burns in a CUDA GPU"),
+    ("docs/GPU_AUDIT.md", "gpuaudit combine node", "gpu", "combines the records the GPU nodes' run lines write"),
+    ("docs/HARDWARE_DAYS.md", "python -m pip install", "network", "installs pinned packages from the network on the rented GPU host"),
+    ("docs/HARDWARE_DAYS.md", "--out hw-<gpu>", "placeholder", "`<gpu>` is the reader's machine name; the run needs that GPU"),
+    ("docs/HARDWARE_DAYS.md", "--out hw-h100", "gpu", "a 50 minute run on an H100"),
+    ("docs/IMPORT.md", "truestar import gguf model", "reader", "needs the reader's GGUF file"),
+    ("docs/IMPORT.md", "truestar import mlx", "network", "downloads an MLX checkpoint from the Hugging Face Hub"),
+    ("docs/MODEL_COVERAGE.md", "# every model, CUDA when present", "benchmark",
+     "the sweep over every model family; the two model line after it runs"),
+    ("docs/MODEL_COVERAGE.md", "--sources hf,nn,cur --train --compile cpu", "benchmark",
+     "the full sweep of every Hugging Face, torch.nn and 2026 family, compiled and trained; "
+     "the small --only line further down runs"),
+    ("docs/MODEL_COVERAGE.md", "--sources tv --train --compile cpu", "benchmark",
+     "the 80 model torchvision zoo, compiled and trained"),
+    ("docs/MODEL_COVERAGE.md", "--sources gen --compile cpu --train", "benchmark",
+     "every image generation, detection and segmentation model, compiled and trained (needs diffusers)"),
+    ("docs/MODEL_COVERAGE.md", "tests/test_vision_models.py tests/test_vision_ops.py", "covered",
+     "test files of the suite, run there"),
+    ("docs/MODEL_COVERAGE.md", "--compile cuda --train", "gpu", "compiles for CUDA"),
+    ("docs/MODEL_COVERAGE.md", "--write-doc", "schematic",
+     "rewrites this page in the checkout from a sweep's results"),
+    ("docs/MODEL_COVERAGE.md", "text_coverage.py --json text.json", "benchmark",
+     "the sweep over every text, retrieval, speech and vision language family"),
+    ("docs/MODEL_COVERAGE.md", "tests/test_hf_text.py", "covered", "a test file of the suite, run there"),
+    ("docs/MOE.md", "moe_routed_bench.py", "gpu", "times routed MoE kernels on a GPU"),
+    ("docs/MOE.md", "moe_routed_sweep.py --quick", "gpu", "sweeps kernel block sizes on a GPU"),
+    ("docs/ORDERPROBE.md", "orderprobe compare gpu_a.json gpu_b.json", "gpu",
+     "compares the records of two GPUs (gpu_b.json comes from a second one)"),
+    ("docs/ORDERPROBE.md", "<gpu>.json", "placeholder", "`<gpu>` is the reader's GPU, run there"),
+    ("docs/PARALLEL.md", "--ranks devices        # one GPU per rank", "gpu", "one CUDA GPU per rank"),
+    ("docs/PARALLEL.md", "--layout dp=2,shard=2 --ranks devices", "gpu", "one CUDA GPU per rank"),
+    ("docs/PARALLEL.md", "--dist-master 192.0.2.10:29515", "hardware", "one rank on each of two GPU machines"),
+    ("docs/PARALLEL.md", "--nnodes 2", "hardware", "the same line on each of two machines"),
+    ("docs/history/PARALLEL_LOG.md", "--ranks devices        # one GPU per rank", "gpu", "one CUDA GPU per rank"),
+    ("docs/history/PARALLEL_LOG.md", "--layout dp=2,shard=2 --ranks devices", "gpu", "one CUDA GPU per rank"),
+    ("docs/history/PARALLEL_LOG.md", "--dist-master 192.0.2.10:29515", "hardware", "one rank on each of two GPU machines"),
+    ("docs/PORTABLE_TC.md", "truestar fingerprint --arms", "gpu", "fingerprints tensor core arms on a CUDA GPU"),
+    ("docs/PORT_ENGINES.md", "gguf:model.gguf", "reader", "needs the reader's GGUF file and a llama.cpp build"),
+    ("docs/PORT_ENGINES.md", "jax:candidate.py", "reader", "the reader's JAX / Flax NNX port (and JAX)"),
+    ("docs/PORT_ENGINES.md", "keras:candidate.py", "reader", "the reader's Keras port (and Keras with JAX)"),
+    ("docs/PREFIX_CHECK.md", "[--tolerance 1e-3] [--format agent]", "placeholder",
+     "a synopsis: `[...]` is optional syntax and the three .pt files are the reader's KV cache dumps"),
+    ("docs/QUALIFICATION.md", "--tests /path/to/truestar-checkout", "placeholder", "`/path/to/` is the reader's checkout"),
+    ("docs/REFEREE.md", "--log requests.jsonl --device cuda:0", "gpu",
+     "records on a CUDA GPU with the reader's spec and inputs; the demo and verify lines above run on the CPU"),
+    ("docs/REFEREE.md", "record model.tstar inputs.npz", "gpu",
+     "records the reader's model on a CUDA GPU"),
+    ("docs/REFEREE.md", "verify requests.jsonl --device cpu", "gpu",
+     "verifies the log the CUDA record line before it writes"),
+    ("docs/RL_PAIR.md", "--device cuda --batch-sizes", "gpu", "runs the pair on CUDA"),
+    ("docs/RL_PAIR.md", "--device cuda --strict --tp 2", "gpu", "runs the pair on CUDA"),
+    ("docs/RL_PAIR.md", "--rollout roll.npz --device cuda", "gpu", "samples a rollout on CUDA"),
+    ("docs/RL_PAIR.md", "--score roll.npz --device cuda", "gpu", "scores the CUDA rollout on CUDA"),
+    ("docs/ROCM.md", "--backends cpu,rocm", "gpu", "asks for the ROCm backends (an AMD GPU)"),
+    ("docs/ROCM.md", "rocm/whl-next", "network", "installs the ROCm torch wheel for an AMD GPU from the network"),
+    ("docs/ROCM.md", "triton-windows", "network", "installs a Windows wheel from the network"),
+    ("docs/SENTINEL.md", "sentinel --device cuda", "gpu", "watches CUDA libraries"),
+    ("docs/SERVE.md", "random weights, byte tokens", "server",
+     "starts an HTTP server that runs until stopped; tests/test_serve.py drives it"),
+    ("docs/SERVE.md", "--model path/to/checkpoint", "placeholder", "`path/to/checkpoint` is the reader's, on CUDA"),
+    ("docs/SERVE.md", "--decode-buckets 1,8,32", "server",
+     "starts an HTTP server that runs until stopped; tests/test_serve_buckets.py drives it"),
+    ("docs/SPIKES.md", "old_run_dir", "reader", "a run folder the reader wrote before 0.5 (pickle files)"),
+    ("docs/TPU.md", "tpu_battery.py OUT_DIR", "hardware", "the battery the reader saves from the page, run on a TPU host"),
+    ("docs/TPU.md", "conform tpu OUT_DIR", "placeholder", "`OUT_DIR` is the folder the TPU battery writes"),
+    ("docs/TPU_BACKEND.md", "tpu_xvendor_bits.py run", "hardware",
+     "runs the 19 case matrix in JAX on a TPU (JAX with 64 bit types)"),
+    ("docs/TPU_BACKEND.md", "xvendor_bits.py compare", "hardware", "compares the TPU file the line before writes"),
+    ("docs/WEBGPU.md", "truestar check model.py --backends", "hardware", "needs a WebGPU adapter (wgpu with Vulkan, Metal or D3D12)"),
+    ("docs/cookbook/catch_lying_runtime.md", "tflite:interp,tflite:gpu", "reader",
+     "needs a model.tflite the reader exported, LiteRT and a GPU delegate"),
+    ("docs/history/EXPORT_LOG.md", "rnn_model.py", "schematic", "the reader's recurrent model"),
+    ("docs/history/EXPORT_LOG.md", "truestar run model.tsx inputs.pt", "history",
+     "kept as written on 2026-11-24, with pickle inputs; the runner now reads a pickle only with --allow-pickle "
+     "(docs/SAFE_LOADING.md), and docs/tutorials/export.md runs the current safetensors line"),
+    ("docs/history/EXPORT_LOG.md", "--to coreml", "hardware", "the Core ML runtime check needs a Mac"),
+    ("docs/history/EXPORT_LOG.md", "--runtime ort:cuda", "gpu", "runs the file in ONNX Runtime on CUDA"),
+    ("docs/history/SERVE_LOG.md", "[--preset tiny|bench]", "placeholder", "a synopsis with `[...]` optional syntax"),
+    ("docs/history/SERVE_LOG.md", "--check [--device cpu|cuda]", "placeholder", "a synopsis with `[...]` optional syntax"),
+    ("docs/history/SERVE_LOG.md", "bench_serve.py", "gpu", "times serving on CUDA against a Hugging Face model"),
+    ("docs/history/SERVE_LOG.md", "profile_b32_step.py", "gpu", "profiles the CUDA graph of the decode step"),
+    ("docs/history/SERVE_LOG.md", "profile_serve_host.py", "gpu", "times host syncs against the GPU"),
+    ("docs/tutorials/first_steps.md", "python -m venv .venv && source", "shell",
+     "makes a venv and activates it in the reader's own shell (`source`), which a child process cannot"),
+    ("docs/tutorials/serve.md", "serve --device cpu --port 8000", "server",
+     "starts an HTTP server that runs until stopped; the page's Python blocks drive the same server"),
+    ("docs/tutorials/serve.md", "--model path/to/checkpoint", "placeholder", "`path/to/checkpoint` is the reader's, on CUDA"),
     ("examples/fix_demo.py", "--backends cuda", "gpu", "the simulated bad kernel is a CUDA addmm"),
     ("examples/rl_kernels_pair.py", "--device cuda", "gpu", "the RL kernel set runs on CUDA (Triton)"),
     ("examples/nn_mlp.py", "--bench", "benchmark", "a timing run; not run on a shared machine"),
     ("examples/nn_cnn.py", "--bench", "benchmark", "a timing run; not run on a shared machine"),
     ("examples/nn_gpt.py", "--bench", "benchmark", "a timing run; not run on a shared machine"),
+    # found by the first full suite run of these pages (0.6, c7i and c7g, no GPU, no Triton)
+    ("docs/PRECISION.md", "truestar compile model.py --precision", "gpu",
+     "the planner times real kernels on a CUDA GPU (TS669 on a CPU box)"),
+    ("docs/LUMEN.md", "python <gpu_lock_wrapper>", "gpu", "the GPU lock wrapper and an RTX GPU"),
+    ("docs/MODEL_ZOO.md", "tests/test_ir.py::test_model_matches_pytorch_float64", "covered",
+     "test files of the suite, run there"),
+    ("docs/tutorials/profile.md", "truestar profile model.py --format agent", "gpu",
+     "profiles on CUDA by default (TS001 without --device cpu); the line above profiles the CPU program"),
+    ("docs/RECEIPTS.md", "tests/numerics/BITS.json", "reader", "the reader's committed BITS.json"),
+    ("docs/RECEIPTS.md", "receipt render receipt.json", "reader",
+     "renders the receipt the line before writes from the reader's BITS.json"),
+    ("docs/RECEIPTS.md", "receipt verify receipt.json", "reader",
+     "reruns the receipt the first line writes from the reader's BITS.json"),
 ]
 
 # Small CPU inputs for the user facing sketches, so they execute and not only resolve:
@@ -151,6 +304,7 @@ CUDA_ERRORS = ("CUDA is not available", "Torch not compiled with CUDA", "no CUDA
                "Found no NVIDIA driver", "needs CUDA", "requires CUDA", "needs a CUDA GPU",
                "No CUDA GPUs are available", "No module named 'triton'",
                "PyTorch is not linked with support for mps devices")
+KEEP_GOING = False                     # --keep-going: a shell page reports every bad line, not the first
 RESOLVER = os.path.join(os.path.dirname(os.path.abspath(__file__)), "_docs_resolve.py")
 
 
@@ -337,8 +491,98 @@ src = os.path.dirname(os.path.dirname(os.path.abspath(truestar.__file__)))
 os.symlink(src, "src")
 os.symlink(os.path.join(os.path.dirname(src), "scripts"), "scripts")
 '''
+
+
+def _links(*names):
+    """Setup code that links these entries of the checkout into the run directory, for pages whose
+    commands name checkout paths (scripts/..., tests/..., docs/data/...). Only lines that read them
+    run; a line that would write into the checkout (a --write-doc, a record) is a listed skip."""
+    return (f"import os, truestar\nroot = os.path.dirname(os.path.dirname(os.path.dirname("
+            f"os.path.abspath(truestar.__file__))))\nfor n in {list(names)!r}:\n"
+            f"    os.symlink(os.path.join(root, n), n)\n")
+
+
+def _tiny(name):
+    """_TINY_MODEL written under another file name."""
+    return _TINY_MODEL.replace('open("model.py"', f'open({name!r}')
+
+
+def _page_python(rel, needle):
+    """The page's own Python block that contains ``needle``, as setup code (the page builds the file
+    its commands then read)."""
+    with open(os.path.join(ROOT, rel), encoding="utf-8") as f:
+        blocks = [c for _, c in extract_blocks(f.read()) if needle in c]
+    if len(blocks) != 1:
+        raise ValueError(f"{rel}: {len(blocks)} Python blocks contain {needle!r}")
+    return blocks[0]
+
+
+def _copy(pairs):
+    return "import os, shutil\n" + "".join(
+        f"os.makedirs(os.path.dirname({b!r}) or '.', exist_ok=True); shutil.copy({a!r}, {b!r})\n" for a, b in pairs)
+
+
+def _run(*argv):
+    """Setup code that runs one command (``truestar`` is this interpreter's ``-m truestar``)."""
+    words = ["-m", "truestar"] + list(argv[1:]) if argv[0] == "truestar" else list(argv)
+    return f"import subprocess, sys\nsubprocess.run([sys.executable] + {words!r}, check=True)\n"
+
+
+# ATTEST.md signs files its own Python blocks write (a changepack manifest, a challenge report), an
+# evaluation harness, a benchmark row of the 0.4 pass and kernel manifests built by a checkout script.
+_ATTEST_SETUP = (_links("src", "scripts", "results")
+                 + _page_python("docs/ATTEST.md", 'cp.save(cp.manifest(model, batches, name="stack A"')
+                 + _page_python("docs/ATTEST.md", 'json.dump(rep.to_dict(), open("challenge.json", "w"))')
+                 + _copy([("examples/evalcert_mlp.py", "eval.py"),
+                          ("results/bench/2026-12-08_88005e21/A1_compile_cold.json", "out/A1_compile_cold.json")]))
+# BENCHMARKING.md checks the files of a bench pass in out/: here the files of the recorded 0.4 pass.
+_BENCHMARKING_SETUP = _links("src", "scripts", "results") + r'''
+import glob, os, shutil
+os.makedirs("out")
+for p in glob.glob("results/bench/2026-12-08_88005e21/*.json"):
+    if not os.path.basename(p).startswith("INDEX"):
+        shutil.copy(p, "out")
+'''
+# PARALLEL.md: the reader's model file is the example's; train.py is a training script that every
+# rank of `truestar launch` runs (it reads the variables the launcher sets and exits 0).
+_PARALLEL_SETUP = _copy([("examples/parallel_model.py", "model.py")]) + r'''
+open("train.py", "w").write("""import os, sys
+rank, world = int(os.environ["RANK"]), int(os.environ["WORLD_SIZE"])
+assert 0 <= rank < world and os.environ["TRUESTAR_MASTER"], dict(os.environ)
+print(f"rank {rank} of {world}, args {sys.argv[1:]}")
+""")
+'''
 SHELL_PAGES = {
     "README.md": "",
+    "README_DRAFT.md": _tiny("my_model.py"),
+    "docs/AGENT_INTERFACE.md": _TINY_MODEL,
+    "docs/ATTEST.md": _ATTEST_SETUP,
+    "docs/BENCHMARKING.md": _BENCHMARKING_SETUP,
+    "docs/BITS_SCOPE.md": _links("src", "scripts", "tests", "results", "docs", "CHANGELOG.md"),   # check reads its declarations
+    "docs/CONFORM_SERVING.md": _links("docs"),
+    # the line before writes mine.json on a GPU; here two recorded fingerprints of docs/cross_chip
+    "docs/CROSS_CHIP.md": _links("docs") + _copy([("docs/cross_chip/fp_laptop_5060.json", "theirs.json"),
+                                                  ("docs/cross_chip/fp_desktop_5070ti.json", "mine.json")]),
+    "docs/FIX.md": _TINY_MODEL,
+    "docs/HARDWARE_DAYS.md": _links("src", "scripts", "tests", "results", "docs"),
+    "docs/MODEL_COVERAGE.md": _links("src", "scripts", "tests"),
+    "docs/PARALLEL.md": _PARALLEL_SETUP,
+    "docs/history/PARALLEL_LOG.md": _PARALLEL_SETUP,
+    # `--selftest selftest.json` reuses an earlier sealed record: here one this environment seals first
+    "docs/QUALIFICATION.md": _run("truestar", "selftest", "--record", "selftest.json"),
+    "docs/RL_PAIR.md": _copy([("examples/rl_kernels_pair.py", "pair.py")]),
+    "docs/ROCM.md": _links("src", "scripts"),
+    "docs/SAFE_LOADING.md": ('import torch\ntorch.save({"w": torch.arange(6.0).reshape(2, 3), "b": torch.ones(3)}, '
+                            '"old.pt")   # a pickle file the reader trusts\n'),
+    # the run folder of examples/spike_demo.py: 50 float16 steps with a spike at step 45
+    "docs/SPIKES.md": _run("examples/spike_demo.py", "run_dir"),
+    "docs/VERIFY.md": _copy([("examples/kernel_reference.py", "ref.py"), ("examples/kernel_candidate.py", "cand.py")]),
+    # records "from several machines": two runs of this one, which must agree bit for bit
+    "docs/WITNESS.md": _run("truestar", "witness", "--record", "a.json") + _copy([("a.json", "b.json")]),
+    "docs/cookbook/catch_lying_runtime.md": _EXPORT_SETUP + _run("truestar", "export", "model.py", "-o", "model.tstar"),
+    "docs/history/EXPORT_LOG.md": _EXPORT_SETUP,
+    "docs/tutorials/export.md": _EXPORT_SETUP,
+    "docs/tutorials/profile.md": _TINY_MODEL,
     "docs/GETTING_STARTED.md": "",
     "docs/DEBUGGER.md": "",
     "docs/EXPORT.md": _EXPORT_SETUP,
@@ -365,6 +609,15 @@ SHELL_PAGES = {
     "docs/TENSOR_CORE_MODELS.md": _TINY_MODEL,
     "docs/DEVICES.md": "",
 }
+# README_DRAFT.md is a development page that the public tree does not carry; collect() reads only the
+# pages that exist, so a missing draft is not a page to run
+if not os.path.isfile(os.path.join(ROOT, "README_DRAFT.md")):
+    del SHELL_PAGES["README_DRAFT.md"]
+
+# Pages whose shell blocks another test runs whole (with their own setup and expected output).
+SHELL_COVERED = {
+    "docs/FIRST_TEN_MINUTES.md": "tests/test_first_ten_minutes.py (every sh block as bash -e, its text block)",
+}
 
 # (path, text in the line, exit code the page gives the line in its prose) for lines with no
 # `# exit N` comment.
@@ -380,6 +633,15 @@ SHELL_EXITS = [
     ("docs/BISECT.md", "truestar firstdiff", 1),
     ("docs/INTREF.md", "truestar intref npu --summary", 1),
     ("docs/DEVICES.md", "truestar check examples/size_cliff.py", 1),
+    ("docs/AGREEMENT.md", "truestar check examples/agreement/model.py", 1),        # "exit 1, the op named"
+    ("docs/VERIFIER_BOUNDS.md", "truestar bounds slopes", 1),          # "Exit 1 with TS2147 for each slope over its claim"
+    ("docs/cookbook/compare_chips.md", "truestar check examples/device_softplus.py", 1),   # "Both exit 1, a finding"
+    ("docs/cookbook/compare_chips.md", "truestar check examples/size_cliff.py", 1),
+    ("docs/SPIKES.md", "truestar replay run_dir --step 45", 1),        # "1 with any other verdict"
+    ("docs/CONFORM_SERVING.md", "truestar conform vllm docs/data/serving/vllm_bfloat16", 1),   # "1 a finding": the saved vLLM run has one
+    ("docs/VERIFY.md", "# a kernel file against a reference file", 1),   # "1 when the derived check rejects": examples/kernel_candidate.py is wrong
+    ("docs/VERIFY.md", "# torch.compile applied to the candidate", 1),   # the same wrong candidate, compiled
+    ("docs/CONFORM_SERVING.md", "truestar conform sglang docs/data/serving/sglang_bfloat16", 1),   # the saved SGLang run has findings too
 ]
 
 # (path, text in the line, module): the line runs when the module is installed, else it is skipped.
@@ -388,12 +650,34 @@ SHELL_NEEDS = [
     ("docs/EXPORT.md", "--to litert -o model.tflite", "ai_edge_litert"),
     ("docs/EXPORT.md", "--to executorch -o model.pte", "executorch"),
     ("docs/EXPORT.md", "--to coreml -o model.mlpackage", "coremltools"),
+    ("docs/history/EXPORT_LOG.md", "--to onnx -o model.onnx", "onnxruntime"),
+    ("docs/history/EXPORT_LOG.md", "--to litert -o model.tflite", "ai_edge_litert"),
+    ("docs/history/EXPORT_LOG.md", "--to executorch -o model.pte", "executorch"),
+    ("docs/SENTINEL.md", "sentinel --device xla", "jax"),
+    ("docs/MODEL_COVERAGE.md", "--models llama,t5_encoder --no-cuda", "transformers"),
+    ("docs/ROCM.md", "rocm_compile_matrix.py --targets gfx942,gfx1100,gfx1103", "triton"),
+    ("docs/ROCM.md", "rocm_compile_matrix.py --candidates", "triton"),
+    # the kernelset section: kernel_diff.py build lists the full program set, which includes the
+    # transformers zoo (it refuses a smaller set), and the two attest lines read the manifests it writes
+    ("docs/ATTEST.md", "kernel_diff.py build --out base.json", "transformers"),
+    ("docs/ATTEST.md", "kernel_diff.py build --out head.json", "transformers"),
+    ("docs/ATTEST.md", "attest wrap head.json --base base.json", "transformers"),
+    ("docs/ATTEST.md", "attest verify head.dsse.json", "transformers"),
+    # the battery writes the model folder with safetensors (truestar[serving]) before it asks for the engine
+    ("docs/CONFORM_SERVING.md", "serving_battery run --engine vllm", "safetensors"),
+    # torch.compile on the CPU (Inductor) writes and builds C++: a compiler must be on PATH (TOOL_NEEDS)
+    ("docs/VERIFY.md", "truestar verify ref.py --compile max-autotune", "@cxx"),
+    ("docs/VERIFY.md", "truestar verify ref.py cand.py --compile default", "@cxx"),
 ]
 
 
-def shell_lines(text):
-    """(line number, command) of every truestar or python command in a page's shell blocks."""
-    out, lines, i = [], text.splitlines(), 0
+SHELL_LANGS = ("", "sh", "bash", "shell", "console")
+OUTPUT_LANGS = ("text", "txt", "output")
+
+
+def _fenced(lines):
+    """(language, first body line number, [(line number, stripped line)]) of every fenced block."""
+    out, i = [], 0
     while i < len(lines):
         m = FENCE.match(lines[i])
         if not m:
@@ -405,18 +689,99 @@ def shell_lines(text):
         while j < len(lines) and not close.match(lines[j]):
             body.append((j + 1, lines[j].strip()))
             j += 1
-        if lang in ("", "sh", "bash", "shell", "console"):
-            prompts = [(n, ln[2:].strip()) for n, ln in body if ln.startswith("$ ")]
-            for n, ln in (prompts if prompts else body):
-                if CMD.match(ln) and not OUTPUT_HEAD.match(ln):
-                    out.append((n, ln))
+        out.append((lang, i, j, body))
         i = j + 1
     return out
 
 
+def _join_continued(body):
+    """A block's lines with each backslash continuation joined to its line, at the first line's number."""
+    out, cur = [], None
+    for n, ln in body:
+        more = ln.endswith("\\")
+        part = ln[:-1].rstrip() if more else ln
+        cur = [n, part] if cur is None else [cur[0], (cur[1] + " " + part).strip()]
+        if not more:
+            out.append((cur[0], cur[1]))
+            cur = None
+    if cur is not None:
+        out.append((cur[0], cur[1]))
+    return out
+
+
+def shell_blocks(text):
+    """The commands of a page's shell blocks with the output the page shows for each:
+    [(line number, command, expected lines)].
+
+    Commands are the ``truestar ...`` and ``python ...`` lines of plain, ``sh``, ``bash``, ``shell``
+    and ``console`` blocks; in a transcript block (one with ``$ `` lines) only the ``$ `` lines are
+    commands, and the lines under one, up to the next ``$ `` line, are its expected output. A
+    ``text`` (or ``txt``, ``output``) block right after a shell block, with only blank lines between,
+    is the expected output of that block's last command."""
+    lines = text.splitlines()
+    blocks = _fenced(lines)
+    out = []
+    for k, (lang, start, end, body) in enumerate(blocks):
+        if lang not in SHELL_LANGS:
+            continue
+        body = _join_continued(body)      # a command continued with a trailing backslash is one command
+        prompts = [n for n, ln in body if ln.startswith("$ ")]
+        cmds = []
+        if prompts:
+            cur = None
+            for n, ln in body:
+                if ln.startswith("$ "):
+                    cmd = ln[2:].strip()
+                    cur = [n, cmd, []] if CMD.match(cmd) and not OUTPUT_HEAD.match(cmd) else None
+                    if cur:
+                        cmds.append(cur)
+                elif cur is not None and ln:
+                    cur[2].append(ln)
+        else:
+            cmds = [[n, ln, []] for n, ln in body if CMD.match(ln) and not OUTPUT_HEAD.match(ln)]
+        if cmds and k + 1 < len(blocks) and blocks[k + 1][0] in OUTPUT_LANGS \
+                and not any(ln.strip() for ln in lines[end + 1:blocks[k + 1][1]]):
+            cmds[-1][2] = cmds[-1][2] + [ln for _, ln in blocks[k + 1][3] if ln]
+        out += [(n, c, want) for n, c, want in cmds]
+    return out
+
+
+def shell_lines(text):
+    """(line number, command) of every truestar or python command in a page's shell blocks."""
+    return [(n, c) for n, c, _ in shell_blocks(text)]
+
+
+def _expect_pattern(line):
+    """A compiled pattern of one expected output line: whitespace runs match any whitespace, an
+    ``...`` inside the line matches any text, everything else literally."""
+    parts = [r"\s+".join(re.escape(w) for w in p.split()) for p in line.split("...")]
+    return re.compile(".*?".join(parts))
+
+
+def missing_output(want, got):
+    """The first expected line (``...`` lines skipped) that does not appear in ``got`` in order
+    after the lines before it, or None when every one does."""
+    rows = [" ".join(r.split()) for r in got.splitlines()]
+    at = 0
+    for w in want:
+        if w.strip() in ("...", "…"):
+            continue
+        pat = _expect_pattern(" ".join(w.split()))
+        for k in range(at, len(rows)):
+            if pat.search(rows[k]):
+                at = k + 1
+                break
+        else:
+            return w
+    return None
+
+
 def shell_exit(rel, line):
-    """The exit code a page's command line must have: its `# exit N` comment, SHELL_EXITS, else 0."""
-    m = re.search(r"#\s*exits?\s+(\d+)", line)
+    """The exit code a page's command line must have: its `# exit N` comment, SHELL_EXITS, else 0.
+    The comment counts when it ends the line or a colon follows (``# exit 0: MATCH``); a comment
+    that goes on (``# exit 1 when anything is owed``, ``# exit 0 pass, 1 fail``) names a condition,
+    not this line's code."""
+    m = re.search(r"#\s*exits?\s+(\d+)\s*(?::|$)", line)
     if m:
         return int(m.group(1))
     for path, needle, code in SHELL_EXITS:
@@ -425,8 +790,40 @@ def shell_exit(rel, line):
     return 0
 
 
+def shell_words(line, cwd):
+    """A command line's words as a POSIX shell would pass them: comments dropped, a trailing
+    ``|| exit N`` (a CI gate: the line must succeed) dropped, and a word with ``*`` or ``?``
+    expanded to the matching files in ``cwd``, sorted (kept as written when nothing matches)."""
+    import glob
+
+    words = shlex.split(line, comments=True, posix=True)
+    if len(words) >= 3 and words[-3] == "||" and words[-2] == "exit" and words[-1].isdigit():
+        words = words[:-3]
+    out = []
+    for w in words:
+        hits = sorted(glob.glob(os.path.join(cwd, w))) if ("*" in w or "?" in w) and "=" not in w else []
+        out += [os.path.relpath(h, cwd).replace(os.sep, "/") for h in hits] or [w]
+    return out
+
+
+def have_cxx():
+    """A C++ compiler that torch.compile's CPU code generator (Inductor) can call: $CXX when it is set,
+    else cl on Windows (on PATH only inside a Visual Studio developer shell), else g++, c++ or clang++."""
+    cxx = os.environ.get("CXX")
+    if cxx:
+        return shutil.which(cxx) is not None
+    names = ("cl",) if sys.platform == "win32" else ("g++", "c++", "clang++")
+    return any(shutil.which(n) for n in names)
+
+
+# SHELL_NEEDS entries whose need is a tool on the machine, not a Python module: name -> (what, check)
+TOOL_NEEDS = {
+    "@cxx": ("a C++ compiler for torch.compile on the CPU (MSVC cl on Windows, g++ or clang++ elsewhere)", have_cxx),
+}
+
+
 def shell_needs(rel, line):
-    """The optional module a page's command line waits for (SHELL_NEEDS), or None."""
+    """The optional module (or TOOL_NEEDS tool) a page's command line waits for (SHELL_NEEDS), or None."""
     for path, needle, mod in SHELL_NEEDS:
         if path == rel and needle in line:
             return mod
@@ -463,12 +860,12 @@ def collect(only=None):
         rel = os.path.relpath(path, ROOT).replace(os.sep, "/")
         with open(path, encoding="utf-8") as f:
             blocks = extract_blocks(f.read())
-        if rel in SHELL_PAGES:
-            with open(path, encoding="utf-8") as f:
-                cmds = shell_lines(f.read())
-            if cmds:
-                items.append({"id": rel + ":shell", "kind": "shell", "rel": rel,
-                              "text": "\n".join(c for _, c in cmds), "lines": cmds, "setup": SHELL_PAGES[rel]})
+        with open(path, encoding="utf-8") as f:
+            cmds = shell_blocks(f.read())
+        if cmds and rel not in SHELL_COVERED:
+            items.append({"id": rel + ":shell", "kind": "shell", "rel": rel,
+                          "text": "\n".join(c for _, c, _ in cmds), "lines": [(n, c) for n, c, _ in cmds],
+                          "expect": {n: w for n, _, w in cmds if w}, "setup": SHELL_PAGES.get(rel, "")})
         if is_page_script(rel):
             if blocks:
                 code = "".join(f"# --- {rel}, block at line {line}\n{c}\n" for line, c in blocks)
@@ -776,11 +1173,18 @@ def _run_item(item, timeout=120.0):
         shutil.rmtree(work, ignore_errors=True)
 
 
+# A shell line that installs or removes packages would change the environment the suite itself runs
+# in (a page's ROCm torch wheel once replaced the test box's CPU torch mid suite), so such a line is
+# never run: it must be in SKIP with its reason, else the page fails without running it.
+INSTALLS = re.compile(r"\b(pip3?|uv\s+pip|conda|mamba|apt(-get)?|brew)\s+(install|uninstall|remove)\b")
+
+
 def _run_shell(item, work, timeout, res):
-    """The command lines of one SHELL_PAGES page, in order, in one directory; stops at the first bad one."""
+    """The command lines of one page, in order, in one directory, each held to its exit code and to
+    the output the page shows for it; stops at the first bad one (every bad one with --keep-going)."""
     import importlib.util
 
-    total, steps, skipped = 0.0, [], []
+    total, steps, skipped, failures = 0.0, [], [], []
     if item.get("setup"):
         rc, out, err, took = run_code(item["setup"], work, timeout)
         total += took
@@ -791,23 +1195,55 @@ def _run_shell(item, work, timeout, res):
     for lineno, line in item["lines"]:
         why = skip_reason(item["rel"], line)
         mod = shell_needs(item["rel"], line)
-        if not why and mod and importlib.util.find_spec(mod) is None:
+        if not why and mod in TOOL_NEEDS:
+            what, have = TOOL_NEEDS[mod]
+            if not have():
+                why = ("tool", f"needs {what}, not found here")
+        elif not why and mod and importlib.util.find_spec(mod) is None:
             why = ("extra", f"needs the optional package {mod!r}, not installed here")
         if why:
             skipped.append({"line": lineno, "cmd": line, "category": why[0], "reason": why[1]})
             continue
         want = shell_exit(item["rel"], line)
-        env, argv = to_argv(shlex.split(line, comments=True, posix=True))
+        if INSTALLS.search(line):
+            bad = {"line": lineno, "cmd": line, "tail": "",
+                   "why": "installs packages into the environment the checks run in; not run (list it in SKIP)"}
+            if KEEP_GOING:
+                failures.append(bad)
+                continue
+            res.update(status="fail", rc=1, seconds=round(total, 1), reason=f"line {lineno}: {line}: {bad['why']}",
+                       tail="", steps=steps, skipped=skipped)
+            return res
+        env, argv = to_argv(shell_words(line, work))
         rc, out, err, took = run_proc(argv, work, timeout, env)
         total += took
         steps.append({"line": lineno, "cmd": line, "rc": rc, "want": want, "seconds": round(took, 1)})
-        if rc is None or rc != want or has_traceback(err):
+        expected = item.get("expect", {}).get(lineno)
+        absent = missing_output(expected, out + "\n" + err) if expected and rc is not None else None
+        if expected:
+            steps[-1]["output_lines"] = len([w for w in expected if w.strip() not in ("...", "…")])
+        if rc is None or rc != want or has_traceback(err) or absent is not None:
             why = "timed out" if rc is None else (f"exits {rc}, the page says {want}" if rc != want
-                                                   else "prints a traceback")
+                                                   else "prints a traceback" if has_traceback(err)
+                                                   else f"the output the page shows is missing {absent!r}")
+            bad = {"line": lineno, "cmd": line, "why": why, "tail": (out + err)[-1500:]}
+            if KEEP_GOING:
+                failures.append(bad)
+                continue
             res.update(status="timeout" if rc is None else "fail", rc=rc, seconds=round(total, 1),
                        reason=f"line {lineno}: {line}: {why}", tail=(out + err)[-1500:], steps=steps,
                        skipped=skipped)
             return res
+    if failures:
+        res.update(status="fail", rc=1, seconds=round(total, 1), steps=steps, skipped=skipped,
+                   reason="; ".join(f"line {b['line']}: {b['cmd']}: {b['why']}" for b in failures),
+                   tail="\n".join(f"--- line {b['line']}\n{b['tail']}" for b in failures), failures=failures)
+        return res
+    if not steps and skipped:
+        # every line waits for what this machine lacks: a skip with the first line's reason, not a pass
+        res.update(status="skip", category=skipped[0]["category"], seconds=round(total, 1), steps=steps,
+                   skipped=skipped, reason=f"every line is skipped; line {skipped[0]['line']}: {skipped[0]['reason']}")
+        return res
     res.update(status="pass", rc=0, seconds=round(total, 1), steps=steps, skipped=skipped, tail="")
     return res
 
@@ -818,7 +1254,10 @@ def main(argv=None):
     ap.add_argument("--json", help="write every result to this file")
     ap.add_argument("--timeout", type=float, default=120.0)
     ap.add_argument("--list", action="store_true", help="list the items and exit")
+    ap.add_argument("--keep-going", action="store_true", help="on a shell page, run every line and report each bad one")
     args = ap.parse_args(argv)
+    global KEEP_GOING
+    KEEP_GOING = args.keep_going
     items = collect(args.only)
     if args.list:
         for it in items:

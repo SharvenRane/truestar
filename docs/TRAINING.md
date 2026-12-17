@@ -81,7 +81,8 @@ Optimizers (`truestar.optim`): `SGD`, `Adam`, `AdamW`, `Lion`, `RMSprop`, `Adagr
   `truestar.compiler.runtime`). Outputs computed from other outputs (a new weight from its new
   moments) are judged on that part of the step. A program that fails is refused with its code, never
   returned. `step.verification()` reports the outcome.
-* **Decisions near a tie.** A relu mask, a max pool winner, an argmax or a top k route that went the
+* **Decisions near a tie.** A relu mask, a max pool winner, an argmax, a top k route or a stored rounding
+  to bfloat16 or float16 (which grid neighbour it picked) that went the
   other way than float64 is accepted only when its operands are within float32 noise of each other;
   each one is named in a TS783 warning. Anything farther from a tie is refused.
 * **After a restart.** A program loaded from the compile cache is checked against float64 again on
@@ -181,6 +182,12 @@ trainer.save("run.tstar")
 
 Losses: `MSE`, `CrossEntropy(label_smoothing, reduction, ignore_index)`, `CausalLM`. Optimizers:
 `SGD`, `Adam`, `AdamW`, `Lion`. Mixed precision: `amp=T.AutocastPolicy.cuda(torch.bfloat16)` (batch norm of a 16 bit input computes in float32 and stores a 16 bit result, as torch.autocast on CUDA; TRUESTAR_BN_LOW_RESULT=0 keeps it float32).
+`truestar.train.compiled.CompiledTrainStep(step, "cuda", graph=True, repeat=N)` runs N steps per call;
+with `graph=True` the N steps are recorded in one CUDA graph, so a call is one replay with no Python
+per step. Each step launches the kernels of a single step, so N steps of one call have the bits of N
+calls of a `repeat=1` step (the capture check compares its first replay with N plain steps). A batch
+tensor with the step's own rank is read by every step; one with a leading dim of N gives step k its
+slice `[k]`; `lr` is a float or N values; a call returns the last step's loss, grad norm and flag.
 `truestar.train.compiled.CompiledTrainStep(step, "cuda")` runs the step compiled; `Trainer` runs it on
 the reference interpreter by default (`executor=CompiledExecutor("cpu")` runs it compiled) and adds checkpoints with the loader position (`trainer.save("run.tstar",
 loader=loader)`), schedules and the NaN report. The importer takes inference graphs, so training mode

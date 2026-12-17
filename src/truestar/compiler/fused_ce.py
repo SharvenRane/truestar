@@ -19,11 +19,13 @@ from __future__ import annotations
 
 import torch
 
+from .. import softmax_stable as _stable
 from ..ir import fused_ce as _ir
 
 try:
     import triton
     import triton.language as tl
+    from triton.language.extra import libdevice
 except Exception:  # noqa: BLE001
     triton = None
 
@@ -84,10 +86,16 @@ if triton is not None:
         if F64:
             m = tl.full((), float("-inf"), tl.float64)
             s = tl.zeros((), tl.float64)
+            s_ex = tl.zeros((), tl.float64)
         else:
             m = tl.full((), float("-inf"), tl.float32)
             s = tl.zeros((), tl.float32)
+            s_ex = tl.zeros((), tl.float32)
         nan_seen = tl.zeros((), tl.int32)
+        # s_ex: the sum without the target's term. Where the target holds more than half the mass
+        # (its term above s_ex) the loss is log1p(s_ex / e_t) and the target's gradient -s_ex / s:
+        # lse - x_t and p_t - 1 are 0 there once 1 + s_ex / e_t rounds to 1, while the other
+        # classes keep their gradients (softmax_stable.py). Every other row keeps its bits.
         if ONE:
             offs1 = tl.arange(0, BLOCK_C).to(tl.int64)
             mask1 = offs1 < C
@@ -96,7 +104,9 @@ if triton is not None:
             nan_seen += tl.sum((x1 != x1).to(tl.int32), axis=0)
             m_new = tl.maximum(m, tl.max(x1, axis=0))
             m_safe = tl.where(m_new == float("-inf"), 0.0, m_new)
-            s = s * tl.exp(m - m_safe) + tl.sum(tl.exp(x1 - m_safe), axis=0)
+            e1 = tl.exp(x1 - m_safe)
+            s = s * tl.exp(m - m_safe) + tl.sum(e1, axis=0)
+            s_ex = s_ex * tl.exp(m - m_safe) + tl.sum(tl.where(offs1 == tgt, 0.0, e1), axis=0)
             m = m_new
         else:
             for start in range(0, C, BLOCK_C):
@@ -108,13 +118,17 @@ if triton is not None:
                 m_new = tl.maximum(m, tl.max(x, axis=0))
                 # a running max of -inf (every class so far -inf) would make exp(-inf - -inf) = NaN
                 m_safe = tl.where(m_new == float("-inf"), 0.0, m_new)
-                s = s * tl.exp(m - m_safe) + tl.sum(tl.exp(x - m_safe), axis=0)
+                ex = tl.exp(x - m_safe)
+                s = s * tl.exp(m - m_safe) + tl.sum(ex, axis=0)
+                s_ex = s_ex * tl.exp(m - m_safe) + tl.sum(tl.where(offs == tgt, 0.0, ex), axis=0)
                 m = m_new
         m_safe = tl.where(m == float("-inf"), 0.0, m)
         lse = tl.log(s) + m_safe
         x_t = tl.load(base + tl.where(hit, tgt, 0) * stride_c)
         x_t = x_t.to(tl.float64) if F64 else x_t.to(tl.float32)
-        nll = lse - x_t
+        e_t = tl.exp(x_t - m_safe)
+        big = hit & (e_t > s_ex)
+        nll = tl.where(big, libdevice.log1p(s_ex / e_t), lse - x_t)
         nll = tl.where(nan_seen > 0, float("nan"), nll)
         nll = tl.where(hit, nll, 0.0)
         tl.store(LOSS + row, nll)
@@ -124,9 +138,10 @@ if triton is not None:
             # GRAD (which may be LOGITS itself: a block is read before it is written).
             coef = tl.where(hit, tl.load(INV), 0.0)
             gbase = GRAD + row * grad_stride_n
+            g_t = 0.0 - s_ex / s      # the target's entry where big
             if ONE:
                 p1 = tl.exp(x1 - lse)
-                p1 = tl.where(offs1 == tgt, p1 - 1.0, p1)
+                p1 = tl.where(offs1 == tgt, tl.where(big, g_t, p1 - 1.0), p1)
                 g1 = p1 * coef
                 tl.store(gbase + offs1, g1.to(GRAD.dtype.element_ty), mask=mask1)
             else:
@@ -136,7 +151,7 @@ if triton is not None:
                     x = tl.load(base + offs * stride_c, mask=mask, other=float("-inf"))
                     x = x.to(tl.float64) if F64 else x.to(tl.float32)
                     p = tl.exp(x - lse)
-                    p = tl.where(offs == tgt, p - 1.0, p)
+                    p = tl.where(offs == tgt, tl.where(big, g_t, p - 1.0), p)
                     g = p * coef
                     tl.store(gbase + offs, g.to(GRAD.dtype.element_ty), mask=mask)
 
@@ -203,7 +218,8 @@ def fused_cross_entropy(logits: torch.Tensor, target: torch.Tensor, reduction: s
 # float64 always run ``_lce_gemm``.
 #
 # Memory above the outputs: the workspace (``WORK_ELEMENTS`` logits, 64 MiB in float32), for 16 bit
-# operands a second one in their dtype for the gradient and, when dw is 16 bit, its float32 accumulator.
+# operands a second one in their dtype for the gradient of group_blocks blocks and, when dw is 16 bit,
+# its float32 accumulator.
 #
 # CPU: ``ir.fused_ce.linear_reference`` in float32 (float64 for float64), the same blocks of rows, its
 # matrix products in ``_cpu_mm`` (the CPU executor's fixed order GEMM, any thread count).
@@ -249,7 +265,39 @@ def gemm_config(dtype: torch.dtype, role: str = "logits", m: int = 0, n: int = 0
     key = "low" if dtype in (torch.float16, torch.bfloat16) else ("f64" if dtype == torch.float64 else "f32")
     if key == "low" and role == "dx" and -(-m // DX_WIDE[0]) * -(-n // DX_WIDE[1]) >= DX_WIDE_TILES:
         return DX_WIDE
+    if key == "f32" and m and n:
+        return small_fit(GEMM_TILES[(key, role)], m, n)
     return GEMM_TILES[(key, role)]
+
+
+# A float32 product with few output tiles (a small batch head: 64 rows, 10 classes) ran as one or a
+# handful of programs, each walking the whole sum alone: the logits of the S6 training MLP (64 x 10
+# over 512) took 60 us of a 160 us step on an L40S (2026-12-09, one 64 x 64 program). Such a product
+# takes smaller tiles, down to 16 x 16, until it has SMALL_PROGRAMS programs or cannot shrink. Only BM
+# and BN move: BK, the warps and the K walk stay the table's, and an IEEE float32 tl.dot is a
+# fused multiply add chain over k in order for each element, so every element's sum is the same
+# sequence of roundings and the bits are the table's (tests/test_lce_small_tiles.py compares them).
+SMALL_PROGRAMS = 64
+
+
+def small_fit(cfg, m: int, n: int):
+    """``cfg`` with BM and BN shrunk for a float32 product of ``m`` x ``n`` outputs (see above)."""
+    bm, bn, bk, warps, stages = cfg
+
+    def fit(t, v):
+        p = 16
+        while p < v and p < t:
+            p *= 2
+        return min(t, p)
+    bm, bn = fit(bm, m), fit(bn, n)
+    while -(-m // bm) * -(-n // bn) < SMALL_PROGRAMS and max(bm, bn) > 16:
+        if bm >= bn:
+            bm //= 2
+        else:
+            bn //= 2
+    if (bm, bn) == (cfg[0], cfg[1]):
+        return cfg
+    return (bm, bn, bk, warps, stages)
 
 
 if triton is not None:
@@ -297,11 +345,194 @@ if triton is not None:
         tl.store(ptr, acc.to(C.dtype.element_ty), mask=msk)
 
 
+if triton is not None:
+
+    @triton.jit
+    def _lce_gemm_ks(A, B, C, BIAS, M, N, K, CH, sa_m, sa_k, sb_n, sb_k, sc_m, sc_n,
+                     HAS_BIAS: tl.constexpr, OVERFLOW: tl.constexpr,
+                     BM: tl.constexpr, BN: tl.constexpr, BK: tl.constexpr, S: tl.constexpr):
+        """C[m, n] = sum over the S chunks of k (chunk s: k in [s CH, (s + 1) CH)) of that chunk's
+        sum (+ BIAS[n]): each chunk's sum is one float32 fused multiply add chain over its k
+        ascending (a batched IEEE tl.dot, one batch per chunk), and the S chunk sums are added by
+        one tl.sum over the chunk axis, a fixed order for a given S. One program per C tile; the S
+        chains of a tile run side by side instead of one chain S times as long."""
+        pm = tl.program_id(0).to(tl.int64)
+        pn = tl.program_id(1).to(tl.int64)
+        rm = pm * BM + tl.arange(0, BM).to(tl.int64)
+        rn = pn * BN + tl.arange(0, BN).to(tl.int64)
+        rs = tl.arange(0, S).to(tl.int64)
+        mm = rm < M
+        mn = rn < N
+        acc = tl.zeros((S, BM, BN), tl.float32)
+        for k0 in range(0, CH, BK):
+            kk = k0 + tl.arange(0, BK).to(tl.int64)
+            rk = rs[:, None] * CH + kk[None, :]                       # [S, BK]
+            mk = (kk[None, :] < CH) & (rk < K)
+            a = tl.load(A + rm[None, :, None] * sa_m + rk[:, None, :] * sa_k,
+                        mask=mm[None, :, None] & mk[:, None, :], other=0.0)
+            b = tl.load(B + rk[:, :, None] * sb_k + rn[None, None, :] * sb_n,
+                        mask=mk[:, :, None] & mn[None, None, :], other=0.0)
+            acc = tl.dot(a, b, acc, input_precision="ieee")
+        out = tl.sum(acc, axis=0)
+        if HAS_BIAS:
+            bias = tl.load(BIAS + rn, mask=mn, other=0.0)
+            out += bias[None, :].to(tl.float32)
+        if OVERFLOW > 0.0:
+            inf = tl.where(out > 0, float("inf"), float("-inf"))
+            out = tl.where(tl.abs(out) >= OVERFLOW, inf, out)
+        tl.store(C + rm[:, None] * sc_m + rn[None, :] * sc_n, out.to(C.dtype.element_ty),
+                 mask=mm[:, None] & mn[None, :])
+
+
+# The weight gradient of a 16 bit head over many blocks (GPT-2's: 8192 rows, 50304 classes, blocks of
+# 320 rows) read and wrote its float32 accumulator once per block: 26 passes over 155 MB each way,
+# 11.4 ms of the head's 35.3 ms on an L40S at 1500 MHz (2026-12-10), and dx, 120 programs of 32 x 64
+# per block each walking all 50304 classes, took 14.3 ms. So such a head keeps the gradient of
+# GROUP_BYTES worth of blocks (group_blocks) and runs dx once over the group's rows and dw through
+# _lce_dw_group: per tile, each block's sum is the same chain from zero over that block's rows in
+# steps of BK, scaled, then added to the running sum (its first block of the head takes the chain
+# alone), in block order, so every rounding is the one the per block products make; the accumulator
+# is read and written once per group. dx moves only BM and BN, which change no sum. The bits are the
+# per block path's (tests/test_lce_group.py compares them).
+GROUP_BYTES = 1 << 28
+
+# _lce_dw_group takes 128 x 256 tiles (8 warps, 3 stages) with the table's BK when it has DX_WIDE_TILES of
+# them: the GPT head's group of 2560 rows 2.61 ms at the table's 64 x 128, 1.57 ms (L40S, 1500 MHz,
+# 2026-12-10, same bits for each of 11 tiles timed). Only BM, BN and the warps move.
+DW_GROUP_WIDE = (128, 256, 8, 3)
+
+
+if triton is not None:
+
+    @triton.jit
+    def _lce_dw_group(A, B, C, SCALE, M, N, K, KB, sa_m, sa_k, sb_n, sb_k, sc_m, sc_n,
+                      HAS_SCALE: tl.constexpr, FIRST: tl.constexpr, PREC: tl.constexpr,
+                      BM: tl.constexpr, BN: tl.constexpr, BK: tl.constexpr):
+        """C[m, n] = (... ((C + s P_0) + s P_1) ...) + s P_last, P_j = sum over k of block j (k in
+        [j KB, (j + 1) KB), ascending in steps of BK) of A[m, k] B[n, k], one float32 chain from zero
+        per block, s the float32 SCALE on the device (1 without it). FIRST: the first block's
+        s P_0 is the start (no C read), as _lce_gemm without ACC stores it."""
+        pm = tl.program_id(0).to(tl.int64)
+        pn = tl.program_id(1).to(tl.int64)
+        rm = pm * BM + tl.arange(0, BM).to(tl.int64)
+        rn = pn * BN + tl.arange(0, BN).to(tl.int64)
+        mm = rm < M
+        mn = rn < N
+        ptr = C + rm[:, None] * sc_m + rn[None, :] * sc_n
+        msk = mm[:, None] & mn[None, :]
+        if FIRST:
+            run = tl.zeros((BM, BN), tl.float32)
+        else:
+            run = tl.load(ptr, mask=msk, other=0.0).to(tl.float32)
+        for g0 in range(0, K, KB):
+            kend = tl.minimum(g0 + KB, K)
+            acc = tl.zeros((BM, BN), tl.float32)
+            for k0 in range(g0, kend, BK):
+                rk = k0 + tl.arange(0, BK).to(tl.int64)
+                mk = rk < kend
+                a = tl.load(A + rm[:, None] * sa_m + rk[None, :] * sa_k, mask=mm[:, None] & mk[None, :], other=0.0)
+                b = tl.load(B + rk[:, None] * sb_k + rn[None, :] * sb_n, mask=mk[:, None] & mn[None, :], other=0.0)
+                acc = tl.dot(a, b, acc, input_precision=PREC)
+            if HAS_SCALE:
+                acc = acc * tl.load(SCALE)
+            if FIRST:
+                run = tl.where(g0 == 0, acc, acc + run)
+            else:
+                run = acc + run
+        tl.store(ptr, run.to(C.dtype.element_ty), mask=msk)
+
+
+def group_blocks(x, w, grads: bool, lum: bool, fold: bool, dw_f32: bool) -> int:
+    """Blocks of rows whose gradient is held at once (GROUP_BYTES above); 1: the per block products.
+    16 bit operands with a float32 weight gradient accumulator only, a function of the shapes and
+    dtypes, never of the GPU (the bits do not depend on it)."""
+    if not grads or lum or fold or not dw_f32 or x.dtype not in LOW_SCALE:
+        return 1
+    rows = min(x.shape[0], block_rows(w.shape[0]))
+    blocks = -(-x.shape[0] // rows)
+    per = rows * w.shape[0] * x.element_size()
+    return max(1, min(blocks, GROUP_BYTES // per))
+
+
+def _dw_group(g, xg, dw, k: int, kb: int, scale, first: bool, tf32: bool) -> None:
+    """dw (float32) over the k rows of g and xg in blocks of kb rows (_lce_dw_group)."""
+    classes, d = dw.shape
+    bm, bn, bk, warps, stages = gemm_config(g.dtype, "dw", classes, d)
+    if -(-classes // DW_GROUP_WIDE[0]) * -(-d // DW_GROUP_WIDE[1]) >= DX_WIDE_TILES:
+        bm, bn, warps, stages = DW_GROUP_WIDE
+    prec = "tf32" if tf32 and g.dtype == torch.float32 else "ieee"
+    _launch(_lce_dw_group, (triton.cdiv(classes, bm), triton.cdiv(d, bn)),
+            (g, xg, dw, scale if scale is not None else dw, classes, d, k, kb, 1, g.stride(0), 1, xg.stride(0),
+             dw.stride(0), dw.stride(1)),
+            dict(HAS_SCALE=scale is not None, FIRST=bool(first), PREC=prec, BM=bm, BN=bn, BK=bk, num_warps=warps,
+                 num_stages=stages, enable_fp_fusion=False))
+
+
+def _group_products(gbuf, x, w, dx, dw_acc, db, glo: int, ghi: int, rows: int, scale, first: bool, tf32: bool,
+                    ones) -> None:
+    """dx, dw (and db) of the blocks of rows glo:ghi, whose gradient is gbuf[:ghi - glo] (group_blocks):
+    dx in one product over the group's rows, dw through _dw_group, db block by block."""
+    k = ghi - glo
+    d = x.shape[1]
+    classes = w.shape[0]
+    g = gbuf[:k]
+    xg = x[glo:ghi]
+    with _declare(True, (gbuf, w, scale), (dx,)):
+        _gemm(gbuf, w, dx[glo:ghi], k, d, classes, (gbuf.stride(0), 1), (1, w.stride(0)), tf32=tf32, scale=scale,
+              role="dx")
+    with _declare(True, (gbuf, xg, scale, ones), (dw_acc, db)):
+        _dw_group(g, xg, dw_acc, k, rows, scale, first, tf32)
+        if db is not None:
+            for off in range(0, k, rows):
+                m = min(k, off + rows) - off
+                gb = gbuf[off:]
+                _gemm(gb, ones, db, classes, 1, m, (1, gbuf.stride(0)), (1, 1), acc=not (first and off == 0),
+                      tf32=tf32, scale=scale, role="dw")
+
+
+# The logits of a small float32 head (S6: 64 rows, 10 classes, a sum over 512) run as a handful of
+# programs even at 16 x 16 tiles (small_fit), each walking one chain of the whole sum: 15.6 us on an
+# L40S for 4 programs. Such a product splits its sum into KSPLIT chunks of at least KSPLIT_MIN, summed
+# in one program in a fixed order (_lce_gemm_ks). The split follows the classes and k only (never the
+# rows, so a row's logits do not depend on its batch, and never the GPU),
+# so the bits are the same on every GPU; they are not the one chain's bits (declared in the kernel
+# set digest). Only the strict float32 logits without accumulate or scale take it. Each chunk's
+# chain steps KSPLIT_BK k at a time; an IEEE tl.dot continues its accumulator, so the step moves no
+# bits. L40S, 1500 MHz, CUDA graph timing, one chain against 8 chunks of 16 k steps: 64 x 10 x 512
+# 15.6 to 8.2 us, 64 x 10 x 300 11.2 to 8.3, 33 x 7 x 1000 36.5 to 17.5, 128 x 16 x 256 8.9 to 5.6.
+KSPLIT = 8
+KSPLIT_MIN = 32
+KSPLIT_BK = 16
+KSPLIT_N = 64    # classes at most: a head this narrow runs few tiles at any batch
+
+
+def ksplit_of(dtype, role: str, m: int, n: int, k: int, tf32: bool, acc: bool, scale) -> int:
+    """Chunks of the split sum of one ``_lce_gemm`` product (1: the one chain). Never a function of m:
+    a row's logits must not depend on the batch it came in (nor on the block of rows it is in)."""
+    if dtype != torch.float32 or tf32 or acc or scale is not None or role != "logits" or n > KSPLIT_N:
+        return 1
+    s = 1
+    while s < KSPLIT and k >= 2 * s * KSPLIT_MIN:
+        s *= 2
+    return s
+
+
 def _gemm(a, b, c, m, n, k, sa, sb, bias=None, acc=False, tf32=False, scale=None, overflow=0.0, role="logits"):
     """Launch ``_lce_gemm``: ``sa`` = (stride of A along m, along k), ``sb`` = (along n, along k)."""
     base = gemm_config(a.dtype, role, m, n)
     f64 = a.dtype == torch.float64
     prec = "tf32" if tf32 and a.dtype == torch.float32 else "ieee"
+    s = ksplit_of(a.dtype, role, m, n, k, tf32, acc, scale)
+    if s > 1:
+        bm, bn, _, warps, stages = base
+        bk = KSPLIT_BK
+        ch = -(-k // s)
+        _launch(_lce_gemm_ks, (triton.cdiv(m, bm), triton.cdiv(n, bn)),
+                (a, b, c, bias if bias is not None else c, m, n, k, ch, sa[0], sa[1], sb[0], sb[1],
+                 c.stride(0), c.stride(1)),
+                dict(HAS_BIAS=bias is not None, OVERFLOW=float(overflow), BM=bm, BN=bn, BK=bk, S=s,
+                     num_warps=warps, num_stages=stages, enable_fp_fusion=False))
+        return
     args = (a, b, c, bias if bias is not None else c, scale if scale is not None else c, m, n, k,
             sa[0], sa[1], sb[0], sb[1], c.stride(0), c.stride(1))
     flags = dict(HAS_BIAS=bias is not None, HAS_SCALE=scale is not None, ACC=acc, F64=f64,
@@ -487,6 +718,57 @@ def _lumen_path(x, grads: bool, tf32: bool, out_dtype, logits_dtype, cublas: boo
             and logits_dtype is None)
 
 
+# Rows of the logits workspace a program compiled with a memory budget asks for (the step's
+# "work_rows", set by CompiledProgram._build): one chunk of Lumen's split order (gemm_f32.SPLIT_KM).
+LOW_WORK_ROWS = 256
+
+
+def _work_rows(x, w, b, grads: bool, lum: bool, want) -> int:
+    """Rows of the logits workspace: the block (``block_rows``), or ``want`` rows (a memory budget's
+    LOW_WORK_ROWS) where that keeps every bit. That is the strict float32 path on Lumen without a
+    bias: there every row's logits, loss and dx are its own (Lumen's FMA chain is the same whatever
+    the rows of the product), and the weight gradient keeps the split order of its block (chunks of
+    SPLIT_KM rows, each an FMA chain from +0, added left to right, then the residual): ``_dw_fold``
+    adds each chunk as it comes instead of holding every chunk's partial at once. ``want`` must be a
+    whole number of chunks so a chunk never spans two passes, and Lumen must take the weight gradient
+    of every block (else that block's product is the Triton GEMM over the whole block, which needs
+    the whole block's gradient). Meta tensors are fine."""
+    n_rows, classes = x.shape[0], w.shape[0]
+    rows = min(n_rows, block_rows(classes))
+    if not want or not lum or rows <= int(want) or x.dtype != torch.float32:
+        return rows
+    if grads:
+        from ..lumen.gemm_f32 import SPLIT_KM, takes
+        if b is not None or int(want) % SPLIT_KM:
+            return rows
+        res = torch.empty((classes, x.shape[1]), dtype=torch.float32, device="meta")
+        for m in {rows, n_rows % rows or rows}:
+            g = torch.empty((m, classes), dtype=torch.float32, device="meta").t()
+            xb = torch.empty((m, x.shape[1]), dtype=torch.float32, device="meta")
+            if not takes(g, xb, "kn", residual=res, out=res):
+                return rows
+    return int(want)
+
+
+def _dw_fold(g, x, slo: int, shi: int, lo: int, tgt, dw, first: bool, block_len: int) -> None:
+    """The weight gradient of rows slo:shi of the block that starts at row lo, g its gradient rows
+    [shi - slo, classes]: each SPLIT_KM chunk is one Lumen product (an FMA chain from +0 over the
+    chunk's rows, ORDER_FMA) added to the running sum ``tgt`` by the product's residual epilogue
+    (add.rn), so after the block's last chunk ``tgt`` is ((p0 + p1) + ...) + p_last, the sum the
+    split order's combine forms. The first block sums into dw itself; a later block sums into its own
+    buffer, then the caller adds dw (the combine's residual). A later block of one chunk adds dw in its
+    product's epilogue, as the unsplit product does. Lumen refusing a chunk raises (TS1600): the
+    caller checked every block (_work_rows), so no product silently takes another order."""
+    from ..lumen import gemm_f32
+    from ..lumen.gemm_f32 import SPLIT_KM
+    if not first and block_len <= SPLIT_KM:
+        gemm_f32.matmul(g.t(), x[slo:shi], "kn", residual=dw, out=dw)
+        return
+    for c0 in range(slo, shi, SPLIT_KM):
+        c1 = min(shi, c0 + SPLIT_KM)
+        gemm_f32.matmul(g[c0 - slo:c1 - slo].t(), x[c0:c1], "kn", residual=None if c0 == lo else tgt, out=tgt)
+
+
 def _dw_split_elems(x, w, grads: bool, lum: bool) -> int:
     """float32 elements of the split partials of the weight gradient block product on Lumen (its
     left factor is the block's logit gradient transposed, [classes, rows] read along rows), held
@@ -499,18 +781,24 @@ def _dw_split_elems(x, w, grads: bool, lum: bool) -> int:
 
 
 def linear_workspace_bytes(x, w, grads: bool, out_dtype=None, tf32: bool = False, logits_dtype=None,
-                           cublas: bool = False, grad_dtype=None, bias=None, target=None, reduction=None):
+                           cublas: bool = False, grad_dtype=None, bias=None, target=None, reduction=None,
+                           work_rows=None):
     """Bytes of each temporary the CUDA path allocates for these operands (meta tensors are fine).
     ``bias``, ``target`` and ``reduction``, when given (the memory plan passes them), add the small
     temporaries _linear_triton holds next to the block buffers: the row of ones of the bias
-    gradient product, the mean's count and scales, and the loss's sum before its division."""
+    gradient product, the mean's count and scales, and the loss's sum before its division.
+    ``work_rows``: as linear_cross_entropy takes it (_work_rows decides the same way)."""
     n_rows, classes = x.shape[0], w.shape[0]
     if n_rows == 0:
         return []
     rows = min(n_rows, block_rows(classes))
     low = x.dtype in LOW_SCALE
     acc = 8 if x.dtype == torch.float64 else 4
-    out = [rows * classes * acc, n_rows * acc]
+    lum = (_lumen_path(x, grads, tf32, out_dtype, logits_dtype, cublas)
+           and (grad_dtype or out_dtype or x.dtype) == (out_dtype or x.dtype))
+    wrows = _work_rows(x, w, bias, grads, lum, work_rows)
+    fold = grads and wrows < rows
+    out = [wrows * classes * acc, n_rows * acc]
     if reduction is not None:
         # the same test _linear_triton makes for its one launch count (_ce_count)
         if reduction == "mean" and acc == 4 and fold_scalars() and target is not None and target.dim() == 1 \
@@ -525,11 +813,19 @@ def linear_workspace_bytes(x, w, grads: bool, out_dtype=None, tf32: bool = False
         if (grad_dtype or out_dtype or x.dtype) != (torch.float64 if acc == 8 else torch.float32):
             out.append(classes * acc)           # the bias gradient's sums before their cast
     if grads and low:
-        out.append(rows * classes * x.element_size())
+        od = out_dtype or x.dtype
+        g16 = grad_dtype or od
+        dw_f32 = od in LOW_SCALE or (g16 in LOW_SCALE and n_rows > rows) or g16 == torch.float32
+        out.append(rows * group_blocks(x, w, grads, lum, fold, dw_f32) * classes * x.element_size())
         if (out_dtype or x.dtype) in LOW_SCALE or (grad_dtype in LOW_SCALE and n_rows > rows):
             out.append(w.numel() * 4)
-    split = _dw_split_elems(x, w, grads, _lumen_path(x, grads, tf32, out_dtype, logits_dtype, cublas)
-                            and (grad_dtype or out_dtype or x.dtype) == (out_dtype or x.dtype))
+    if fold:
+        # a later block of more than one chunk sums into its own buffer before dw takes it (_dw_fold)
+        from ..lumen.gemm_f32 import SPLIT_KM
+        if any(min(n_rows, lo + rows) - lo > SPLIT_KM for lo in range(rows, n_rows, rows)):
+            out.append(classes * x.shape[1] * 4)
+        return out
+    split = _dw_split_elems(x, w, grads, lum)
     if split:
         out.append(split * 4)
     return out
@@ -594,8 +890,17 @@ def _declare(on: bool, reads, writes):
     return declare([t for t in reads if t is not None], [t for t in writes if t is not None])
 
 
+def _declare_loss(reads, writes):
+    """compiler/branched.py ``declare`` for the mean loss of ``_linear_triton`` when the products
+    declare no parts (``lce_parts_on()`` false), else a context that does nothing."""
+    if lce_parts_on():
+        return _Nothing()
+    from .branched import declare
+    return declare(reads, writes)
+
+
 def _linear_triton(x, w, b, target, reduction, ignore_index, grads, tf32, out_dtype, logits_dtype, cublas=False,
-                   grad_dtype=None):
+                   grad_dtype=None, work_rows=None):
     n_rows, d = x.shape
     classes = w.shape[0]
     acc = _acc_dtype(x.dtype)
@@ -630,10 +935,15 @@ def _linear_triton(x, w, b, target, reduction, ignore_index, grads, tf32, out_dt
             coef = torch.full((1,), LOW_SCALE[x.dtype], dtype=acc, device=dev)
             scale = inv / LOW_SCALE[x.dtype]
     rows = min(n_rows, block_rows(classes))
-    work = torch.empty((rows, classes), dtype=acc, device=dev)
-    gbuf = torch.empty((rows, classes), dtype=x.dtype, device=dev) if grads and low else work
-    dx = dw = db = dw_acc = None
     gd = grad_dtype or out_dtype
+    lum = _lumen_path(x, grads, tf32, out_dtype, logits_dtype, cublas) and scale is None and gd == out_dtype
+    # rows of the logits workspace: the block, or fewer where that keeps every bit (_work_rows)
+    wrows = _work_rows(x, w, b, grads, lum, work_rows)
+    fold = grads and wrows < rows
+    if fold:
+        from ..lumen.gemm_f32 import SPLIT_KM
+    work = torch.empty((wrows, classes), dtype=acc, device=dev)
+    dx = dw = db = dw_acc = None
     if grads:
         # a 16 bit dx and, over one block of rows, a 16 bit dw take each product's float32 result
         # rounded once at its store, as a cast of the float32 gradient rounds it (grad_dtype)
@@ -644,35 +954,51 @@ def _linear_triton(x, w, b, target, reduction, ignore_index, grads, tf32, out_dt
         if b is not None:
             db = torch.empty((classes, 1), dtype=acc, device=dev)
             ones = torch.ones((1, rows), dtype=x.dtype, device=dev)
+    # blocks whose gradient is held at once: dx and dw run once per group (GROUP_BYTES above)
+    group = group_blocks(x, w, grads, lum, fold, dw_acc is not None and dw_acc.dtype == torch.float32)
+    gbuf = torch.empty((wrows * group, classes), dtype=x.dtype, device=dev) if grads and low else work
     block = min(CHUNK, _next_pow2(classes))
-    lum = _lumen_path(x, grads, tf32, out_dtype, logits_dtype, cublas) and scale is None and gd == out_dtype
     # the split partials of the weight gradient product, one buffer for every block (planned by
-    # linear_workspace_bytes; a buffer per block would be a temporary the plan does not see)
-    split = _dw_split_elems(x, w, grads, lum)
+    # linear_workspace_bytes; a buffer per block would be a temporary the plan does not see); the
+    # folded form (fold) needs none
+    split = 0 if fold else _dw_split_elems(x, w, grads, lum)
     dw_ws = torch.empty(split, dtype=torch.float32, device=dev) if split else None
+    fbuf = None              # fold: a later block's chunk sum before it is added to dw (_dw_fold)
     first = True
     for lo in range(0, n_rows, rows):
         hi = min(n_rows, lo + rows)
-        m = hi - lo
-        xb = x[lo:hi]
-        # logits of the block: work[m, c] = sum_k x[m, k] w[c, k] (+ b[c])
-        if not (lum and _lumen_mm(xb, w, work[:m], "nk", bias=b)):
-            _gemm(xb, w, work, m, classes, d, (xb.stride(0), 1), (w.stride(0), 1), bias=b, tf32=tf32,
-                  overflow=_ir.overflow_threshold(logits_dtype) if logits_dtype is not None else 0.0)
-        _launch(_fused_ce_fwd, (m,), (work, target[lo:hi], nll[lo:hi], int(ignore_index), classes,
-                                      work.stride(0), 1, gbuf, coef, gbuf.stride(0)),
-                dict(BLOCK_C=block, F64=acc == torch.float64, GRADS=grads, ONE=classes <= block and one_pass(),
-                     num_warps=max(1, min(8, block // 256)), enable_fp_fusion=False))
-        if grads:
+        glo = lo - (lo // rows) % group * rows       # the group's first row
+        gb = gbuf[lo - glo:] if group > 1 else gbuf
+        if fold and not first and hi - lo > SPLIT_KM and fbuf is None:
+            fbuf = torch.empty((classes, d), dtype=torch.float32, device=dev)
+        for slo in range(lo, hi, wrows):      # one pass unless fold: then wrows rows at a time
+            shi = min(hi, slo + wrows)
+            m = shi - slo
+            xb = x[slo:shi]
+            # logits of the block: work[m, c] = sum_k x[m, k] w[c, k] (+ b[c])
+            if not (lum and _lumen_mm(xb, w, work[:m], "nk", bias=b)):
+                _gemm(xb, w, work, m, classes, d, (xb.stride(0), 1), (w.stride(0), 1), bias=b, tf32=tf32,
+                      overflow=_ir.overflow_threshold(logits_dtype) if logits_dtype is not None else 0.0)
+            _launch(_fused_ce_fwd, (m,), (work, target[slo:shi], nll[slo:shi], int(ignore_index), classes,
+                                          work.stride(0), 1, gb, coef, gbuf.stride(0)),
+                    dict(BLOCK_C=block, F64=acc == torch.float64, GRADS=grads, ONE=classes <= block and one_pass(),
+                         num_warps=max(1, min(8, block // 256)), enable_fp_fusion=False))
+            if not grads:
+                continue
+            if group > 1:
+                continue
             # dx and dw (with db) each declare what they read and write (compiler/branched.py
             # declare): in a branched replay of the step the two products, which read the same block
             # gradient and write different outputs, run beside each other instead of one after the
             # other; neither fills the GPU alone (the Llama head's dx is 128 programs on an L40S)
             # dx[m, k] = sum_c g[m, c] w[c, k]
             with _declare(not lum, (gbuf, w, scale), (dx,)):
-                if not (lum and _lumen_mm(gbuf[:m], w, dx[lo:hi], "kn")):
-                    _gemm(gbuf, w, dx[lo:hi], m, d, classes, (gbuf.stride(0), 1), (1, w.stride(0)), tf32=tf32,
+                if not (lum and _lumen_mm(gbuf[:m], w, dx[slo:shi], "kn")):
+                    _gemm(gbuf, w, dx[slo:shi], m, d, classes, (gbuf.stride(0), 1), (1, w.stride(0)), tf32=tf32,
                           scale=scale, role="dx")
+            if fold:
+                _dw_fold(gbuf[:m], x, slo, shi, lo, dw_acc if first else fbuf, dw_acc, first, hi - lo)
+                continue
             # dw[c, k] += sum_m g[m, c] x[m, k]
             with _declare(not lum, (gbuf, xb, scale, ones if db is not None else None), (dw_acc, db)):
                 if not (lum and _lumen_mm(gbuf[:m].t(), xb, dw_acc, "kn", residual=None if first else dw_acc,
@@ -682,9 +1008,27 @@ def _linear_triton(x, w, b, target, reduction, ignore_index, grads, tf32, out_dt
                 if db is not None:
                     _gemm(gbuf, ones, db, classes, 1, m, (1, gbuf.stride(0)), (1, 1), acc=not first, tf32=tf32,
                           scale=scale, role="dw")
+        if fold and not first and hi - lo > SPLIT_KM:
+            dw_acc.add_(fbuf)        # the block's sum, then the residual: the combine's add.rn order
+        if group > 1 and (hi == n_rows or (lo // rows + 1) % group == 0):
+            _group_products(gbuf, x, w, dx, dw_acc, db, glo, hi, rows, scale, glo == 0, tf32,
+                            ones if db is not None else None)
         first = False
     if count is not None:
-        loss = (nll.sum() / count).to(out_dtype)     # _ir.reduce_rows with the count computed above
+        # _ir.reduce_rows with the count computed above. Declared as a part of its own when the
+        # products declare none (lce_parts_on false, the torch 2.15 default): in a branched replay
+        # the products after this step then wait for its gradients, not for its loss. A part the
+        # captured kernels do not match is refused and takes the step's other parts with it
+        # (branched._step_units), and torch's reduce kernel passes a parameter block whose stale words
+        # can fall inside a device allocation outside the declared tensors (3 of 200 S6 steps refused
+        # on an L40S), so with the products' parts on it is not declared: those parts are the larger
+        # overlap
+        total = torch.empty((), dtype=nll.dtype, device=dev)
+        mean = torch.empty((), dtype=nll.dtype, device=dev)
+        with _declare_loss((nll, count), (total, mean)):
+            torch.sum(nll, dim=0, out=total)
+            torch.div(total, count, out=mean)
+        loss = mean.to(out_dtype)
     else:
         loss = _ir.reduce_rows(nll, counted, reduction).to(out_dtype)
     if not grads:
@@ -699,11 +1043,13 @@ def _linear_triton(x, w, b, target, reduction, ignore_index, grads, tf32, out_dt
 
 def linear_cross_entropy(x, w, b, target, reduction: str, ignore_index: int, grads: bool = False,
                          tf32: bool = False, out_dtype=None, logits_dtype=None, cublas: bool = False,
-                         grad_dtype=None):
+                         grad_dtype=None, work_rows=None):
     """[loss] or, with ``grads``, [loss, dx, dw(, db)] (the gradients for a seed of 1), every result
     in ``out_dtype`` (default: the dtype of x). ``grad_dtype``: the gradients rounded from
     ``out_dtype`` to that 16 bit dtype (ir/fused_ce.py; the Triton path stores the products' float32
-    results in it, the rounding a cast of the float32 gradient makes)."""
+    results in it, the rounding a cast of the float32 gradient makes). ``work_rows``: None (the
+    block) or the rows of the logits workspace a memory budget asks for (LOW_WORK_ROWS), taken where
+    every bit stays the same (_work_rows)."""
     if reduction not in ("mean", "sum"):
         raise ValueError(f"[TS1823] linear_cross_entropy: reduction must be 'mean' or 'sum', got {reduction!r}")
     dt = out_dtype or x.dtype
@@ -717,7 +1063,7 @@ def linear_cross_entropy(x, w, b, target, reduction: str, ignore_index: int, gra
         return out
     if triton is not None and x.device.type == "cuda" and x.shape[0] > 0:
         return _linear_triton(x, w, b, target, reduction, int(ignore_index), grads, tf32, dt, logits_dtype,
-                              cublas, gd)
+                              cublas, gd, work_rows)
     acc = torch.float64 if torch.float64 in (x.dtype, dt) else torch.float32
     if grads and logits_dtype is None and len(_ir.linear_blocks(x.shape[0], w.shape[0], WORK_ELEMENTS)) == 1:
         with torch.no_grad():
@@ -771,10 +1117,10 @@ def _linear_one_block(x, w, b, target, reduction: str, ignore_index: int):
     lsm = torch.log_softmax(logits, dim=1)
     del logits
     idx = torch.where(hit, t, 0).unsqueeze(1)
-    total = zero + torch.where(hit, -lsm.gather(1, idx).squeeze(1), zero).sum()
-    g = torch.exp(lsm)
+    nll, g, gt = _stable.pick(lsm, idx)     # the reference's stable target entry and loss
     del lsm
-    g.scatter_add_(1, idx, -torch.ones_like(idx, dtype=x.dtype))
+    total = zero + torch.where(hit, nll, zero).sum()
+    g.scatter_(1, idx, gt.unsqueeze(1))
     g = g * hit.unsqueeze(1).to(x.dtype)
     dx = mm(g, w)
     dw = mm(g.transpose(0, 1), x).add_(zero)
@@ -813,10 +1159,10 @@ def _linear_one_block_all(x, w, b, t, reduction: str):
     lsm = torch.log_softmax(logits, dim=1)
     del logits
     idx = t.unsqueeze(1)
-    total = zero + (-lsm.gather(1, idx).squeeze(1)).sum()
-    g = torch.exp(lsm)
+    nll, g, gt = _stable.pick(lsm, idx)
     del lsm
-    g.scatter_add_(1, idx, -torch.ones_like(idx, dtype=x.dtype))
+    total = zero + nll.sum()
+    g.scatter_(1, idx, gt.unsqueeze(1))
     dx = mm(g, w)
     dw = mm(g.transpose(0, 1), x).add_(zero)
     db = g.sum(0).add_(zero) if b is not None else None

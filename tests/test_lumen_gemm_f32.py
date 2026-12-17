@@ -714,3 +714,32 @@ def test_mid_m_shapes_time_the_deep_k_blocks_and_they_validate(bl):
         for epi in (g32.PLAIN, g32.Epilogue(bias=True, relu=True)):
             ptx = g32.generate(c, "fma", bl, epi, "sm_89")
             gemm_validate.check32(ptx, c, "fma", bl, epi)
+
+
+def test_small_m_split_order_is_off_by_default_and_follows_the_shape_only(monkeypatch):
+    """TRUESTAR_LUMEN_SPLIT_SMALL_M: off (the default) keeps ORDER_FMA for an A stored [M, K]; on,
+    9 to 128 rows, at most SPLIT_SMALL_OUT outputs and K > SPLIT_KM take the split order, ceil(K / SPLIT_KM)
+    chunks, a function of M, N, K and the layout of A alone. The decode rows (M <= 8), larger M, more
+    outputs (the decode product 16 x 11008) and K up to one chunk never split."""
+    S = g32.SPLIT_KM
+    monkeypatch.delenv(g32.SPLIT_SMALL_SWITCH, raising=False)
+    assert g32.split_count(64, 2048, 2048, "mk") == 1 and g32.split_workspace_elems(64, 2048, 2048, "mk") == 0
+    assert g32.order_of("mk", 2048, 64, 1000) == str(g32.ORDER_FMA)
+    assert g32.split_count(64, 2048, 2048, "km") == 8                         # the weight gradient order, unchanged
+    monkeypatch.setenv(g32.SPLIT_SMALL_SWITCH, "on")
+    assert [g32.split_count(m, 1024, 2048, "mk") for m in (1, 8, 9, 64, 128, 129, 512)] == [1, 1, 8, 8, 8, 1, 1]
+    mn = ((64, 2048), (64, 2049), (16, 11008), (32, 4096))
+    assert [g32.split_count(m, n, 4096, "mk") for m, n in mn] == [16, 1, 1, 16]
+    assert [g32.split_count(64, 1000, k, "mk") for k in (S, S + 1, 1024, 4096)] == [1, 2, 4, 16]
+    assert g32.split_workspace_elems(64, 1000, 2048, "mk") == 8 * 64 * 1000
+    assert g32.order_of("mk", 2048, 64, 1000) == g32.order_of("km", 2048)
+    assert g32._tune_key(64, 2048, 2048, "nk", "mk", g32.PLAIN) != ("fma", 64, 2048, 2048, "nk", "mk", g32.PLAIN)
+    rng = np.random.default_rng(9)
+    a = rng.standard_normal((12, 2 * S + 40)).astype(np.float32)
+    b = rng.standard_normal((2 * S + 40, 5)).astype(np.float32)
+    assert np.array_equal(g32.spec(a, b).view(np.int32), g32.spec(a, b, a_layout="km").view(np.int32))
+    monkeypatch.setenv(g32.SPLIT_SMALL_SWITCH, "off")
+    assert g32.split_count(64, 2048, 2048, "mk") == 1
+    monkeypatch.setenv(g32.SPLIT_SMALL_SWITCH, "maybe")
+    with pytest.raises(Unsupported):
+        g32.split_count(64, 2048, 2048, "mk")

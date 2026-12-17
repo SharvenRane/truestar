@@ -684,7 +684,7 @@ Off by default. A fired check raises `truestar.compiler.SentinelError` (a subcla
 `sentinel_read="deferred"` the error comes from a later call (or `read_sentinels()`), names the call
 whose flags fired, and that call's results were already returned:
 
-```
+```text
 truestar TS500 nan sentinel: sqrt (%sqrt) produced NaN.
   at: model_nan.py:11 in f: a = ops.sqrt(x - 0.5)
   first offending element: index (2, 17) of %sqrt (value nan); 1 of 160 entries

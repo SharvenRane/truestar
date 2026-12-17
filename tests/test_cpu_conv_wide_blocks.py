@@ -155,6 +155,7 @@ def test_wide_blocks_survive_export_and_the_compile_cache(tmp_path, monkeypatch,
     monkeypatch.setenv("TRUESTAR_CACHE_DIR", str(tmp_path / "cache"))
     monkeypatch.delenv("TRUESTAR_COMPILE_CACHE", raising=False)
     monkeypatch.delenv("TRUESTAR_VERIFY", raising=False)
+    monkeypatch.setenv("TRUESTAR_RECHECK", "1")    # the record is rechecked in a new process (TS1355), not reused
     _acc(monkeypatch, acc)
     K.clear_memory_cache()
     CC.stats.reset()

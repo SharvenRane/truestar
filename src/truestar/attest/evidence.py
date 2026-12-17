@@ -213,13 +213,19 @@ def bitsgate_inconsistent(doc: Dict[str, Any]) -> Optional[str]:
 
 # ------------------------------------------------------------------------------------------ kernelset
 
+KERNELSET_FORMATS = (1, 2)   # kernel_diff.py manifest formats with this digest
+
+
 def is_kernelset(doc: Any) -> bool:
-    """Whether ``doc`` is a kernel manifest (``scripts/kernel_diff.py``: format 1, meta, programs, kernels, static).
+    """Whether ``doc`` is a kernel manifest (``scripts/kernel_diff.py``: format 1 or 2, meta, programs, kernels, static).
 
     Args:
         doc: a parsed JSON document.
     """
-    return (isinstance(doc, dict) and doc.get("format") == 1 and isinstance(doc.get("meta"), dict)
+    # format 2 (scripts/kernel_diff.py FORMAT since the canonical digest, e6a8db6da) has the same
+    # fields and digest; accepting only 1 refused every manifest kernel_diff writes (TS2125, found
+    # by the 0.6 doc shell checks running docs/ATTEST.md kernelset v1)
+    return (isinstance(doc, dict) and doc.get("format") in KERNELSET_FORMATS and isinstance(doc.get("meta"), dict)
             and all(isinstance(doc.get(k), dict) for k in ("programs", "kernels", "static")))
 
 

@@ -94,6 +94,7 @@ META: Dict[str, Tuple[str, bool]] = {
     "TS209": ("numerics", False),
     "TS210": ("numerics", False),
     "TS211": ("numerics", False),
+    "TS212": ("numerics", False),
     "TS221": ("input", False),
     "TS222": ("numerics", False),
     "TS223": ("numerics", False),
@@ -452,6 +453,8 @@ META: Dict[str, Tuple[str, bool]] = {
     "TS1353": ("execution", True),
     "TS1354": ("report", False),
     "TS1355": ("report", False),
+    "TS1356": ("report", False),
+    "TS1357": ("integrity", False),
     "TS1370": ("input", False),
     "TS1371": ("input", False),
     "TS1372": ("input", False),
@@ -789,4 +792,6 @@ META: Dict[str, Tuple[str, bool]] = {
     "TS2526": ("input", False),
     "TS2527": ("report", False),
     "TS2528": ("integrity", False),
+    "TS2600": ("input", False),
+    "TS2601": ("input", False),
 }

@@ -91,7 +91,10 @@ FP8_MIN_CC = (8, 9)     # Triton's float8 E4M3 type and float8 dots (Kaggle T4 s
 # tl.dot_scaled on e2m1 with NVFP4's float8 e4m3 block scales: on sm_89 Triton 3.6 aborts in its
 # TritonGPUAccelerateMatmul pass (DenseElementsAttr assertion, L40S 12-06), a compiler crash in place
 # of a result; MXFP4 (e8m0 scales) compiles and passes there. Native on sm_120.
-NVFP4_MIN_CC = (9, 0)
+# sm_90 (H100, 12-09, Triton 3.6) aborts in the same pass with the same assertion, with Truestar's
+# mma.sync rule (hopper_mma) and with TRUESTAR_HOPPER_WGMMA=1 alike: refused there too, so NVFP4 is
+# an sm_100 and newer format (block scaled MMA in the instruction set).
+NVFP4_MIN_CC = (10, 0)
 # Every float8 tl.dot here says max_num_imprecise_acc=0. Without it Triton's NVIDIA backend takes
 # 2**30 on sm_90 alone (max_num_imprecise_acc_default), and wgmma then sums the whole K loop in its
 # reduced precision float8 accumulator: the result misses the float32 accumulation error bound by
@@ -970,7 +973,7 @@ def matmul_fp4(xq: QuantAct, qw: QuantWeight, out_dtype=torch.float16,
         The ``[M, N]`` output.
 
     Raises:
-        QuantKernelError: without Triton or CUDA, TS1890 for NVFP4 below sm_90 (NVFP4_MIN_CC), for formats that
+        QuantKernelError: without Triton or CUDA, TS1890 for NVFP4 below sm_100 (NVFP4_MIN_CC), for formats that
             differ, or K not a multiple of the block.
     """
     N, K = qw.shape
@@ -1042,7 +1045,7 @@ def quantized_matmul(x: torch.Tensor, qw: QuantWeight, inject: Optional[str] = N
     elif k == "fp4":
         _check_x(x, qw.shape[1], "fp4 matmul")
         if qw.fmt.kind == "nvfp4":     # before the activation quantizer, whose E4M3 block scales
-            _need_cc(x, "nvfp4 matmul", NVFP4_MIN_CC)      # Triton cannot compile below sm_89
+            _need_cc(x, "nvfp4 matmul", NVFP4_MIN_CC)      # Triton cannot compile it on sm_89 or sm_90
         act = quant_act_fp4(x, qw.fmt.spec)
         y = matmul_fp4(act, qw, x.dtype, inject)
     else:  # pragma: no cover

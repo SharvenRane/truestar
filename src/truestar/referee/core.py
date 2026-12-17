@@ -42,12 +42,15 @@ class Op:
         kernel: the Truestar kernel IR (a fused kernel from ``truestar.kernel.graph.Graph.fuse``).
         reads: the names of the values passed to the kernel's inputs, in order.
         writes: the name of the value its first output is stored as.
+        exact: None for a kernel in the same bits set; {"kind": "matmul", "tf32": bool} for a matrix
+            product that runs as exact tensor core blocks on a GPU and as their NumPy twin on a CPU.
     """
 
     name: str
     kernel: Any
     reads: Tuple[str, ...]
     writes: str
+    exact: Optional[Dict[str, Any]] = None
 
 
 @dataclass
@@ -91,7 +94,9 @@ _COMPILED: Dict[Tuple[int, str], Tuple[Any, Callable]] = {}
 def run_op(op: Op, args: Sequence[torch.Tensor], device: str) -> torch.Tensor:
     """Run one op in same bits mode on ``device`` ("cpu" or "cuda[:i]").
 
-    The compiled kernel is cached per kernel and backend.
+    The compiled kernel is cached per kernel and backend. An op with ``exact`` set (a matrix product)
+    runs as exact tensor core blocks on a GPU (``portable_tensor_cores``, sm_80 and newer, else
+    PortableTensorCoreError TS1331) and as ``kernel.tcexact.emulate_matmul`` on a CPU: the same bits.
 
     Args:
         op: the op.
@@ -103,17 +108,53 @@ def run_op(op: Op, args: Sequence[torch.Tensor], device: str) -> torch.Tensor:
     """
     from ..kernel import compile as kcompile
     backend = "cpu" if device.startswith("cpu") else "cuda"
+    if op.exact is not None and backend == "cpu":
+        return canonical_nan(_matmul_twin(op, args))
     key = (id(op.kernel), backend)
     hit = _COMPILED.get(key)
     if hit is None or hit[0] is not op.kernel:  # the cache holds the kernel: an id is never reused stale
-        hit = (op.kernel, kcompile(op.kernel, backend, tune=False, **SAME_BITS))
+        mode = (dict(deterministic=True, portable_tensor_cores=True, allow_tf32=bool(op.exact["tf32"]))
+                if op.exact is not None else SAME_BITS)
+        hit = (op.kernel, kcompile(op.kernel, backend, tune=False, **mode))
         _COMPILED[key] = hit
     fn = hit[1]
     names = [b.name for b in op.kernel.inputs]
     y = fn(**{n: a.to(device) for n, a in zip(names, args)})
     if isinstance(y, dict):
         y = y[op.kernel.outputs[0].name]
-    return y
+    return canonical_nan(y) if op.exact is not None else y
+
+
+_CANON_NAN = {torch.float32: 0x7FC00000, torch.float16: 0x7E00, torch.bfloat16: 0x7FC0}
+
+
+def canonical_nan(y: torch.Tensor) -> torch.Tensor:
+    """y with every NaN set to its format's canonical quiet NaN (0x7FC00000, 0x7E00, 0x7FC0), as every
+    Truestar elementwise kernel writes NaN (docs/ROUND_ONCE.md). An exact product's NaN bits differ
+    otherwise: measured on an L4, the GPU block kernel writes 0x7FFF and the NumPy twin 0x7E00
+    (float16) or 0xFFFF (bfloat16) for the same NaN elements.
+
+    Args:
+        y: a float32, float16 or bfloat16 tensor.
+    """
+    nan = torch.isnan(y)
+    if not bool(nan.any()):
+        return y
+    itype = torch.int32 if y.dtype == torch.float32 else torch.int16
+    bits = torch.tensor(_CANON_NAN[y.dtype], dtype=torch.int64).to(itype)
+    return torch.where(nan, bits.to(y.device), y.view(itype)).view(y.dtype)
+
+
+def _matmul_twin(op: Op, args: Sequence[torch.Tensor]) -> torch.Tensor:
+    """The CPU side of an exact matrix product: the NumPy twin of the GPU blocks, rounded once to the
+    operand dtype."""
+    from ..kernel import tcexact
+
+    if op.exact.get("kind") != "matmul":
+        raise ValueError(f"[TS2601] op {op.name}: unknown exact kind {op.exact.get('kind')!r}")
+    a, b = (t.detach().cpu() for t in args)
+    y = tcexact.emulate_matmul(a.float().numpy(), b.float().numpy(), tcexact.PORTABLE_BK, bool(op.exact["tf32"]))
+    return torch.from_numpy(y).to(a.dtype)
 
 
 # domain separated hashes: a leaf, an inner Merkle node and a chain step can never collide

@@ -25,6 +25,7 @@ See docs/AUTODIFF.md and ``grad_rules.py``.
 
 from __future__ import annotations
 
+import os
 from typing import Any, Callable, Dict, List, Optional, Sequence, Set, Union
 
 import torch
@@ -271,6 +272,9 @@ def grad(program: Program, wrt: Sequence[Union[str, Value]], of: Optional[Sequen
         if n.op in CF_FORWARD and _on_path(n, active, needed):
             e.context = f"forward of {n.op} {_where(n)}"
             CF_FORWARD[n.op](e, n, active)  # control flow, autodiff_cf.py
+        elif id(n.output) in active and id(n.output) in needed and _attention_grad.grouped(n):
+            e.context = f"grouped attention {_where(n)}"   # k, v expanded: kept whole, attention_grad
+            _attention_grad.expand_grouped(e, n)
         elif (n.op in LOWERINGS and n.op not in KEEP_WHOLE and id(n.output) in active and id(n.output) in needed
               and not _attention_grad.eligible(n)   # plain self attention: kept whole, attention_grad
               and not REVERSE_KEEPS_WHOLE.get(n.op, lambda _n: False)(n)):   # its grad rule does it
@@ -344,6 +348,9 @@ def grad(program: Program, wrt: Sequence[Union[str, Value]], of: Optional[Sequen
         g = total(n.output)
         if g is None:
             continue  # nothing downstream of this value reaches a differentiated output
+        low = _pw_grad16(n, g)
+        if low is not None:
+            g = e.op("cast", g, dtype=low)
         try:
             thunks = GRAD_RULES[n.op](e, n, g)
             if len(thunks) != len(n.inputs):
@@ -369,6 +376,31 @@ def grad(program: Program, wrt: Sequence[Union[str, Value]], of: Optional[Sequen
                   list(program.outputs) + grads, dict(program.symbols))
     out.verify()
     return out
+
+
+# Pointwise ops whose float32 cotangent TRUESTAR_PW_GRAD16=1 rounds to the 16 bit dtype of an operand.
+PW_GRAD16_OPS = frozenset({"mul", "add", "sub", "neg", "cat", "silu", "gelu", "relu", "sigmoid", "tanh"})
+
+
+def pw_grad16_on() -> bool:
+    """TRUESTAR_PW_GRAD16=1 (default 0): the 16 bit pointwise backward policy (PLAN_06 M9 fix b, an
+    owner decision because it changes bits and the verified numbers)."""
+    return os.environ.get("TRUESTAR_PW_GRAD16", "0").strip().lower() in ("1", "on", "true", "yes")
+
+
+def _pw_grad16(n, g):
+    """The 16 bit dtype the cotangent ``g`` of a pointwise node is rounded to before its rule runs, or
+    None. Only with TRUESTAR_PW_GRAD16=1: a float32 cotangent of a pointwise op (PW_GRAD16_OPS) that
+    reads a float16 or bfloat16 operand of the output's rank (a mixed precision step's rotary
+    embedding, a 16 bit product times a float32 table) is held in that dtype, so the backward's
+    pointwise kernels move 16 bit gradients, as a step whose forward ran those ops in 16 bit would.
+    Off (the default), every cotangent keeps the dtype of its value (add_cotangent)."""
+    if n.op not in PW_GRAD16_OPS or g.type.dtype != torch.float32 or not pw_grad16_on():
+        return None
+    for x in n.inputs:
+        if x is not None and x.type.dtype in (torch.bfloat16, torch.float16) and x.type.rank == g.type.rank:
+            return x.type.dtype
+    return None
 
 
 from . import linattn_ops as _linattn_ops  # noqa: E402  (linear_attention_state: two results)

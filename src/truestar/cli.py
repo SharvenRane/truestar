@@ -756,6 +756,10 @@ def _dispatch(a) -> int:
         from .evalcert import run as evalcert_run
 
         return evalcert_run(a)
+    if a.cmd == "referee":
+        from .referee.command import run as referee_run
+
+        return referee_run(a)
     if a.cmd == "attest":
         from .attest.cli import run as attest_run
 

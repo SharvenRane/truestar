@@ -99,6 +99,16 @@ def test_an_autotune_winner_is_kept_only_for_the_current_candidates(monkeypatch,
     assert g32._autotune_load(p) is None
 
 
+@pytest.mark.parametrize("lst", ["AUTO", "AUTO_MID", "AUTO_SMALL"])
+def test_a_winner_of_every_timed_list_is_read_back(tmp_path, lst):
+    """autotune times AUTO_MID for 9 to 128 rows (auto_list); its winner was not read back, so every
+    warm process timed those GEMMs again (the A1 mlp, M = 64, 2026-12-10)."""
+    p = tmp_path / "w.json"
+    for c in getattr(g32, lst):
+        g32._autotune_store(p, c)
+        assert g32._autotune_load(p) == c, c
+
+
 _CHILD = r"""
 import hashlib, json, sys, torch
 from truestar.lumen import gemm, gemm_f32 as g32

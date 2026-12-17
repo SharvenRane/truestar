@@ -3048,7 +3048,18 @@ def _gqa_grouped(c, q: Value, k: Value, v: Value, mask: Optional[Value], n: int,
     if mask is not None and mask.type.rank >= 3:
         md = mask.type.rank - 3
         hm = mask.type.shape[md]
-        m5 = split(mask, md, [1, 1] if dims_equal(hm, 1) else [hk, n])
+        parts = [1, 1] if dims_equal(hm, 1) else [hk, n]
+        # one split per mask: every layer of a decode step reads the same mask, and a split per layer
+        # gave each layer its own bool view and so its own cast to the float form kernels load (eight
+        # launches of a [1, 1, 1, 2048] cast per gptfast step, about 30 us)
+        memo = c.__dict__.setdefault("_gqa_mask_splits", {})
+        key = (id(mask), md, tuple(str(p) for p in parts))
+        hit = memo.get(key)
+        if hit is not None and hit[0] is mask:
+            m5 = hit[1]
+        else:
+            m5 = split(mask, md, parts)
+            memo[key] = (mask, m5)
     out = c.emit("attention", [q5, k5, v5, m5], scale=a["scale"], is_causal=bool(a["is_causal"]),
                  **_torch_masked_rows(m5))
     s = list(out.type.shape)

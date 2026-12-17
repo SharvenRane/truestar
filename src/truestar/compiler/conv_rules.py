@@ -188,6 +188,33 @@ def act_channels_last(L, x, xshape) -> bool:
     return True
 
 
+def cot_channels_last(L, g, gshape) -> bool:
+    """True when the cotangent ``g`` of a convolution's output, read by the native input and weight
+    gradients (compiler/conv_bwd.py), is to be stored channels last, as act_channels_last stores an
+    activation: a 16 bit value of fixed channels and image sizes, computed by a kernel, on CUDA.
+    Both gradients take a channels last cotangent (the weight gradient's class layout and most
+    input gradient tiles, conv_bwd.dgrad_rule), and each made its own copy of it, one launch and
+    one pass over the cotangent each; stored that way by the kernel that computes it, neither
+    copies. Both read their operands through strides in a fixed order of their sums, so the bits
+    do not depend on the layout; runtime.cl_conflicts lowers the program again with the plain
+    layout when another kind of step reads the value (tests/test_cot_channels_last.py).
+    TRUESTAR_FUSE_SKIP=cotcl keeps every cotangent in the plain order."""
+    if L.opts.device != "cuda" or L._skip("cotcl"):
+        return False
+    if g.leaf or g.fn is None or g.kind != "f" or g.contract or g.heavy or len(gshape) != 4:
+        return False
+    if not _fixed_image(gshape) or gshape[1] < 16 or gshape[1] % 8:
+        return False
+    if (g.fdtype or L.opts.dtype) not in ("bfloat16", "float16"):
+        return False
+    if g.value is None or g.value.name in L.cl_refused:
+        return False
+    if not g.cl_store:
+        g.cl_store = True
+        L.marks.append((len(L.lvs), g, "cl_store", False))
+    return True
+
+
 SMALL_IMAGE = 16 * 16     # pixels per channel at or below which a GEMM operand image is read channels last
 
 

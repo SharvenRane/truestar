@@ -46,6 +46,7 @@ ALLOWED = {
     ("compiler/attention_bwd.py", "_kd2"): "attn03b: float16 halves",
     ("compiler/attention_bwd.py", "_kdot"): "attn03b: float16 halves",
     ("compiler/attention_bwd.py", "_mml"): "attn03b: float16 halves",
+    ("compiler/attention_bwd.py", "_rowsum_into"): "exact delta: bfloat16 parts of the float32 tile",
     ("kernel/triton_backend.py", "_ts_x3"): "x3 split source (X3_SOURCE): float16 halves",
     ("kernel/triton_backend.py", "_ts_x3u"): "x3 split source: float16 halves",
     ("kernel/triton_backend.py", "_ts_kd2"): "x3 split source: float16 halves",

@@ -359,6 +359,99 @@ def _triton_arg():
     return ts_arg_extreme
 
 
+def _triton_arg_split():
+    """The two kernels of a split arg extreme (ARG_SPLIT_CHUNK): ts_arg_part reduces one chunk of a
+    row per program to (value, first index, first NaN index); ts_arg_merge folds a row's chunk
+    results in chunk order 0, 1, 2, ... by the rule ts_arg_extreme applies block by block (a larger
+    value wins, an equal value keeps the earlier index, the first NaN beats every value). The
+    result is an index, exact: the same as the one program walk for every input."""
+    if "as" in _K:
+        return _K["as"]
+    import triton
+    import triton.language as tl
+
+    @triton.jit
+    def ts_arg_part(px, pv, pi, pn, pm, total, N, CH, NCH,
+                    LARGEST: tl.constexpr, F64: tl.constexpr, BO: tl.constexpr, BN: tl.constexpr):
+        S1 = tl.load(pm + 1)
+        S2 = tl.load(pm + 2)
+        S3 = tl.load(pm + 3)
+        S4 = tl.load(pm + 4)
+        X0 = tl.load(pm + 5)
+        X1 = tl.load(pm + 6)
+        X2 = tl.load(pm + 7)
+        X3 = tl.load(pm + 8)
+        X4 = tl.load(pm + 9)
+        XN = tl.load(pm + 10)
+        o = (tl.program_id(0) * BO + tl.arange(0, BO)).to(tl.int64)
+        ch = tl.program_id(1).to(tl.int64)
+        om = o < total
+        t = o
+        c4 = t % S4
+        t = t // S4
+        c3 = t % S3
+        t = t // S3
+        c2 = t % S2
+        t = t // S2
+        c1 = t % S1
+        c0 = t // S1
+        base = c0 * X0 + c1 * X1 + c2 * X2 + c3 * X3 + c4 * X4
+        BIG = N
+        lo = ch * CH
+        hi = tl.minimum(lo + CH, N)
+        best_nan = tl.full((BO,), BIG, tl.int64)
+        best_idx = tl.full((BO,), BIG, tl.int64)
+        if F64:
+            best_val = tl.full((BO,), float("-inf"), tl.float64)
+        else:
+            best_val = tl.full((BO,), float("-inf"), tl.float32)
+        for n0 in range(lo, hi, BN):
+            n = n0 + tl.arange(0, BN).to(tl.int64)
+            m = om[:, None] & (n < hi)[None, :]
+            x = tl.load(px + base[:, None] + n[None, :] * XN, mask=m, other=0.0)
+            if F64:
+                x = x.to(tl.float64)
+            else:
+                x = x.to(tl.float32)
+            if not LARGEST:
+                x = -x
+            isnan = (x != x) & m
+            nn = n[None, :] + tl.zeros((BO, BN), tl.int64)
+            best_nan = tl.minimum(best_nan, tl.min(tl.where(isnan, nn, BIG), axis=1))
+            v = tl.where(isnan | (~m), float("-inf"), x)
+            cm = tl.max(v, axis=1)
+            first = tl.min(tl.where((v == cm[:, None]) & m & (~isnan), nn, BIG), axis=1)
+            take = (cm > best_val) | ((best_idx == BIG) & (first < BIG))
+            best_val = tl.where(take, cm, best_val)
+            best_idx = tl.where(take, first, best_idx)
+        w = o * NCH + ch
+        tl.store(pv + w, best_val.to(tl.float64), mask=om)
+        tl.store(pi + w, best_idx, mask=om)
+        tl.store(pn + w, best_nan, mask=om)
+
+    @triton.jit
+    def ts_arg_merge(pv, pi, pn, po, total, N, NCH, BO: tl.constexpr):
+        o = (tl.program_id(0) * BO + tl.arange(0, BO)).to(tl.int64)
+        om = o < total
+        BIG = N
+        best_nan = tl.full((BO,), BIG, tl.int64)
+        best_idx = tl.full((BO,), BIG, tl.int64)
+        best_val = tl.full((BO,), float("-inf"), tl.float64)
+        for c in range(0, NCH):
+            w = o * NCH + c
+            v = tl.load(pv + w, mask=om, other=float("-inf"))
+            i = tl.load(pi + w, mask=om, other=BIG)
+            best_nan = tl.minimum(best_nan, tl.load(pn + w, mask=om, other=BIG))
+            take = (v > best_val) | ((best_idx == BIG) & (i < BIG))
+            best_val = tl.where(take, v, best_val)
+            best_idx = tl.where(take, i, best_idx)
+        res = tl.where(best_nan < BIG, best_nan, best_idx)
+        tl.store(po + o, res, mask=om)
+
+    _K["as"] = _indexed(ts_arg_part, ts_arg_merge)
+    return _K["as"]
+
+
 def _triton_scatter():
     if "s" in _K:
         return _K["s"]
@@ -823,6 +916,16 @@ def _meta(vals, device):
     return t
 
 
+# A CUDA argmax / argmin over few long rows (a decode step's vocabulary: 1 to 64 rows of 32000) ran one
+# program per row walking the whole row, 8 programs on 142 SMs at batch 8 (28.5 us on an L40S at 1500
+# MHz, 2026-12-09). Up to ARG_SPLIT_ROWS rows of at least 2 * ARG_SPLIT_CHUNK elements each split
+# into chunks of ARG_SPLIT_CHUNK, one program per chunk, and merge the chunk results in order. The result is an index,
+# so the split changes no bit. 0 restores the one program walk (to time against).
+ARG_SPLIT_CHUNK = 2048
+ARG_SPLIT_BN = 1024
+ARG_SPLIT_ROWS = 128
+
+
 def _arg_triton(x, out, largest, dim) -> None:
     import triton
     rank = x.dim()
@@ -843,6 +946,20 @@ def _arg_triton(x, out, largest, dim) -> None:
     pm = _meta(S + X + [XN], x.device)
     if pm is None:
         raise _NoKernel("a new shape while a CUDA graph is captured")
+    if ARG_SPLIT_CHUNK and N >= 2 * ARG_SPLIT_CHUNK and total <= ARG_SPLIT_ROWS:
+        # few long rows (the vocabulary of a decode step): each row's chunks in programs of their own,
+        # then one merge in chunk order (_triton_arg_split); the same index as the one program walk
+        part, merge = _triton_arg_split()
+        nch = triton.cdiv(N, ARG_SPLIT_CHUNK)
+        BO = 1
+        ws = torch.empty((3, total * nch), dtype=torch.int64, device=x.device)
+        wv = ws[0].view(torch.float64)
+        part[(total, nch)](x, wv, ws[1], ws[2], pm, total, N, ARG_SPLIT_CHUNK, nch, LARGEST=bool(largest),
+                           F64=x.dtype == torch.float64, BO=BO, BN=ARG_SPLIT_BN, num_warps=4,
+                           enable_fp_fusion=False)
+        merge[(triton.cdiv(total, 32),)](wv, ws[1], ws[2], out, total, N, nch, BO=32, num_warps=1,
+                                         enable_fp_fusion=False)
+        return
     # few long rows (a vocabulary): one program per row with wide chunks; many short rows: a block
     BN = min(_np2(N), 4096 if total < 2048 else 512)
     BO = max(1, min(256, 4096 // BN))
@@ -1040,6 +1157,73 @@ class _NoKernel(Exception):
 _PLANS = {}
 
 
+# index_select of a contiguous tensor by a flat index (a decode step's rotary table rows, its causal
+# mask row, its embedding rows) runs a plain row copy: out[a, j, :] = x[a, idx[j], :] over x viewed as
+# [A, N, C]. The general kernel above unravels five row dims per element and read 21 us for one row of
+# a [2048, 64] table, 7 us for one causal mask row (L40S, 1500 MHz, graphed, 2026-12-10); this one
+# reads 2 to 3. Same bounds rule (negative indices wrap, out of range sets the flag and reads a clamped
+# row), and a copy changes no bit. False always takes the general kernel (to time against).
+TAKE_ROWS = True
+
+
+def _triton_take_rows():
+    if "t" in _K:
+        return _K["t"]
+    import triton
+    import triton.language as tl
+
+    @triton.jit
+    def ts_take_rows(px, po, pi, pflag, R, NI, N, C, BR: tl.constexpr, BC: tl.constexpr):
+        r = (tl.program_id(0) * BR + tl.arange(0, BR)).to(tl.int64)
+        c = (tl.program_id(1) * BC + tl.arange(0, BC)).to(tl.int64)
+        rm = r < R
+        a = r // NI
+        i = tl.load(pi + (r - a * NI), mask=rm, other=0).to(tl.int64)
+        bad = rm & ((i < -N) | (i >= N))
+        i = tl.where(i < 0, i + N, i)
+        i = tl.minimum(tl.maximum(i, 0), N - 1)
+        msk = rm[:, None] & (c < C)[None, :]
+        v = tl.load(px + ((a * N + i) * C)[:, None] + c[None, :], mask=msk, other=0)
+        tl.store(po + r[:, None] * C + c[None, :], v, mask=msk)
+        nb = tl.sum(bad.to(tl.int32), axis=0)
+        tl.store(pflag, (nb > 0).to(tl.int8), mask=nb > 0)
+
+    _K["t"] = _indexed(ts_take_rows)[0]
+    return ts_take_rows
+
+
+def _take_rows(op, attrs, x, ts, p) -> Optional[Tuple[int, int, int, torch.Tensor]]:
+    """(A, N, C, flat index) of a read the row copy runs, or None: index_select of a contiguous input
+    by a contiguous index, or ``x[i]`` (an embedding) with one contiguous index tensor on dim 0."""
+    if not TAKE_ROWS or len(ts) != 1 or not x.is_contiguous() or not ts[0].is_contiguous():
+        return None
+    if op == "index_select":
+        d = attrs["dim"] % x.dim()
+    elif op == "index" and p.pos == (0,):
+        d = 0
+    else:
+        return None
+    A, C = 1, 1
+    for s in x.shape[:d]:
+        A *= s
+    for s in x.shape[d + 1:]:
+        C *= s
+    return A, x.shape[d], C, ts[0].reshape(-1)
+
+
+def _take_rows_triton(arc, x, out, flag) -> None:
+    import triton
+    A, N, C, i = arc
+    NI = i.numel()
+    R = A * NI
+    BC = min(_np2(C), 1024)
+    BR = max(1, min(_np2(R), 4096 // BC))
+    e = BR * BC
+    _triton_take_rows()[(triton.cdiv(R, BR), triton.cdiv(C, BC))](
+        _bits(x), _bits(out), i, flag, R, NI, N, C, BR=BR, BC=BC,
+        num_warps=1 if e <= 512 else (2 if e <= 2048 else 4), enable_fp_fusion=False)
+
+
 def gather(op: str, attrs, args, backend: str):
     """(result, flag, index read first) of one read by Truestar's kernel, or None when the torch step
     must run it (the caller then does). ``flag`` is a 1 element int8 tensor, nonzero when an index
@@ -1060,7 +1244,10 @@ def gather(op: str, attrs, args, backend: str):
     if out.numel() == 0:
         return out, flag, ts[0]
     try:
-        if backend == "triton":
+        arc = _take_rows(op, attrs, x, ts, p) if backend == "triton" else None
+        if arc is not None:
+            _take_rows_triton(arc, x, out, flag)
+        elif backend == "triton":
             _gather_triton(p, x, ts, out, flag)
         else:
             _gather_numba(p, x, ts, out, flag)

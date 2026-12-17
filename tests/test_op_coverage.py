@@ -404,7 +404,15 @@ def test_erfinv_of_a_constant_is_folded_exactly():
         return v * torch.special.erfinv(2.0 * p - 1.0).sum()
     x = torch.randn(3, dtype=F64)
     prog, m = _imp(f, x)
-    assert torch.equal(ir.run(prog, x)[0], m(x))
+    # the fold is Truestar's own erfinv (importer_current.erfinv64, the same double on every machine);
+    # torch's float64 erfinv is the platform libm value (it differed in the last bits between x86_64 and
+    # arm64, over a relative 1e-15 after this sum on a Graviton3), so the program is held bitwise to the
+    # same expression with the folded values; erfinv64 itself is held to mpmath in test_erfinv64
+    from truestar.ir.importer_current import erfinv64
+    q = 2.0 * torch.tensor([0.95, 0.5, 0.01, 0.0005], dtype=F64) - 1.0
+    folded = torch.tensor([erfinv64(v) for v in q.tolist()], dtype=F64)
+    got = ir.run(prog, x)[0]
+    assert torch.equal(got, x * folded.sum())
     assert "erfinv" not in " ".join(n.op for n in prog.nodes)   # folded: a constant, no IR op
 
 

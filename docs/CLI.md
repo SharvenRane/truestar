@@ -7,7 +7,7 @@ listed in [index.md](index.md#commands); the Python API is in the
 [API reference](api/index.md). Exit codes: 0 clean, 1 a finding, 2 a usage error
 ([AGENT_INTERFACE.md](AGENT_INTERFACE.md)).
 
-72 commands, 478 arguments.
+77 commands, 499 arguments.
 
 | command | what it does |
 |---|---|
@@ -70,6 +70,11 @@ listed in [index.md](index.md#commands); the Python API is in the
 | [`truestar evalcert`](#truestar-evalcert) | bit exact evaluation certificates: a score that does not depend on the backend, batch size or GPU |
 | [`truestar evalcert run`](#truestar-evalcert-run) | evaluate and write a certificate |
 | [`truestar evalcert check`](#truestar-evalcert-check) | rerun here and compare with a certificate |
+| [`truestar referee`](#truestar-referee) | request log and standalone verify: replay a logged request on a CPU or another GPU and name the first op whose bits differ |
+| [`truestar referee record`](#truestar-referee-record) | run a program spec on inputs and append the request to a log |
+| [`truestar referee verify`](#truestar-referee-verify) | replay logged requests here and report agreement or the first divergent op |
+| [`truestar referee cost`](#truestar-referee-cost) | measure the cost table of record and verify on this machine |
+| [`truestar referee demo`](#truestar-referee-demo) | write a small request log of the demo program to try verify on |
 | [`truestar attest`](#truestar-attest) | sign Truestar evidence as an in-toto statement in a DSSE envelope, verify one, or pick the training steps a challenge replays |
 | [`truestar attest keygen`](#truestar-attest-keygen) | write a new Ed25519 key: KEY, KEY.pub (hex) and KEY.pub.pem |
 | [`truestar attest wrap`](#truestar-attest-wrap) | sign Truestar evidence: a changepack manifest, evalcert certificate, challenge report, bench result, bit certificate, bits record, kernel manifest, selftest record or qualification kit |
@@ -1154,6 +1159,84 @@ usage: truestar evalcert check [-h] [--device DEVICE] [--batch-sizes BATCH_SIZES
 | `--batch-sizes` | BATCH_SIZES |  |  | rerun at these batch sizes |
 | `--json` | JSON_PATH |  |  | also write the agent JSON here |
 | `--format` | FORMAT | text, agent | `text` | text: a report for people; agent: one JSON document on stdout (docs/AGENT_INTERFACE.md) |
+
+## truestar referee
+
+request log and standalone verify: replay a logged request on a CPU or another GPU and name the first op whose bits differ
+
+```text
+usage: truestar referee [-h] {record,verify,cost,demo} ...
+```
+
+Subcommands: [`truestar referee record`](#truestar-referee-record), [`truestar referee verify`](#truestar-referee-verify), [`truestar referee cost`](#truestar-referee-cost), [`truestar referee demo`](#truestar-referee-demo).
+
+## truestar referee record
+
+run a program spec on inputs and append the request to a log
+
+```text
+usage: truestar referee record [-h] [--tf32] --log LOG [--device DEVICE] [--id REQUEST_ID] spec
+                               inputs
+```
+
+| argument | takes | choices | default | help |
+|---|---|---|---|---|
+| `spec` | positional |  |  | program spec JSON (truestar.referee.program version 1 or 2), or a .tstar artifact whose IR program is logged node by node |
+| `inputs` | positional |  |  | .npz file with one array per program input (float32 or float16), named as the spec or the IR program names them |
+| `--tf32` | flag |  |  | .tstar only: let float32 products round their operands to TF32 (refused without it) |
+| `--log` | LOG |  |  | the request log (.jsonl), created when missing |
+| `--device` | DEVICE |  | `cpu` | cpu or cuda[:i] (default cpu) |
+| `--id` | REQUEST_ID |  |  | the request id (default r plus a count) |
+
+## truestar referee verify
+
+replay logged requests here and report agreement or the first divergent op
+
+```text
+usage: truestar referee verify [-h] [--device DEVICE] [--request REQUEST] [--json JSON_PATH]
+                               [--format {text,agent}] log
+```
+
+| argument | takes | choices | default | help |
+|---|---|---|---|---|
+| `log` | positional |  |  | the request log (.jsonl) |
+| `--device` | DEVICE |  | `cpu` | where to replay: cpu (default) or cuda[:i] |
+| `--request` | REQUEST |  |  | verify only this request id (repeatable) |
+| `--json` | JSON_PATH |  |  | also write the agent JSON here |
+| `--format` | FORMAT | text, agent | `text` | text: a report for people; agent: one JSON document on stdout (docs/AGENT_INTERFACE.md) |
+
+## truestar referee cost
+
+measure the cost table of record and verify on this machine
+
+```text
+usage: truestar referee cost [-h] [--quick] [--repeats REPEATS] [--no-memory] [--json JSON_PATH]
+                             [--device DEVICE] [--verify-device VERIFY_DEVICE]
+```
+
+| argument | takes | choices | default | help |
+|---|---|---|---|---|
+| `--quick` | flag |  |  | one small cell, one repeat |
+| `--repeats` | REPEATS |  | `3` | timed repeats per measurement (median reported) |
+| `--no-memory` | flag |  |  | skip the peak memory probes |
+| `--json` | JSON_PATH |  |  | also write the table as JSON here |
+| `--device` | DEVICE |  | `cpu` | where each request is recorded: cpu (default) or cuda[:i] |
+| `--verify-device` | VERIFY_DEVICE |  |  | where each verify replays, default the --device |
+
+## truestar referee demo
+
+write a small request log of the demo program to try verify on
+
+```text
+usage: truestar referee demo [-h] [--device DEVICE] [--requests REQUESTS] [--tamper K] log
+```
+
+| argument | takes | choices | default | help |
+|---|---|---|---|---|
+| `log` | positional |  |  | the request log to write (.jsonl) |
+| `--device` | DEVICE |  | `cpu` | where the requests are recorded: cpu (default) or cuda[:i] |
+| `--requests` | REQUESTS |  | `2` | how many requests (default 2) |
+| `--tamper` | K |  |  | change one ulp of one element of op 2 in request K, as a faulty worker would |
 
 ## truestar attest
 

@@ -120,6 +120,11 @@ CODES: Dict[str, tuple] = {
               "`truestar kernel`: on the exact integers family the reference in the task's dtype returns the "
               "float64 result to the bit at every element, and the candidate does not: a fault below the "
               "derived tolerance (a constant written with too few digits, a needless rounding)."),
+    "TS212": (WARNING, "kernel_osum_cancels",
+              "A kernel's order free sum (osum) cancels below its grid: its first call error is over the fixed "
+              "relative tolerance and within the osum's proven bound, so the result is returned within that bound "
+              "(docs/SEMANTICS.md SEM-OSUM-1 and SEM-OSUM-3). Raised once per kernel with the row, the error, the "
+              "bound and the condition number."),
     "TS221": (ERROR, "certificate_step_invalid",
               "`truestar certs check`: an error certificate's proof does not check: a step claims a smaller "
               "bound than its rule gives, a side condition of the rule fails, or a step uses a fact that is "
@@ -238,7 +243,8 @@ CODES: Dict[str, tuple] = {
               "passed accept_ill_conditioned=True and an independent float32 evaluation of the same "
               "program is as far off float64 (within 4x); each output is named with its numbers."),
     "TS783": (WARNING, "near_tie_decisions_replayed",
-              "A verified float32 call took decisions (comparisons, argmax, max pool winners, top k routes) the other "
+              "A verified float32 call took decisions (comparisons, argmax, max pool winners, top k routes, stored "
+              "roundings to bfloat16 or float16) the other "
               "way than float64 on operands within float32 noise of each other; it was judged against "
               "the float64 reference taking those decisions. Each is named with its numbers in "
               "CompiledProgram.near_ties."),
@@ -1143,7 +1149,8 @@ CODES: Dict[str, tuple] = {
     "TS1350": (INFO, "compile_cache_hit",
                "A first call was accepted from a compile cache record that a verified call of this same "
                "process wrote or rechecked: the same kernel binaries ran and the outputs are bitwise equal to "
-               "the recorded ones. A record from another process is never accepted this way (TS1355)."),
+               "the recorded ones. A record from another process is accepted only through its check receipt "
+               "(TS1356)."),
     "TS1351": (WARNING, "compile_cache_entry_unreadable",
                "A compile cache entry failed to parse, has another format version or a wrong digest; it was "
                "ignored, deleted and is rebuilt."),
@@ -1157,9 +1164,18 @@ CODES: Dict[str, tuple] = {
                "A compile cache record existed for these inputs but the unchecked call launched other kernel "
                "binaries or returned other bits; the call was verified in full instead."),
     "TS1355": (INFO, "compile_cache_rechecked",
-               "A compile cache record from another process existed for this first call; the call was "
-               "verified against float64 again (a record never stands for a new process) and the record "
+               "A compile cache record from another process existed for this first call and "
+               "TRUESTAR_RECHECK=1 was set; the call was verified against float64 again and the record "
                "agreed with it: the same kernel binaries and the same output bits."),
+    "TS1356": (INFO, "check_receipt_reused",
+               "The float64 check of the first ever call with this exact key (program digest, kernel "
+               "binary digests, GPU model, driver, stack) stands for this first call: its sealed receipt "
+               "held, and this run launched the same kernel binaries and gave the recorded output bits. "
+               "The result records the reuse with the receipt's key and date."),
+    "TS1357": (WARNING, "check_receipt_refused",
+               "A check receipt was found for this first call but its seal does not hold (edited, made on "
+               "another machine, or the receipt key cannot be read); it was not reused, the call was checked "
+               "against float64 again and a new receipt written."),
 
     "TS705": (ERROR, "spec_rows_variant",
               "The target's logits for a row depend on how many query rows the call has: speculative "
@@ -1966,8 +1982,10 @@ CODES: Dict[str, tuple] = {
     # folded contraction tiles (kernel/compiler.py), TS1790 to TS1799
     "TS1790": (WARNING, "folded_tile_refused",
                "A folded contraction's tuned or cached tile gave other bits than FOLDED_TILE on this GPU, driver and "
-               "Truestar (checked on seeded operands of the call's shapes before first use in every process), so the launch keeps "
-               "FOLDED_TILE: slower, the reference bits. TRUESTAR_FOLDED_TUNE=0 skips the tuning."),
+               "Truestar (checked on seeded operands of the call's shapes before first use in every process), so the "
+               "launch keeps FOLDED_TILE: slower, the reference bits. After a refused tuning pick the timed tiles that "
+               "beat the default, those on its K walk first (up to FOLDED_NEXT_TRIES), are checked the same way, and "
+               "the first that gives its bits runs without this warning. TRUESTAR_FOLDED_TUNE=0 skips the tuning."),
 
     # safe loading (docs/SAFE_LOADING.md), TS1980 to TS1989
     "TS1980": (ERROR, "pickle_refused",
@@ -2389,6 +2407,11 @@ CODES: Dict[str, tuple] = {
                "truestar vouch passed: a native function compiled and matched its shipped bits, a small model compiled and matched float64 within its bound on a verified first call, and two runs gave the same bits."),
     "TS2441": (ERROR, "vouch_step_failed",
                "A step of truestar vouch failed (native function, small model or two run certificate): the verdict names the step, its own code and the error; this install does not compute what this version promises, or could not run the check."),
+    # referee request log and standalone verify (truestar referee, docs/REFEREE.md), TS2600 to TS2609
+    "TS2600": (ERROR, "referee_log_refused",
+               "A referee request log is refused: the file cannot be read, its header names another format or a log version this Truestar does not read, a line is malformed or of an unknown kind, a program line's id is not the hash of its spec, a request id repeats, or a request names a program no earlier line defines."),
+    "TS2601": (ERROR, "referee_program_refused",
+               "A referee program spec is refused: another format or an unknown version, an unknown operation (matmul is not in version 1), a constant that is not a canonical hex float, a value read before it is written, or an op that does not build into exactly one Truestar kernel."),
 }
 
 

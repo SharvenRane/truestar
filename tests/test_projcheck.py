@@ -470,6 +470,7 @@ def test_program_reports_its_projection_checks(fresh):
     K.clear_memory_cache()           # as a new process: the first call is verified again
     fresh.setattr(compiler, "_verified", set())
     fresh.setenv("TRUESTAR_VERIFY_PROJECT", "shadow")
+    fresh.setenv("TRUESTAR_RECHECK", "1")     # verified again, not answered by the check receipt
     cp2 = compile_program(prog, "cpu", "float32")
     cp2([x])
     rep = cp2.projection_checks

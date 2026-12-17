@@ -68,6 +68,7 @@ GROUPS: Tuple[Tuple[str, Tuple[Tuple[str, str], ...]], ...] = (
         ("receipt", "verify a PR receipt by rerunning its command, or render it as Markdown"),
         ("migrate-check", "what changes when a model moves between GPU vendors"),
         ("evalcert", "bit exact evaluation certificates"),
+        ("referee", "replay a logged request on a CPU or GPU and name the first divergent op"),
         ("attest", "sign evidence as an in-toto DSSE statement, verify it, or pick challenge steps"),
         ("fingerprint", "bit level hashes of compiled results on this GPU, or compare two"),
         ("replay", "replay a training step from a spike watch run directory"),

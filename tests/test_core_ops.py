@@ -106,6 +106,11 @@ def test_elementary_functions_over_the_whole_range(name):
     x = _both_signs(values)
     prog, m = _imp(fn, x)
     got, want = ir.run(prog, x)[0], m(x)
+    if name == "tan":
+        # tan of a subnormal x rounds to x itself; torch's float64 tan flushes it to zero on arm64
+        # (0 for 5e-324 on a Graviton3 with torch 2.15, 0.6 J4), so x is the comparison there
+        sub = (x != 0) & (x.abs() < TINY)
+        want = torch.where(sub, x, want)
     ulps = _worst_ulps(got, want)
     assert ulps <= bar, (name, ulps)
 

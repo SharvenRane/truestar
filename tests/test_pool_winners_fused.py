@@ -157,7 +157,11 @@ def test_the_fused_kernel_takes_the_maximum_once_and_stores_16_bit_winners(attrs
             if s.kind == "kernel" and "max_pool2d" in s.ops() and "max_pool2d_grad" not in s.ops()]
     assert len(srcs) == 1
     src = srcs[0].split("def kern(")[1]            # the kernel, without the helper functions
-    assert src.count("tl.maximum(") == 2            # the inner and the outer loop of one max
-    assert src.count("tl.minimum(") == 2            # the winners' first maximum
-    stores = [ln for ln in src.splitlines() if "tl.store(p_o" in ln]
-    assert sorted(".to(tl.bfloat16)" in ln for ln in stores) == [False, True]
+    # the kernel holds one body per layout of its input (channels last when the channel stride is 1, else
+    # NCHW); each body is one max loop nest, so the counts are per body and the total is twice the one
+    assert src.count("\n    else:\n") == 1
+    for body in src.split("\n    else:\n"):
+        assert body.count("tl.maximum(") == 2        # the inner and the outer loop of one max
+        assert body.count("tl.minimum(") == 2        # the winners' first maximum
+        stores = [ln for ln in body.splitlines() if "tl.store(p_o" in ln]
+        assert sorted(".to(tl.bfloat16)" in ln for ln in stores) == [False, True]

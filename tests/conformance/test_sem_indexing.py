@@ -185,6 +185,39 @@ def test_argmax_refusals():
     assert sh.run(k, torch.ones(2, 0)).shape == (0,)
 
 
+@pytest.mark.semantics("SEM-ARGMAX-6")
+def test_argmax_16_bit_ties_judged_by_the_proven_band():
+    """Three logits 2.1806640625, 2.1884765625, 2.1943359375 (float64 picks the last) are all 2.1875
+    in bfloat16: the compiled bfloat16 program returns the first, accepted as a near tie within the
+    band; float32 returns float64's index with no near tie."""
+    import warnings
+
+    from truestar.compiler import compile_program
+    from truestar.compiler import runtime as R
+    from truestar.ir.core import Builder
+    b = Builder("sem_argmax6")
+    x = b.input("x", torch.float32, ("B", 8))
+    logits = b.op("matmul", x, b.param("w", torch.cat([torch.eye(4), torch.eye(4)], 0)))
+    prog = b.build([b.op("argmax", logits, dim=1)])
+    xv = torch.zeros(2, 8)
+    xv[0, :4] = 2.0
+    xv[0, 4:] = torch.tensor([0.1806640625, 0.1884765625, 0.1943359375, -1.0])
+    xv[1, :4] = torch.tensor([0.5, -1.0, 0.25, 3.0])
+    cp = compile_program(prog, "cpu", "bfloat16")
+    with pytest.warns(R.NearTieWarning, match="SEM-ARGMAX-6"):
+        out = cp([xv])
+    out = out[0] if isinstance(out, (list, tuple)) else out
+    assert out.tolist() == [0, 3]
+    [tie] = cp.near_ties
+    assert tie["short"] <= tie["band"] and tie["at"] == [0]
+    cp32 = compile_program(prog, "cpu", "float32")
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", R.NearTieWarning)
+        o32 = cp32([xv])
+    o32 = o32[0] if isinstance(o32, (list, tuple)) else o32
+    assert o32.tolist() == [2, 3]
+
+
 # ----------------------------------------------------------------------------- sort
 
 

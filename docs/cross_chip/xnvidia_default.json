@@ -205,7 +205,13 @@
     "attention_d64_float32": {
      "inputs": "b9f010eb45f945f0",
      "sha": "68d1f6923dafee00",
-     "run_to_run": true
+     "run_to_run": true,
+     "other_bits_on_cc": {
+      "9.0": {
+       "sha": "c3beba268dfd409b",
+       "why": "measured 2026-12-10 on an H100 (sm_90, AWS eu-west-2 p5.4xlarge, torch 2.15.0+cu132, Triton 3.9.0, driver 620.70.06, CODEGEN 29, commit 45388195), run to run equal, with the pinned config of sm_89 (BM 64, BN 32, 4 warps) and every Truestar dot on mma.sync (hopper_mma; tests/test_hopper_mma.py passed there): not the A10G and L40S hash 68d1f6923dafee00. Float32 attention (three float16 tensor core products) is claimed equal within an architecture, as on sm_86 and sm_89 against sm_120 above; the cross vendor same_bits mode gives the sm_120 bits on the H100 (docs/cross_chip/xvendor_h100_06.json)"
+      }
+     }
     },
     "exp_div_float32": {
      "inputs": "0c401a979ad4bf87",

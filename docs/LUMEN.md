@@ -385,6 +385,24 @@ W[S - 1], each partial read from its own slab (seeded miscompiles it rejects: th
 order, slab 0 twice, a slab skipped, a dropped bias add, no bounds branch, a float op outside the
 whitelist, an undeclared relu or GELU).
 
+**The same split order for small M, off by default** (`TRUESTAR_LUMEN_SPLIT_SMALL_M=on`,
+`split_count`): a product of 9 to 128 rows (`SPLIT_SMALL_MIN`, `SPLIT_SMALL_MAX`) and at most 131072
+outputs (`SPLIT_SMALL_OUT`, M x N) with A stored [M, K] and K > 256 takes the split order above,
+chunks of 256 and the left to right combine, with the same chunk kernel, combine kernel, validators
+and CPU spec. Whether a product splits, and into how many chunks (ceil(K / 256)), depends on M, N,
+K, the layout of A and the switch only: never on the schedule, the device, its SM count, the
+occupancy or the launch mode (eager or graphed), so its bits are the same run to run and at every
+launch config. The output bound keeps a product that already fills the GPU with blocks (the decode
+product 16 x 11008 x 4096) on the plain chain. It is not batch invariant across the bounds: a row of
+a 64 row product and the same row inside a 4096 row product take different orders, so their bits
+differ (within the range a row has the same bits whatever the other rows). Why: with one chain over
+all of K such a product holds about 920 outputs per SM on the L40S, so either 4 warps per SM (one
+per scheduler, bound by the latency of the shared loads) or more warps with fewer outputs each
+(bound by shared memory); the chunks give it ceil(K / 256) times the blocks. Off, nothing changes.
+On, these products take other bits than the plain chain (each chunk sum is rounded, then the sums
+are added), so a row's bits then depend on the batch size; the default stays off so every
+product stays batch invariant (measurements in the 0.6 lane notes, M13).
+
 **Routing.** By default (since Lumen's float32 GEMM became the default, no switch) `library.run` computes a library form on
 the Lumen kernel when the operands fit: strict unless PyTorch's float32 matmul precision is TF32
 at the call, which the callers have already matched to the precision the kernel was compiled for.

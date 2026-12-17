@@ -160,7 +160,7 @@ def put(batch: Any, name: Optional[str], size: int, keep: int):
 
 # ----------------------------------------------------------------------------- main side
 class _Slot:
-    __slots__ = ("shm", "name", "size", "base", "leased")
+    __slots__ = ("shm", "name", "size", "base", "leased", "locked", "_unlock")
 
     def __init__(self, size: int):
         self.shm = shared_memory.SharedMemory(create=True, size=size)
@@ -168,16 +168,24 @@ class _Slot:
         self.name, self.size = self.shm.name, size
         self.base = np.ndarray((size,), np.uint8, buffer=self.shm.buf)
         self.leased = False
+        self.locked = False         # page locked for direct device copies (Ring.lock_pages)
+        self._unlock = None
 
     def destroy(self) -> None:
         """Unlink the name; unmap only when no batch maps the slot. numpy does not hold a buffer export
         on the mapping, so unmapping under live arrays would leave them dangling: a leased slot is
-        unmapped by its lease's finalizer instead."""
+        unmapped by its lease's finalizer instead. A page locked slot is unlocked before it is unmapped."""
         try:
             self.shm.unlink()
         except (FileNotFoundError, OSError):
             pass
         if not self.leased:
+            if self._unlock is not None:
+                unlock, self._unlock, self.locked = self._unlock, None, False
+                try:
+                    unlock(_addr(self.base))
+                except Exception:  # noqa: BLE001 (unmapping goes ahead; the driver drops the lock with it)
+                    pass
             self.base = None
             try:
                 self.shm.close()
@@ -213,6 +221,19 @@ class Ring:
         self.lock = threading.RLock()   # a finalizer may release a slot from inside a locked section
         self.closed = False
         self.created = 0
+        self.pager: Optional[Tuple[Any, Any]] = None    # (lock(addr, size) -> bool, unlock(addr))
+
+    def lock_pages(self, lock: Any, unlock: Any) -> None:
+        """Page lock every slot from now on, once when it is created, so a device copy reads the slot
+        directly. ``lock(address, size)`` returns whether it worked (a slot it refuses stays ordinary
+        memory); ``unlock(address)`` runs before the slot is unmapped.
+
+        Args:
+            lock: the lock function.
+            unlock: the unlock function.
+        """
+        with self.lock:
+            self.pager = (lock, unlock)
 
     def grow(self, need: Optional[int]) -> None:
         """Raise the slot size to fit ``need`` bytes, in 64 KiB steps.
@@ -239,10 +260,17 @@ class Ring:
                     return s
                 self._destroy(s)
             size = self.size
+            pager = self.pager
         try:
             s = _Slot(size)
         except OSError:  # no shared memory available (full /dev/shm, ...): pickle instead
             return None
+        if pager is not None:
+            try:
+                if pager[0](_addr(s.base), size):
+                    s.locked, s._unlock = True, pager[1]
+            except Exception:  # noqa: BLE001 (an unlocked slot is still a correct slot, only copied once more)
+                pass
         with self.lock:
             if self.closed:
                 s.destroy()

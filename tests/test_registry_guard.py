@@ -155,9 +155,17 @@ def test_the_remaining_log_softmax_rule_builds_the_kernels_of_the_removed_one(di
     now, out = kernels()
     monkeypatch.setitem(lower.RULES, "log_softmax", _first_log_softmax_rule)
     then, out_then = kernels()
-    assert now and now == then
+    # The remaining rule now adds the dominant entry branch (cross entropy stability, DONE_06_CESTABLE):
+    # the same kernels per step, each with that branch, the removed rule's bits on every entry below one
+    # half, and the same value to a few float32 units on an entry above one half.
+    assert now and len(now) == len(then)
+    assert all("log(" in t and "where(" not in t for t in then)
+    assert all("where(" in n and "expm1(" in n for n in now)
     as_list = lambda o: list(o) if isinstance(o, (list, tuple)) else [o]  # noqa: E731
-    assert all(torch.equal(p, q) for p, q in zip(as_list(out), as_list(out_then)))
+    big = torch.softmax(x * x, dim) > 0.5                 # dim 0 (three entries) has such entries
+    for p, q in zip(as_list(out), as_list(out_then)):
+        assert torch.equal(p[~big], q[~big])
+        assert torch.allclose(p[big], q[big], rtol=0, atol=4e-7)   # a few float32 units of log p
     assert not hasattr(lower, "_log_softmax_lv")        # its only caller was the rule that never ran
 
 

@@ -817,7 +817,12 @@ def _softmax(L, node):
 @rule("log_softmax")
 def _log_softmax(L, node):
     """x - m - log(sum(exp(x - m))) with m the max along the dim: the reference's stable form, one
-    kernel with two reductions (a training program's cross entropy reads it)."""
+    kernel (a training program's cross entropy reads it). The entry that is its row's maximum while
+    the row's sum is below 2 (it holds more than half the mass) is -log1p(rest) instead, rest the sum
+    over the entries below the maximum, a third reduction: log(sum) is 0 once 1 + rest rounds to 1,
+    so the loss and, through -expm1(y), the target's gradient were 0 (softmax_stable.py). log1p is
+    log(w), w = 1 + rest, with one Newton step on expm1(L) = rest (exact where w rounds to 1). Every
+    other entry is the two reduction form, the same bits."""
     x = L.operand(node.inputs[0])
     if x.kind != "f" or not x.shape:
         raise NotLowerable("log_softmax needs a float tensor with at least one dim")
@@ -831,10 +836,17 @@ def _log_softmax(L, node):
             ix[a] = ax
             return lo(x, tuple(ix))
 
-        r1, r2 = K.axis(f"r{lid}m", size), K.axis(f"r{lid}s", size)
+        r1, r2, r3 = K.axis(f"r{lid}m", size), K.axis(f"r{lid}s", size), K.axis(f"r{lid}r", size)
         m = kir.Reduce("max", r1, at(r1))
         total = kir.Reduce("sum", r2, K.exp(at(r2) - m))
-        return (lo(x, idx) - m) - kir.Unary("log", total)
+        xi = lo(x, idx)
+        old = (xi - m) - kir.Unary("log", total)
+        rest = kir.Reduce("sum", r3, K.where(K.eq(at(r3), m), 0.0, K.exp(at(r3) - m)))
+        w = rest + 1.0
+        l0 = kir.Unary("log", w)
+        l1 = l0 - (kir.Unary("expm1", l0) - rest) / w
+        lone = kir.Binary("and", K.eq(xi, m), kir.Binary("lt", total, 2.0))
+        return K.where(lone, (xi - m) - l1, old)
 
     return L.new(x.shape, "f", fn, (x,), heavy=True, node=node)
 
@@ -1119,6 +1131,13 @@ def _attention(L, node):
     causal = bool(node.attrs.get("is_causal", False))
     lid = len(L.lvs)
     nb = len(batch)
+    # a boolean mask: each query row's first live key and last live key + 1, values of their own over
+    # the mask's rows (mask_live_ranges). The scores also require first <= j < last + 1, which the mask
+    # already implies, so the scores are the same numbers; the GPU attention kernel reads the two
+    # values to walk only the key blocks its rows' ranges cover (triton_backend._dyn_bounds), and the
+    # interior runs to skip the mask load inside them (_dyn_inner)
+    ranges = (mask_live_ranges(L, node, mask, runs=isinstance(e, int) and e <= MASK_RUNS_MAX_HEAD)
+              if mask is not None and mask.kind == "b" else None)
 
     def scores(idx, lo):
         c = K.axis(f"r{lid}", e)
@@ -1135,11 +1154,20 @@ def _attention(L, node):
         if causal:
             s = K.where(_index_expr(idx[-1]) <= _index_expr(idx[-2]), s, K.NEG_INF)
         if mask is not None:
-            m = lo(mask, bidx(mask.shape, s_shape, idx))
+            mi = bidx(mask.shape, s_shape, idx)
+            m = lo(mask, mi)
+            j = _index_expr(idx[-1])
+            if ranges is not None and len(ranges) == 4:
+                # m or a key of the row's interior run: the same truth value (every key of the run is
+                # live), which tells the kernel the blocks inside every row's run need no mask load
+                m = m | ((j >= lo(ranges[2], mi[:-1])) & (j < lo(ranges[3], mi[:-1])))
             s = K.where(m, s, K.NEG_INF) if mask.kind == "b" else s + m
+            if ranges is not None:
+                s = K.where((j >= lo(ranges[0], mi[:-1])) & (j < lo(ranges[1], mi[:-1])), s, K.NEG_INF)
         return s
 
-    s_lv = L.new(s_shape, "f", scores, (q, k) + (() if mask is None else (mask,)), heavy=True, node=node)
+    s_lv = L.new(s_shape, "f", scores, (q, k) + (() if mask is None else (mask,)) + tuple(ranges or ()),
+                 heavy=True, node=node)
     s_lv.contract = True
     w_lv = _softmax_lv(L, node, s_lv, len(s_shape) - 1)
     heads = [d for d in (e, v.shape[-1])]
@@ -1155,10 +1183,77 @@ def _attention(L, node):
             # the same scores as a value of their own, read by the select only: fused, the kernel is
             # one attention shape with the select as its epilogue (a second reader of s_lv would
             # store the scores); alone, each value is a kernel of its own as the rule requires
-            s_dead = L.new(s_shape, "f", scores, (q, k, mask), heavy=True, node=node)
+            s_dead = L.new(s_shape, "f", scores, (q, k, mask) + tuple(ranges or ()), heavy=True, node=node)
             s_dead.contract = True
         out = _dead_rows_zero(L, node, s_dead, out)
+        if ranges is not None and not s_lv.force_mat:
+            # the masked backward takes the forward's log sum exp too (request_lse): a row with no
+            # live key has -inf there, and the backward gives it no probability at all
+            L.attention_scores[out.id] = s_lv
     return out
+
+
+# Masks whose live ranges the attention scores read (mask_live_ranges). False keeps the dense masked
+# scores of before: every key block of every row is visited (a measurement hook for the bitwise test
+# against that path and the before and after timing, not an environment switch).
+MASK_RANGES = True
+# Head dims up to this one also take the rows' interior runs (mask_live_ranges ``runs``): one more pass
+# over the mask (the live count) buys mask free key blocks in the forward. Measured 2026-12-09 on an
+# L40S at 1500 MHz, forward and backward step: head dim 64 at 4096 keys 3.301 to 3.224 ms (window
+# mask) and 2.365 to 2.312 (document mask); head dim 128 at 8192 keys the count pass alone took 0.19 ms
+# (a mask larger than the L2 cache) against 0.06 ms the forward kernel saved.
+# A function of the head dim only; the scores are the same numbers either way.
+MASK_RUNS_MAX_HEAD = 64
+
+
+def mask_live_ranges(L: "Lowering", node: Node, mask: LV, runs: bool = True):
+    """(first, last + 1) of each row of a boolean attention mask, over the mask's own leading dims
+    and rows: first = min over keys j of where(mask, j, N), last + 1 = max of where(mask, j + 1, 0)
+    (N, 0 for a row with no live key). Integer values (stored as float32: exact below 2^24 keys),
+    each a reduction of its own, read by the scores at the row's index. None when off
+    (``MASK_RANGES``), for a symbolic key count or one past 2^24. Then the row's interior run:
+    (first, last + 1) again when every key of [first, last + 1) is live (the live count is
+    last + 1 - first), else (N, 0); the keys where the mask is known true without reading it
+    (triton_backend._dyn_inner). ``runs`` False leaves the runs out (two values, not four)."""
+    n = mask.shape[-1] if mask.shape else None
+    if not MASK_RANGES or len(mask.shape) < 2 or not isinstance(n, int) or n >= 1 << 24:
+        return None
+    lid = len(L.lvs)
+
+    def first(idx, lo):
+        r = K.axis(f"r{lid}f", n)
+        return kir.Reduce("min", r, K.where(lo(mask, tuple(idx) + (r,)), kir.Index(r), float(n)))
+
+    def last(idx, lo):
+        r = K.axis(f"r{lid}l", n)
+        return kir.Reduce("max", r, K.where(lo(mask, tuple(idx) + (r,)), kir.Index(r) + 1.0, 0.0))
+
+    def count(idx, lo):
+        r = K.axis(f"r{lid}c", n)
+        return kir.Reduce("sum", r, K.where(lo(mask, tuple(idx) + (r,)), 1.0, 0.0))
+
+    shape = tuple(mask.shape[:-1])
+    out = (L.new(shape, "f", first, (mask,), heavy=True, node=node),
+           L.new(shape, "f", last, (mask,), heavy=True, node=node))
+    if not runs:
+        for x in out:       # stored in float32 (exact integers): the attention kernel loads them
+            x.force_mat = True
+            x.fdtype = "float32"
+        return out
+    cnt = L.new(shape, "f", count, (mask,), heavy=True, node=node)
+
+    def whole(idx, lo):
+        a, b, c = lo(out[0], tuple(idx)), lo(out[1], tuple(idx)), lo(cnt, tuple(idx))
+        return K.ne(c, 0.0) & K.eq(c, b - a)
+
+    inner = (L.new(shape, "f", lambda idx, lo: K.where(whole(idx, lo), lo(out[0], tuple(idx)), float(n)),
+                   (out[0], out[1], cnt), node=node),
+             L.new(shape, "f", lambda idx, lo: K.where(whole(idx, lo), lo(out[1], tuple(idx)), 0.0),
+                   (out[0], out[1], cnt), node=node))
+    for x in out + (cnt,) + inner:   # stored in float32 (exact integers): the attention kernel loads them
+        x.force_mat = True
+        x.fdtype = "float32"
+    return out + inner
 
 
 def _dead_rows_zero(L: "Lowering", node: Node, s_lv: LV, out: LV) -> LV:
@@ -1379,6 +1474,19 @@ class KernelSpec:
 
 
 MULTI_OUTPUT_MAX = 8      # most outputs one fused kernel writes (an optimizer update writes 2 to 4)
+# Fewest summed terms (K) from which a half precision weight gradient product keeps its own kernel and
+# its optimizer update runs after it (Lowering._wgrad_long_k); TRUESTAR_WGRAD_FUSE_MAX_K, 0 never.
+WGRAD_FUSE_MAX_K = 16384
+
+
+def wgrad_fuse_max_k() -> int:
+    """TRUESTAR_WGRAD_FUSE_MAX_K (default WGRAD_FUSE_MAX_K): from this K a 16 bit weight gradient product
+    and its update run as two kernels (Lowering._wgrad_long_k); 0 keeps every update in the product's
+    epilogue (the 0.5 rule)."""
+    v = os.environ.get("TRUESTAR_WGRAD_FUSE_MAX_K", "").strip()
+    return int(v) if v.lstrip("-").isdigit() else WGRAD_FUSE_MAX_K
+
+
 # the smallest weight gradient (elements) whose row reductions join its kernel (_monitor_rows_in):
 # 128 tiles of 128 x 128, about one wave of an L40S. The fold runs one program along K, and a smaller
 # gradient over many tokens wants split K: on an L40S the S1 Llama's 512 x 512 to 1408 x 512 gradients
@@ -1546,7 +1654,7 @@ class Lowering:
         """Measurement hook: TRUESTAR_FUSE_SKIP names parts of view fusion and of the groupings to
         leave out (comma separated: cat, views, rnd, reduce_inline, reduce_same, reduce_vec, epi_round, rows, rows_same, rowonly_same, rowonly, rowpairs, pairs,
         redpairs, rowbundles, updatebundles, rowreaders, rowcopies, rowsums, wgradbias, rowcasts, castbundles, epireaders,
-        rowloads, normfold, normtwin, foldinline, poolwin, rowchain, rowtail, winrecomp, chanrecomp, actcl, reduce_same16, clrecomp;
+        rowloads, normfold, normtwin, foldinline, poolwin, rowchain, rowtail, winrecomp, chanrecomp, actcl, cotcl, reduce_same16, clrecomp;
         updbundles is the same as updatebundles),
         to find which one a difference comes from (the program record key includes it).
 
@@ -3187,12 +3295,14 @@ class Lowering:
                 for n in carried.get(a.id, ()):
                     nodes[id(n)] = n
             ordered = sorted(nodes.values(), key=lambda n: self.node_index[id(n)])
-            if root.value is None:
+            if root.value is None and not any(r is root for r in roots or ()):
                 carried[root.id] = ordered
             for r in roots or ():
-                if r.value is None and r is not root:
-                    # a step inside a longer reduction paired with another (_reduction_pairs): its
-                    # own nodes go to its reader's region check, as from a kernel of its own
+                if r.value is None:
+                    # a step inside a longer reduction in a kernel with other outputs (_reduction_pairs,
+                    # _row_bundles: the head too): its own nodes go to its reader's region check, as from a
+                    # kernel of its own. All of the kernel's nodes would make each reader of one output check
+                    # the nodes of the others, and read their operands (two layers' mask ranges, one bundle)
                     own = {}
                     for m in [r] + self.inlined(r, stored):
                         if m.node is not None:
@@ -4169,7 +4279,11 @@ class Lowering:
 
         cands = []
         for h in sorted(mat):
-            if h in absorbed:
+            if h in absorbed or h in self.conv_tails:
+                # a conv tail (_wgrad_groups) runs in its weight gradient's last pass only while its kernel
+                # is exactly the momentum update (runtime.momentum_pattern): one more output, such as
+                # another weight's 16 bit copy (train/step.py _weight_copies), would turn it back into
+                # a kernel of its own
                 continue
             ids, outs = groups.get(h, ([h], [h]))
             lvs = [self.lvs[x] for x in ids]
@@ -4785,8 +4899,8 @@ class Lowering:
 
     def request_lse(self, node: Node) -> Optional[int]:
         """Called for an ``attention_grad(q, k, v, o, do)`` node: when ``o`` is, in this program, the
-        output of the plain attention of the same q, k and v (no mask, the same scale and causal
-        flag), ask that attention's kernel to also store each query row's natural log sum exp, and
+        output of the attention of the same q, k and v (no mask or the same boolean mask, the same
+        scale and causal flag), ask that attention's kernel to also store each query row's natural log sum exp, and
         return the slot it will be in. The backward then skips the pass over all keys that
         recomputes it. None: nothing asked (the backward computes it itself, as before). ``_fuse``
         decides whether the kernel can (``lse_made``); a slot it did not make is dropped."""
@@ -4798,7 +4912,8 @@ class Lowering:
                 or lv.id not in self.attention_scores:
             return None
         fwd = lv.node
-        if any(a is not b for a, b in zip(fwd.inputs[:3], node.inputs[:3])) or fwd.inputs[3] is not None:
+        bmask = node.inputs[5] if len(node.inputs) > 5 else None     # the backward's mask: the forward's own
+        if any(a is not b for a, b in zip(fwd.inputs[:3], node.inputs[:3])) or fwd.inputs[3] is not bmask:
             return None
         if bool(fwd.attrs.get("is_causal", False)) != bool(node.attrs.get("is_causal", False)):
             return None
@@ -5472,6 +5587,33 @@ class Lowering:
                     return old.id
         return None
 
+    def _wgrad_long_k(self, g: "LV") -> bool:
+        """True when the weight gradient product ``g`` keeps a kernel of its own and its update runs
+        after it, instead of the update in its epilogue (``_wgrad_groups``): a half precision product
+        (16 bit operands, tensor core chain) summed over at least ``wgrad_fuse_max_k()`` terms.
+
+        Measured on an L40S at 1500 MHz (PLAN_06 M9, local_agents/DONE_06_L6_M9.md), Llama block
+        AdamW step, 8192 x 2048 weights, K = the tokens: the fused AdamW epilogue holds every tile at
+        64 x 64 (4 warps, 93 to 116 TFLOP/s; the 128 x 128, 8 warp tile with the epilogue took 1.88
+        ms against 0.77 ms for the product alone, 178 TFLOP/s), while the separate update is a fixed
+        0.65 ms memory pass plus a 0.13 ms 16 bit copy. Per MLP weight: K 4096 fused 1.20 to 1.44 ms,
+        apart 1.55; K 8192 fused 2.21 to 2.33, apart 2.30; K 16384 fused 4.26 to 4.37, apart 3.80. The
+        fused product's time grows with K and the update's does not, so from K 16384 the separate
+        kernels are faster (about 1.5 ms a step on three weights). The product's bits are the same
+        either way: a half precision chain sums each output as one chain of tensor core steps in K
+        order whatever its tile (the K block rule of kernel/triton_backend.py), and the update reads
+        the gradient rounded to its declared dtype, the number the fused epilogue computes from
+        (``rnd_inline``)."""
+        node = g.node
+        if node is None or node.op != "matmul":
+            return False
+        a, b = node.inputs[0].type, node.inputs[1].type
+        if a.dtype not in (torch.bfloat16, torch.float16) or b.dtype != a.dtype:
+            return False
+        k = a.shape[-1]
+        lim = wgrad_fuse_max_k()
+        return isinstance(k, int) and lim > 0 and k >= lim
+
     def _wgrad_groups(self, mat, groups, busy=frozenset(), runs_at=None):
         """(groups, positions): ``_output_groups``'s groups, where an update that reads a weight
         gradient also computes that gradient, and {kernel root id: step position} for the kernels
@@ -5585,6 +5727,8 @@ class Lowering:
             if gid in used or gid in in_group or g.kind != "f" or self._BITS.get(gdt, 0) not in (16, 32) \
                     or gid in self.lse_requests or g.value is None:
                 continue
+            if not tail and self._wgrad_long_k(g):
+                continue            # the product alone runs on its own tile, the update after it
             if not all(early(a) for a in rd - {gid}):
                 continue
             at, inside, seen_all = g.pos, set(ids) | {gid}, True

@@ -130,11 +130,17 @@ def test_fallback_pass_is_vectorized():
     f = numba.njit(fastmath=False, boundscheck=False, error_model="numpy")(V._erf_list.py_func)
     f(xs, es, 1000)
     ir_text = "\n".join(f.inspect_llvm().values())
-    vec = [w for w in (4, 8) if f"<{w} x double>" in ir_text]
+    # arm64 holds 2 doubles per NEON register, or a scalable SVE vector of 2 x vscale (LLVM's <vscale x 2 x
+    # double>, Graviton3); x86_64
+    # AVX2 4 and AVX-512 8, where 2 would mean the loop was not widened to the machine. The vector type
+    # names follow: v2f64 or nxv2f64 for arm64 (0.6 J4)
+    import platform
+    widths = (2,) if platform.machine().lower() in ("arm64", "aarch64") else (4, 8)
+    vec = [w for w in widths if f"<{w} x double>" in ir_text or f"<vscale x {w} x double>" in ir_text]
     assert vec, "no vector loop"
     assert "erf64" not in ir_text, "a scalar erf call is left"
     # the erfc loop: a vector fused multiply add with a broadcast coefficient, no gather of the table
     w = vec[-1]
-    assert f"@llvm.fma.v{w}f64" in ir_text
+    assert f"@llvm.fma.v{w}f64" in ir_text or f"@llvm.fma.nxv{w}f64" in ir_text
     calls = [ln for ln in ir_text.splitlines() if "call" in ln and "llvm.masked.gather" in ln and "declare" not in ln]
     assert len(calls) <= 2, calls     # exp's two table reads only (T_HI, T_LO)

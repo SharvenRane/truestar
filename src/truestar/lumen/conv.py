@@ -32,7 +32,8 @@ import threading
 from dataclasses import dataclass
 from typing import Dict, List, Optional, Tuple
 
-from . import driver
+from . import driver, launch_digests
+from .. import _binsink
 from .errors import I32_MAX, LumenError, Unsupported, require_sm80_forms
 from .gemm import DTYPES, OUT_ESIZE, _emit_swz, assemble, ptxas
 
@@ -1075,6 +1076,8 @@ def _sig_ok(x, w, out) -> bool:
 
 
 def _launch(P, stream):
+    if _binsink.SINK[0] is not None:     # the binary, for a check receipt
+        launch_digests.note(P.launcher.fn)
     rc = driver._lib.cuLaunchKernel(P.lfn, P.grid, 1, 1, P.block, 1, 1, P.smem, stream or None, P.params, None)
     if rc != 0:
         driver._check(rc, "cuLaunchKernel(lumen_tapconv)")

@@ -808,27 +808,76 @@ def a_layout_of(a) -> str:
     return "mk"
 
 
+# The same split order for a small M product with A stored [M, K], OFF by default
+# (TRUESTAR_LUMEN_SPLIT_SMALL_M=on): rows SPLIT_SMALL_MIN to SPLIT_SMALL_MAX, at most SPLIT_SMALL_OUT
+# outputs (M x N) and K > SPLIT_KM, every B layout and epilogue. A strict chain over all of K leaves
+# such a product with about one warp per SM scheduler, latency bound (DONE_06_L14_F32GEMM.md); the
+# chunks put K / SPLIT_KM times the blocks on the GPU. Which order a product takes depends on M, N,
+# K, the layout of A and the switch only: never on the schedule, the device, the SM count, the
+# occupancy or the launch mode (eager or graphed), so its bits are the same run to run and at every
+# launch config. With the switch on these products take other bits than ORDER_FMA (the chunk sums are
+# rounded, then added), and a row's bits depend on whether its product is in that range (not batch
+# invariant across its bounds); off, nothing changes.
+SPLIT_SMALL_MIN = 9          # SMALL_M + 1: the GEMV rows (M <= 8) keep ORDER_FMA
+SPLIT_SMALL_MAX = 128        # MID_M
+SPLIT_SMALL_OUT = 131072     # at most 2**17 outputs (128 tiles of 32 x 32): a larger product already has the blocks
+SPLIT_SMALL_SWITCH = "TRUESTAR_LUMEN_SPLIT_SMALL_M"
+
+
+def split_small_m_on() -> bool:
+    """True when TRUESTAR_LUMEN_SPLIT_SMALL_M is on (read on every call, so a process can switch)."""
+    import os
+    v = os.environ.get(SPLIT_SMALL_SWITCH, "off").strip().lower()
+    if v in ("on", "1"):
+        return True
+    if v in ("off", "0", ""):
+        return False
+    raise Unsupported("TS1600", f"{SPLIT_SMALL_SWITCH}={v!r} (on or off)")
+
+
+def split_count(M: int, N: int, K: int, a_layout: str, kind: str = "fma") -> int:
+    """How many K chunks of SPLIT_KM a strict product of this shape sums (1: the plain ORDER_FMA).
+    A function of M, N, K, the layout of A and the switch alone (never the device or the launch)."""
+    if kind != "fma" or K <= SPLIT_KM:
+        return 1
+    if a_layout == "km" or (SPLIT_SMALL_MIN <= M <= SPLIT_SMALL_MAX and M * N <= SPLIT_SMALL_OUT
+                              and split_small_m_on()):
+        return -(-K // SPLIT_KM)
+    return 1
+
+
 def split_workspace_elems(M: int, N: int, K: int, a_layout: str) -> int:
     """float32 elements of the split partials a strict GEMM of this shape writes (0: no split)."""
-    if a_layout != "km" or K <= SPLIT_KM:
-        return 0
-    return -(-K // SPLIT_KM) * M * N
+    S = split_count(M, N, K, a_layout)
+    return S * M * N if S > 1 else 0
 
 
-def order_of(a_layout: str, K: int) -> str:
+def order_of(a_layout: str, K: int, M: Optional[int] = None, N: Optional[int] = None) -> str:
     """The declared accumulation order of a float32 FMA contraction, as text.
 
     Args:
         a_layout: the layout of A, ``"mk"`` or ``"km"``.
         K: the summed length.
+        M, N: the rows and columns (needed for the small M split of an ``mk`` A; None: as 1, so an
+            ``mk`` A never splits).
 
     Returns:
-        A split K order for a ``km`` A longer than ``SPLIT_KM``, else the plain ascending fma chain.
+        A split K order for a ``km`` A longer than ``SPLIT_KM`` (and, with TRUESTAR_LUMEN_SPLIT_SMALL_M
+        on, an ``mk`` A of SPLIT_SMALL_MIN to SPLIT_SMALL_MAX rows and at most SPLIT_SMALL_OUT
+        outputs), else the plain ascending fma chain.
     """
-    if a_layout == "km" and K > SPLIT_KM:
+    if split_count(1 if M is None else M, 1 if N is None else N, K, a_layout) > 1:
         return (f"split_k(chunk={SPLIT_KM}, part=fma_chain(k=ascending, init=+0, pad=none), "
                 f"combine=left_to_right_add)")
     return str(ORDER_FMA)
+
+
+def _tune_key(M: int, N: int, K: int, b_layout: str, a_layout: str, epi) -> tuple:
+    """The key of a timed strict schedule; a small M split product (an ``mk`` A) adds its chunk count,
+    so the split and the plain form of one shape never share a winner."""
+    key = ("fma", M, N, K, b_layout, a_layout, epi)
+    S = split_count(M, N, K, a_layout)
+    return key +(("split", S),) if a_layout == "mk" and S > 1 else key
 
 
 def generate_combine(epi: Epilogue = PLAIN, arch: str = "sm_120") -> str:
@@ -1299,7 +1348,7 @@ def autotune(run, M: int, N: int, K: int, b_layout: str, a_layout: str, epi: Epi
     declared order's whatever it picks."""
     import os
     import torch
-    key = ("fma", M, N, K, b_layout, a_layout, epi)
+    key = _tune_key(M, N, K, b_layout, a_layout, epi)
     if key in _tuned:
         return _tuned[key]
     best = (float("inf"), None)
@@ -1418,10 +1467,10 @@ def prefetch_tune(a, b, b_layout: str = "kn", precision: str = "strict", bias=No
                                                      pointers=False)
     except (Unsupported, ValueError):
         return False
-    if kind != "fma" or M == 0 or N == 0 or K == 0 or (a_layout == "km" and K > SPLIT_KM):
+    if kind != "fma" or M == 0 or N == 0 or K == 0 or split_count(M, N, K, a_layout) > 1:
         return False
     epi = Epilogue(bias is not None, residual is not None, bool(relu), bool(gelu))
-    key = ("fma", M, N, K, b_layout, a_layout, epi)
+    key = _tune_key(M, N, K, b_layout, a_layout, epi)
     if key in _tuned:
         return False
     import torch
@@ -1904,9 +1953,11 @@ def _autotune_load(path):
     except (OSError, ValueError, AttributeError):
         return None
     # only a schedule of the current candidate lists is accepted; the big square schedules only
-    # while BIG_SQUARE is on
+    # while BIG_SQUARE is on. AUTO_MID too: without it a 9 to 128 row shape's winner (the A1 mlp's
+    # M = 64) was never read back, so every warm process timed its GEMMs again (0.27 s, L40S, 12-10)
+    # and could pick another schedule (another binary: no check receipt reuse)
     big = AUTO_BIG if BIG_SQUARE else ()
-    for c in AUTO + big + AUTO_SMALL + tuple(GemvConfig(m) for m in range(1, SMALL_M + 1)):
+    for c in AUTO + big + AUTO_MID + AUTO_SMALL + tuple(GemvConfig(m) for m in range(1, SMALL_M + 1)):
         if repr(c) == r:
             return c
     return None
@@ -2086,7 +2137,7 @@ def matmul(a, b, b_layout: str = "kn", precision: str = "strict", bias=None, res
     sig = None
     if config is not None and workspace is None:
         sig = (_tsig(a), _tsig(b), _tsig(bias), _tsig(residual), _tsig(out), b_layout, precision,
-               bool(relu), bool(gelu), config, validate)
+               bool(relu), bool(gelu), config, validate, split_small_m_on())
         hit = _launches.get(sig)
         if hit is not None:
             k, grid, threads, smem, M, N, K, lda, ldb, ldr, di = hit
@@ -2124,7 +2175,7 @@ def matmul(a, b, b_layout: str = "kn", precision: str = "strict", bias=None, res
     di = dev.index or 0
     driver.ensure_context(di)
 
-    S = -(-K // SPLIT_KM) if (a_layout == "km" and kind == "fma" and K > SPLIT_KM) else 1
+    S = split_count(M, N, K, a_layout, kind)
     stream = torch._C._cuda_getCurrentRawStream(di)
 
     def launch(cfg, dst):
@@ -2158,7 +2209,7 @@ def matmul(a, b, b_layout: str = "kn", precision: str = "strict", bias=None, res
               residual.stride(0) if residual is not None else 0], stream)
     cfg = config
     if cfg is None and kind == "fma":
-        cfg = _tuned.get(("fma", M, N, K, b_layout, a_layout, epi))
+        cfg = _tuned.get(_tune_key(M, N, K, b_layout, a_layout, epi))
         if cfg is not None:
             pass                         # timed before: no scratch, nothing allocated but the call's own
         elif torch.cuda.is_current_stream_capturing():
@@ -2249,7 +2300,8 @@ def spec(a, b, kind: str = "fma", arch: Optional[str] = None, b_layout: str = "k
          residual=None, relu: bool = False, gelu: bool = False, a_layout: str = "mk"):
     """CPU spec bits of matmul: the declared order (ORDER_FMA: mma.emulate_chain under
     IeeeFmaChain; ORDER_TF32: operands truncated to TF32, K padded with zeros to a multiple of
-    8, the arch's native model; a_layout "km" with K > SPLIT_KM: the split order, chunk chains
+    8, the arch's native model; a split shape (split_count: an A stored [K, M], or a small M with
+    TRUESTAR_LUMEN_SPLIT_SMALL_M on, and K > SPLIT_KM): the split order, chunk chains
     then left to right float32 adds), then the declared epilogue in float32. a, b: float32 arrays
     (a as [M, K] whatever its layout). Returns float32."""
     import numpy as np
@@ -2257,7 +2309,7 @@ def spec(a, b, kind: str = "fma", arch: Optional[str] = None, b_layout: str = "k
     b = np.asarray(b, dtype=np.float32)
     if b_layout == "nk":
         b = b.T
-    if kind == "fma" and a_layout == "km" and a.shape[1] > SPLIT_KM:
+    if kind == "fma" and split_count(a.shape[0], b.shape[1], a.shape[1], a_layout) > 1:
         acc = None
         for k0 in range(0, a.shape[1], SPLIT_KM):
             p = np.asarray(mma.emulate_chain(a[:, k0:k0 + SPLIT_KM], b[k0:k0 + SPLIT_KM],
@@ -2356,9 +2408,9 @@ def bind(a, b, b_layout: str = "kn", precision: str = "strict", bias=None, resid
         return None
     epi = Epilogue(bias is not None, residual is not None, bool(relu), bool(gelu))
     di = dev.index or 0
-    S = -(-K // SPLIT_KM) if (a_layout == "km" and kind == "fma" and K > SPLIT_KM) else 1
+    S = split_count(M, N, K, a_layout, kind)
     if kind == "fma":
-        cfg = _tuned.get(("fma", M, N, K, b_layout, a_layout, epi))
+        cfg = _tuned.get(_tune_key(M, N, K, b_layout, a_layout, epi))
         if cfg is None:
             return None
     else:

@@ -1168,3 +1168,14 @@ def test_mlx_rounding_reproduces_the_scales_dtype_arithmetic(tmp_path):
     out = str(tmp_path / "native_mlx")
     assert main(["import", "mlx", folder, "-o", out, "--dtype", "f64", "--rounding", "mlx"]) == 0
     assert_same_model(models.from_pretrained(out, dtype="f64"), a, V, steps=False)
+
+
+def test_cli_import_refusal_prints_its_code_not_a_traceback(tmp_path, capsys):
+    """0.6 (doc shell checks): the except clause named CodedError, a mixin and not an exception
+    class, so every refused import raised TypeError instead of printing its TS code."""
+    from truestar.cli import main
+    bad = tmp_path / "bad.gguf"
+    bad.write_bytes(b"not a gguf file at all")
+    assert main(["import", "gguf", str(bad), "--format", "agent"]) == 1
+    doc = json.loads(capsys.readouterr().out)
+    assert doc["ok"] is False and doc["code"].startswith("TS")

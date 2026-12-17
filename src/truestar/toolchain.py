@@ -33,17 +33,41 @@ def _norm(name: str) -> str:
     return name.strip().lower().replace("_", "-").replace(".", "-")
 
 
+def _wanted(name: str) -> bool:
+    """A distribution ``versions`` reads (Triton, JAX, jaxlib or a JAX plugin), by normalised name."""
+    return name in TRITON_DISTS or name in ("jax", "jaxlib") or name.startswith(JAX_PLUGIN_PREFIXES)
+
+
 def _installed() -> Dict[str, str]:
-    """{normalised distribution name: version} of every installed distribution."""
-    from importlib.metadata import distributions
+    """{normalised distribution name: version} of the installed distributions ``versions`` reads,
+    found where importlib.metadata finds them (the ``.dist-info`` and ``.egg-info`` folders on
+    sys.path, first one wins). Only those few metadata files are parsed: parsing all of them (140 on
+    the bench venv) took 0.11 s of every warm process's first call (2026-12-10, L40S)."""
+    import os
+    import sys
+    from importlib.metadata import PathDistribution
+    from pathlib import Path
     out: Dict[str, str] = {}
-    for d in distributions():
+    for entry in sys.path:
         try:
-            name = d.metadata["Name"]
-        except Exception:  # noqa: BLE001  a broken dist-info must not break a key
-            name = None
-        if name:
-            out.setdefault(_norm(name), str(d.version))
+            names = os.listdir(entry or ".")
+        except OSError:
+            continue
+        for fn in names:
+            if not fn.endswith((".dist-info", ".egg-info")):
+                continue
+            stem = fn.rsplit(".", 1)[0]
+            name = _norm(stem.split("-", 1)[0])
+            if not _wanted(name) or name in out:
+                continue
+            try:
+                d = PathDistribution(Path(entry or ".") / fn)
+                real = d.metadata["Name"]
+                version = d.version
+            except Exception:  # noqa: BLE001  a broken dist-info must not break a key
+                continue
+            if real and version:
+                out.setdefault(_norm(real), str(version))
     return out
 
 

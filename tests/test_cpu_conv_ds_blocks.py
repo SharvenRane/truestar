@@ -34,6 +34,16 @@ def _check(ref, c):
     assert np.array_equal(c[~nan].view(np.int64), ref[~nan].view(np.int64))
 
 
+def _same(a, b):
+    """Two layouts of one conv: the NaNs in the same places, every other element the same bits. The
+    sign and payload of a NaN made by an invalid operation (inf times 0) or by two NaN operands are
+    left open by IEEE 754: which operand a NaN sum keeps follows the instruction the code generator
+    chose, so it moves with the CPU target (tests below run it under NUMBA_CPU_NAME=generic)."""
+    nan = np.isnan(a)
+    assert np.array_equal(nan, np.isnan(b))
+    assert np.array_equal(a[~nan].view(np.int64), b[~nan].view(np.int64))
+
+
 @pytest.mark.parametrize("case", CASES)
 @pytest.mark.parametrize("wide", [False, True])
 def test_1x1_blocks_give_the_nested_sums_bits(case, wide):
@@ -56,10 +66,29 @@ def test_1x1_blocks_give_the_nested_sums_bits(case, wide):
     cf = np.full(ref.shape, 7.0)
     fn(xp, wv, cf, s, s, -1, -1, 1, 1, 0.0)
     _check(ref, cf)
-    assert np.array_equal(c.view(np.int64), cf.view(np.int64))
+    _same(c, cf)
     old = np.full(ref.shape, 7.0)
     S.conv_plain_1x1(x, w, old, s, s, 0, 0, 1, 1, 0.0) if p == 0 else S.conv_pad_1x1(x, w, old, s, s, p, p, 1, 1, 0.0)
-    assert np.array_equal(c.view(np.int64), old.view(np.int64))
+    _same(c, old)
+
+
+def test_the_blocks_agree_with_the_other_layouts_on_a_cpu_target_without_fma():
+    """Fails before: on a generic x86 target (no FMA, no AVX: NUMBA_CPU_NAME=generic, a virtualised
+    host that hides them) the direct feed and the padded feed of conv_blkd_1x1 keep different NaNs
+    of two NaN operands (0x7ff8... against 0xfff8...) and the bit comparison of whole arrays failed
+    on case 5 (an A10G host, 2026-12-14). Runs the case in a process of its own under that target."""
+    import os
+    import subprocess
+    import sys
+    env = dict(os.environ, NUMBA_CPU_NAME="generic", NUMBA_CACHE_DIR=os.path.join(
+        os.environ.get("TMPDIR", "/tmp"), f"ts_nb_generic_{os.getpid()}"))
+    env.pop("NUMBA_CPU_FEATURES", None)
+    here = os.path.dirname(os.path.abspath(__file__))
+    p = subprocess.run([sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider", "-x",
+                        "-k", "test_1x1_blocks_give_the_nested_sums_bits and case5",
+                        os.path.join(here, "test_cpu_conv_ds_blocks.py")],
+                       env=env, capture_output=True, text=True, cwd=os.path.dirname(here))
+    assert p.returncode == 0, p.stdout[-2500:]
 
 
 def test_padcopy1_reads_the_sampled_pixels():
@@ -175,6 +204,7 @@ def test_ds_blocks_survive_export_and_the_compile_cache(tmp_path, monkeypatch, a
     monkeypatch.setenv("TRUESTAR_CACHE_DIR", str(tmp_path / "cache"))
     for k in ("TRUESTAR_COMPILE_CACHE", "TRUESTAR_VERIFY", "TRUESTAR_CPU_DS_BLOCKS"):
         monkeypatch.delenv(k, raising=False)
+    monkeypatch.setenv("TRUESTAR_RECHECK", "1")    # the record is rechecked in a new process (TS1355), not reused
     _acc(monkeypatch, acc)
     name = "conv_blkd_1x1" if acc == "float64" else "conv_f32_1x1"
     K.clear_memory_cache()

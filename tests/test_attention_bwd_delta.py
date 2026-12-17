@@ -125,3 +125,16 @@ def test_cpu_blocks_take_the_same_delta():
     base = _err(_rounded_math(q, k, v, do, False), want)
     e = _err(got, want)
     assert e[0] <= 3.0 * base[0] + 2.0 ** -8, (e, base)
+
+
+def test_exact_mode_keeps_ieee_in_the_same_bits_modes(monkeypatch):
+    """The tensor core split of the delta's row sums (exact_mode 2, chip specific rounding) runs only
+    outside the same bits modes, off AMD and at head dims up to 64; the others keep the IEEE ones product
+    (1), float32 keeps rowsum(o * do) (0)."""
+    monkeypatch.setattr(AB, "_rocm", lambda: False)
+    assert AB.exact_mode(torch.bfloat16) == 2 and AB.exact_mode(torch.float16) == 2
+    assert AB.exact_mode(torch.bfloat16, portable=True) == 1
+    assert AB.exact_mode(torch.bfloat16, d=128) == 1 and AB.exact_mode(torch.float16, d=32) == 2
+    assert AB.exact_mode(torch.float32) == 0
+    monkeypatch.setattr(AB, "_rocm", lambda: True)
+    assert AB.exact_mode(torch.float16) == 1

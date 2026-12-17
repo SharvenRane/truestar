@@ -124,3 +124,155 @@ def test_a_k_block_pick_that_changes_the_bits_is_refused(monkeypatch, tmp_path):
         out = ck(**ins)
     assert torch.equal(out, ref)
     K.clear_memory_cache()
+
+
+@gpu
+def test_a_refused_pick_falls_to_the_next_fastest_tile_with_the_default_bits(monkeypatch, tmp_path):
+    """Fail before / pass after (S1 GPT-124M and ViT-B/16 weight gradients on an L40S, 2026-12-10):
+    the search's fastest tile moved the K block and failed the seeded bitwise check, and the launch
+    fell to the default although a tile on the default's own K walk had timed faster than it. Now
+    the next fastest timed tiles that beat the default are checked the same way and the first that
+    gives the default's bits runs (no TS1790 then); the output is the default's bit for bit. The
+    mismatch of the moved pick is planted in the comparison, as in the test above."""
+    import warnings
+    monkeypatch.setenv("TRUESTAR_CACHE_DIR", str(tmp_path))
+    monkeypatch.setenv("TRUESTAR_TUNE", "on")
+    K.clear_memory_cache()
+    KC.FOLDED_CHECKED.clear()
+    kern, ins = linear(256, 2048, rows=4096), data(4096, 256, 2048, "bfloat16")
+    probe = K.compile(kern, "cuda", tune=False, deterministic=False)
+    ref = probe(**ins)
+    p, env = plan_env(probe)
+    d = tb.default_config(p, env)
+    bad = dict(d, BK=32 if d["BK"] != 32 else 64)
+    good = next(c for c in tb.order_candidates(p, env)
+                if c != d and c.get("BK") == d["BK"] and tb.order_key(p, env, c) == tb.order_key(p, env, d))
+    assert tb.moves_kblock(p, env, bad) and not tb.moves_kblock(p, env, good)
+    real_same = KC.CompiledKernel._same_output
+    asked = []
+
+    def same(self, got, L, ip, a, b, piece=None):
+        asked.append(b)
+        return False if b == bad else real_same(self, got, L, ip, a, b, piece)
+    monkeypatch.setattr(KC.CompiledKernel, "_same_output", same)
+    monkeypatch.setattr(tb, "order_candidates", lambda p, env: [tb.default_config(p, env), bad, good])
+    real = tune.search
+
+    def search(make, cands, budget=None):
+        rec = real(make, cands, budget)[1]
+        # the timing ranks bad first, then good, then the default (planted: timing is not the subject)
+        rec["timed"] = [[cands[0], 3.0], [cands[1], 1.0], [cands[2], 2.0]]
+        rec["default_ms"], rec["best_ms"] = 3.0, 1.0
+        return cands[1], rec
+    monkeypatch.setattr(tune, "search", search)
+    n = len(tune.stats.log)
+    ck = K.compile(kern, "cuda", tune=True, deterministic=False)
+    with warnings.catch_warnings(record=True) as seen:
+        warnings.simplefilter("always")
+        out = ck(**ins)
+    assert torch.equal(out, ref)
+    assert ck.launch_configs()[0][1] == good
+    assert asked[:2] == [bad, good]
+    r = tune.stats.log[n]
+    assert r["order_check"].startswith("failed for the fastest tile") and r["kept_ms"] == 2.0
+    assert not any(issubclass(w.category, KC.FoldedTileRefused) for w in seen)
+    K.clear_memory_cache()
+    KC.FOLDED_CHECKED.clear()
+
+
+@gpu
+def test_the_next_tiles_on_the_default_k_walk_are_checked_first(monkeypatch, tmp_path):
+    """Fail before / pass after (S1 GPT-124M %d_mul_71 on an L40S, 2026-12-10): after the refused
+    pick the three next fastest timed tiles all moved the K block, so the three checks failed and the
+    default (0.79 ms) ran although a tile on its own K walk had timed 0.33 ms. Now the tiles on the
+    default's K walk are checked first: with four faster K moving tiles planted ahead of the good
+    one, the good one is the first checked and runs."""
+    import warnings
+    monkeypatch.setenv("TRUESTAR_CACHE_DIR", str(tmp_path))
+    monkeypatch.setenv("TRUESTAR_TUNE", "on")
+    K.clear_memory_cache()
+    KC.FOLDED_CHECKED.clear()
+    kern, ins = linear(256, 2048, rows=4096), data(4096, 256, 2048, "bfloat16")
+    probe = K.compile(kern, "cuda", tune=False, deterministic=False)
+    ref = probe(**ins)
+    p, env = plan_env(probe)
+    d = tb.default_config(p, env)
+    bad = dict(d, BK=32 if d["BK"] != 32 else 64)
+    good = next(c for c in tb.order_candidates(p, env)
+                if c != d and c.get("BK") == d["BK"] and tb.order_key(p, env, c) == tb.order_key(p, env, d))
+    movers = [dict(bad, num_stages=s) for s in (1, 2, 4, 5)]
+    assert all(tb.moves_kblock(p, env, c) for c in movers) and not tb.moves_kblock(p, env, good)
+    assert KC.FOLDED_NEXT_TRIES < len(movers)
+    real_same = KC.CompiledKernel._same_output
+    asked = []
+
+    def same(self, got, L, ip, a, b, piece=None):
+        asked.append(b)
+        return False if b == bad or b in movers else real_same(self, got, L, ip, a, b, piece)
+    monkeypatch.setattr(KC.CompiledKernel, "_same_output", same)
+    monkeypatch.setattr(tb, "order_candidates", lambda p, env: [tb.default_config(p, env), bad, good])
+    real = tune.search
+
+    def search(make, cands, budget=None):
+        rec = real(make, cands, budget)[1]
+        # planted timing: bad, then the four K moving tiles, then good, then the default
+        rec["timed"] = [[cands[0], 3.0], [cands[1], 1.0], [cands[2], 2.0]] + [[c, 1.1 + 0.1 * i]
+                                                                               for i, c in enumerate(movers)]
+        rec["default_ms"], rec["best_ms"] = 3.0, 1.0
+        return cands[1], rec
+    monkeypatch.setattr(tune, "search", search)
+    n = len(tune.stats.log)
+    ck = K.compile(kern, "cuda", tune=True, deterministic=False)
+    with warnings.catch_warnings(record=True) as seen:
+        warnings.simplefilter("always")
+        out = ck(**ins)
+    assert torch.equal(out, ref)
+    assert ck.launch_configs()[0][1] == good
+    assert asked[:2] == [bad, good]
+    r = tune.stats.log[n]
+    assert r["kept_ms"] == 2.0 and [c for c, _, _ in r["next_checked"]] == [good]
+    assert not any(issubclass(w.category, KC.FoldedTileRefused) for w in seen)
+    K.clear_memory_cache()
+    KC.FOLDED_CHECKED.clear()
+
+
+@gpu
+def test_no_tile_faster_than_the_default_with_its_bits_keeps_the_default(monkeypatch, tmp_path):
+    """The same search where the only other timed tile is slower than the default: nothing more is
+    checked, the default runs and TS1790 names the refused pick, as before."""
+    monkeypatch.setenv("TRUESTAR_CACHE_DIR", str(tmp_path))
+    monkeypatch.setenv("TRUESTAR_TUNE", "on")
+    K.clear_memory_cache()
+    KC.FOLDED_CHECKED.clear()
+    kern, ins = linear(256, 2048, rows=4096), data(4096, 256, 2048, "bfloat16")
+    probe = K.compile(kern, "cuda", tune=False, deterministic=False)
+    ref = probe(**ins)
+    p, env = plan_env(probe)
+    d = tb.default_config(p, env)
+    bad = dict(d, BK=32 if d["BK"] != 32 else 64)
+    good = next(c for c in tb.order_candidates(p, env)
+                if c != d and c.get("BK") == d["BK"] and tb.order_key(p, env, c) == tb.order_key(p, env, d))
+    real_same = KC.CompiledKernel._same_output
+    asked = []
+
+    def same(self, got, L, ip, a, b, piece=None):
+        asked.append(b)
+        return False if b == bad else real_same(self, got, L, ip, a, b, piece)
+    monkeypatch.setattr(KC.CompiledKernel, "_same_output", same)
+    monkeypatch.setattr(tb, "order_candidates", lambda p, env: [tb.default_config(p, env), bad, good])
+    real = tune.search
+
+    def search(make, cands, budget=None):
+        rec = real(make, cands, budget)[1]
+        rec["timed"] = [[cands[0], 2.0], [cands[1], 1.0], [cands[2], 2.5]]
+        rec["default_ms"], rec["best_ms"] = 2.0, 1.0
+        return cands[1], rec
+    monkeypatch.setattr(tune, "search", search)
+    ck = K.compile(kern, "cuda", tune=True, deterministic=False)
+    with pytest.warns(KC.FoldedTileRefused, match="TS1790"):
+        out = ck(**ins)
+    assert torch.equal(out, ref)
+    assert ck.launch_configs()[0][1] == d
+    assert asked == [bad]
+    K.clear_memory_cache()
+    KC.FOLDED_CHECKED.clear()

@@ -29,6 +29,12 @@ step and the one device step perform the same additions in the same order: bitwi
 construction, for every tp = W * 2^a whose 2^a divides G, on any device whose elementwise float multiply and add
 are IEEE round to nearest (with `leaf="exact"`).
 
+Batched matmuls inside the model (attention scores and weighted values) do not split a reduction
+across ranks, but a rank holding one head of four still computes them at another batch count, and
+torch's batched matmul may give a head other bits at another batch count (it does on arm64). The
+tree step runs them under TreeBatchedMatmul: each output a pairwise tree of single multiplies, its bits
+independent of the batch, so both arms compute every head the same way.
+
 Scope: tp layouts (dp=1, ga=1, sp=0). Data parallel and gradient accumulation split the batch, so
 their equality is a batch invariance question for every op of the model (norms, attention), not
 only for the linear layers; it is not claimed here.
@@ -163,6 +169,64 @@ def group_roots(a: torch.Tensor, b: torch.Tensor, parts: int, groups: int, leaf:
         if a.shape[1] and tree_kernel.fused_usable(a, b, a.shape[1] // parts // groups):
             return tree_kernel.group_roots(a, b, parts, groups)
     return ptree(contract_groups(a, b, parts, groups, leaf, tile), 1)
+
+
+def batched_tree(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
+    """a [..., M, K] times b [..., K, N] (the same batch shape): every output a pairwise tree over K of
+    single IEEE multiplies. Each element's bits depend only on its own row of `a` and column of `b`,
+    never on the batch count or the other heads, so one attention head alone gives the bits it has
+    inside a batch of heads on any ISA (torch's batched matmul does not promise that, and on arm64
+    does not hold it: tests/test_torch_arm64_repros.py)."""
+    m, k, n = a.shape[-2], a.shape[-1], b.shape[-1]
+    batch = a.shape[:-2]
+    a3, b3 = a.reshape(-1, m, k), b.reshape(-1, k, n)
+    out = a.new_zeros((a3.shape[0], m, n))
+    if k == 0 or out.numel() == 0:
+        return out.reshape(*batch, m, n)
+    if m * k * n <= (1 << 24):
+        per = (1 << 24) // (m * k * n)                      # batch entries per chunk
+        for i in range(0, a3.shape[0], per):
+            out[i:i + per] = ptree(a3[i:i + per].unsqueeze(3) * b3[i:i + per].unsqueeze(1), 2)
+    else:
+        step = _rows_per_chunk(m, k, n)
+        for i in range(a3.shape[0]):
+            for r in range(0, m, step):
+                out[i, r:r + step] = ptree(a3[i, r:r + step].unsqueeze(2) * b3[i].unsqueeze(0), 1)
+    return out.reshape(*batch, m, n)
+
+
+class _TreeBmm(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, a, b):
+        ctx.save_for_backward(a, b)
+        return batched_tree(a, b)
+
+    @staticmethod
+    def backward(ctx, g):
+        a, b = ctx.saved_tensors
+        ga = batched_tree(g, b.transpose(-1, -2)) if ctx.needs_input_grad[0] else None
+        gb = batched_tree(a.transpose(-1, -2), g) if ctx.needs_input_grad[1] else None
+        return ga, gb
+
+
+_BATCHED = (torch.matmul, torch.bmm, torch.Tensor.matmul, torch.Tensor.__matmul__, torch.Tensor.bmm)
+
+
+class TreeBatchedMatmul(torch.overrides.TorchFunctionMode):
+    """Inside it, a batched matmul of two floating tensors of 3 or more dims with one batch shape (the
+    attention scores q @ k^T and the weighted values p @ v) runs as `batched_tree`, forward and
+    backward. The tree step runs under it in both arms, so a head's bits are the same whether its rank
+    holds one head or all of them. Other matmuls (broadcast batches, a matrix times a vector) run as
+    they are."""
+
+    def __torch_function__(self, func, types, args=(), kwargs=None):
+        if func in _BATCHED and not kwargs and len(args) == 2:
+            a, b = args
+            if (torch.is_tensor(a) and torch.is_tensor(b) and a.dim() >= 3 and a.dim() == b.dim()
+                    and a.shape[:-2] == b.shape[:-2] and a.shape[-1] == b.shape[-2]
+                    and a.dtype == b.dtype and a.is_floating_point()):
+                return _TreeBmm.apply(a, b)
+        return func(*args, **(kwargs or {}))
 
 
 def tree_rows(t: torch.Tensor, groups: int) -> torch.Tensor:
@@ -400,7 +464,11 @@ def run_step(model: nn.Module, inputs: Sequence, targets, loss, plan: Plan, *, o
     elif tp > 1:
         from .runtime import RankRecord, _install_plan
         _install_plan(model, plan, Layout(tp=tp), comm, rank, set(), RankRecord(rank, rank, 0))
-    out = model(*inputs)
+    if tree:
+        with TreeBatchedMatmul():
+            out = model(*inputs)
+    else:
+        out = model(*inputs)
     lval = loss.sum(out, targets) / loss.count(targets).to(out.dtype)
     lval.backward()
     params = [(n, p) for n, p in model.named_parameters()]

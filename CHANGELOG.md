@@ -4,6 +4,325 @@ All notable changes are listed here. Versions follow semantic versioning
 (docs/QUALITY_BAR.md, never introduce #9). Numbers come from the dated status log in
 [docs/QUALITY_BAR.md](docs/QUALITY_BAR.md).
 
+## 0.6.0 (2026-12-16)
+
+### Cross entropy keeps the target class gradient at any margin
+
+- **Bits changed.** Cross entropy lost the gradient of the correct class when the model was very
+  confident: in float32, bfloat16 and float16 from a margin of about 17 between the correct class's
+  logit and the others (wrong by up to 93 percent near it, exactly 0 from about 20), in float64 from
+  about 37 (0 by 40), and the reported loss of such rows was 0. Every path computed `p_t - 1` or
+  `log(sum)` after `1 + rest` had rounded to 1. Now the entry whose probability is above one half
+  takes `-(sum of the other probabilities)` for its gradient and `log1p(other / p_t)` for its loss
+  (new `truestar.softmax_stable`): the IR reference, the log_softmax and fused cross entropy
+  gradient rules, the linear cross entropy lowering, the CPU index functions, the compiled log_softmax
+  kernel (a third reduction) and the CUDA row kernel. Every other entry keeps its operations and so
+  its bits. grad_check's float64 reference runs under the same forms, so it now flags torch's own
+  cross entropy on such rows (TS182). tests/test_ce_stable.py.
+
+### Order free sums are checked against their own proven bound
+
+- In same bits mode (`order_free=True`, `same_bits=True`, `policy_invariant=True`), a kernel output
+  that is one order free sum was compared with float64 by a relative tolerance, so a correct sum
+  whose row cancels (the row sum of a layer norm output, about 1e-6 from terms of size 1 to 60) was
+  refused with TS200 as a code generator bug. It is now held to the osum's proven bound, n 2^(L-1)
+  plus half an ulp (docs/TOLERANCE.md, Order free sums): such a sum is returned and warns once per
+  kernel with the new TS212 `kernel_osum_cancels`, naming the row, the error, the bound and the
+  condition number. The check is also stricter where rows do not cancel: an osum off by more than its
+  bound is refused even inside the old tolerance. SEM-OSUM-3 changed from refused to returned within
+  its bound with TS212. Use `order_free="binned"` for the exact sum rounded once.
+  tests/test_osum_bar.py.
+
+### Several training steps per call
+
+- `CompiledTrainStep(step, device, graph=True, repeat=N)` runs N steps per call and, with a graph,
+  records the N steps in one CUDA graph: a call is one replay, with no Python and no host launch work
+  per step. Every step launches the kernels of a single step on the values the previous step left, so
+  the params, optimizer state and loss after N steps of one call have the bits of N calls of a
+  `repeat=1` step; the capture check compares the first replay with N plain steps. A batch tensor
+  of the step's rank is read by every step, one with a leading dim of N gives step k its slice `[k]`,
+  and `lr` is a float or N values. Branched replay records every step's values afresh
+  (`Recorder.new_call`). Default `repeat=1` is unchanged. tests/test_train_repeat.py.
+- Small float32 products of the compiled linear cross entropy (fused_ce `small_fit`) take tiles down
+  to 16 x 16 until they have 64 programs: the logits of a 64 row, 10 class head over 512 features ran
+  as one 64 x 64 program, 60 us of the 160 us S6 training step on an L40S, now 15.6 us. Only BM and BN
+  move; the K walk and so the bits are the table's. tests/test_lce_small_tiles.py.
+- Strict float32 contractions on GPUs with more SMs than the 70 SM reference (`_wide_sm_ieee`): a
+  launch with at most a quarter wave of programs halves its tile, down to 16, until it fills the SMs
+  once. The S6 step's 512 x 512 weight gradient with the AdamW update in its epilogue ran 32
+  programs on 142 SMs, 26.5 us, now 8.5 us. Only BM, BN and the warps move (no split K), so the bits
+  are the reference tile's; the reference plans and the kernel set digest do not change.
+  tests/test_wide_sm_tiles.py.
+- Branched replay orders a plain copy node outside the plan's steps on the bytes it reads and writes
+  (compiler/branched.py `copy_accesses`) instead of as a barrier. Every step of a captured training
+  step ended with two such barriers, the index check flag copied to pinned host memory and the
+  conversion before it, so a repeat=N graph could not start a step's first products while the step
+  before still ran its grad norm tail. A bool flag is now copied as it is (compiler/runtime.py), one
+  copy node and no conversion kernel. S6 MLP on an L40S, 100 steps per graph: AdamW 106 to 87 us per
+  step, SGD 101 to 80 us. The kernels and their bits do not change. tests/test_branched_copies.py.
+- The mean loss of the compiled linear cross entropy (the sum of the row losses over the count) is a
+  declared part of its own (`branched.declare`) when the products declare none (the torch 2.15
+  default, `lce_parts_on` false), so in a branched replay the products after the step wait for its
+  gradients and not for its loss: the S6 MLP step, 100 per graph on an L40S, 4.4 us (AdamW) and 3.9
+  us (SGD) less per step than the same ops undeclared. The same torch ops in their out forms, the
+  same bits. tests/test_lce_loss_part.py.
+- **Bits changed.** The logits of a small strict float32 head (fused_ce `ksplit_of`,
+  `_lce_gemm_ks`): a head of at most 64 classes, with no accumulate and no scale, splits its
+  sum over k into up to 8 chunks of at least 32, each one fused multiply add chain over its k
+  ascending, the chunk sums added in one fixed order in the same program. The split count follows the
+  classes and k only, so a row's bits do not depend on its batch or the GPU. L40S: the S6 head (64 x 10 over 512) 15.6
+  to 8.2 us; 33 x 7 over 1000 36.5 to 17.5 us. tests/test_lce_ksplit.py.
+
+### Same bits mode: one answer on the CPU and the GPU for fused kernels
+
+- In same bits mode (`deterministic=True` with `math="round_once"`, the referee's and the cross
+  vendor mode's set) the 'cpu' backend computes every add, sub, mul, div, maximum and minimum as one
+  IEEE float32 operation with float32 constants, as the Triton kernel does, and both backends store
+  every NaN of a float output as the canonical quiet NaN. Before, a fused float32 kernel such as
+  `sigmoid(x) - x / 3` or a layer norm gave 1 ulp other bits on the CPU than on an L4 or an A10G on
+  8 to 48 percent of the elements (the numba kernel kept intermediates in float64 until the store;
+  neither side contracted anything), and NaN bits differed (Triton float32 0x7FFFFFFF, numba bfloat16
+  0xFFFF). Measured on an L4: 120 of 162 probe cases differed, 0 after. Bits change in this mode only:
+  CPU kernel values and NaN bits on both backends; the default mode, round_once alone and
+  deterministic alone keep their kernel bodies and numba keys. The Triton prelude every generated
+  kernel carries gains the one helper (`_ts_to_f32c`), so every generated kernel's source hash and
+  the kernel set digest change (71079ef4e7dadbae868a3ae0 to bd23086739ae91aedabcdd4b,
+  canonical env); outside same bits mode the helper is never called. docs/ROUND_ONCE.md ("Fused kernels in same bits
+  mode"), tests/test_same_bits_fused.py.
+
+### A 16 bit argmax is judged by value within a proven band
+
+- The end to end check compared an argmax (argmin) index of a float16 or bfloat16 program with
+  float64's at tolerance 0, so a correct kernel was refused when two values float64 tells apart are
+  equal after 16 bit rounding: the first index wins there (SEM-ARGMAX-2, as torch does). gptfast
+  generation at batch 32 hit it (two logits 0.0057 apart, both 2.1875 in bfloat16). An index is now
+  accepted when its float64 value lies within half a working dtype step at the float64 extreme plus
+  the error bound of the kernel that produced the values (its region check tolerance), named as a
+  near tie (TS783, `near_ties`) and replayed downstream; outside the band it is refused with the rule
+  in the message. The band holds no measured term. float32 keeps the noise verdict. docs/SEMANTICS.md
+  SEM-ARGMAX-6, tests/test_argmax_tie_16bit.py.
+
+### Split KV decode skips key blocks masked for every row
+
+- A split KV decode attention whose score is masked to minus infinity by conditions that do not read the
+  scores (a static cache with a position mask, a bool attention mask) now tests each key
+  block before reading its keys: when every score of the
+  block is masked for every row of the program, the block is skipped (kernel/triton_backend
+  `DECODE_SKIP_MASKED`). A skipped block adds nothing to the online softmax (its exponentials are zero
+  and its running maximum stays), so the output is the same bits as the full walk. The test reads only
+  the mask (with the scores taken as zero); the keys, the values and both products of a skipped block
+  are not read or run. gptfast
+  decode at batch 32 with 2048 cache slots and 1025 live: attention 181 to 92.5 us per layer, the step
+  3.247 to 2.562 ms; batch 8 1.935 to 1.732 ms (L40S, clocks 1500 MHz, graphed, dev timing). Bits
+  change for split KV decode kernels with a mask (one more branch); outputs do not.
+  tests/test_decode_skip_masked.py.
+
+### Paged attention on 16 bit pools runs its own kernel
+
+- `truestar::paged_attention` with float16 or bfloat16 query and pools on CUDA ran the float64
+  reference rounded, which reads the table on the host, so a compiled program holding it could not be
+  graphed (TS800). It now runs a chunked kernel (serve/paged.py `_cuda16`): the row's blocks in chunks
+  of `PAGED_CHUNK_KEYS` slots, one program per (row, KV head, chunk) with the group's query heads on
+  tensor core products, then the chunks merged in order. The chunks follow the row's own position, so
+  a row has the same bits alone, batched, under any table width or pool. float32 keeps its kernel and
+  its bits. tests/test_paged_16bit.py.
+
+### Grouped query attention layers split a shared mask once
+
+- Layers that pass the same attention mask to grouped query attention (enable_gqa) now share one
+  split of it (ir/importer.py `_gqa_grouped`). One split per layer gave a bool mask one cast per layer
+  to the float form kernels load: eight launches per gptfast decode step. Plans change (fewer steps);
+  kernels and outputs do not. tests/test_gqa_mask_once.py.
+
+### index_select and embedding rows as a plain row copy
+
+- index_select of a contiguous tensor by a contiguous index, and ``x[i]`` with one index tensor on
+  dim 0 (an embedding), run a row copy kernel (compiler/gather_native `TAKE_ROWS`): the input seen as
+  [A, N, C], one load of the index per row. The general gather kernel unravels five row dims per
+  element and took 21 us for one row of a [2048, 64] rotary table and 7 us for one causal mask row;
+  the row copy takes 2.4 and 2.3 us (an 8 row embedding 8.3 to 3.1 us; L40S, 1500 MHz, graphed). The
+  same bounds rule and flag; a copy changes no bit. tests/test_gather_native.py.
+
+### argmax and argmin of a few long rows run in chunks
+
+- argmax and argmin over at most 128 rows of at least 4096 elements (a decode step's vocabulary) run
+  in chunks of 2048 per program, each chunk reduced by the one program rule, then the chunks merged in
+  order (compiler/gather_native `ARG_SPLIT_CHUNK`): the first extreme, NaN first, the same index as
+  the one program walk. One program per row read 32000 logits alone: 28.5 us at batch 8, now 12.7 us.
+  tests/test_gather_native.py.
+
+### Data loader (A8)
+
+- Process workers run on `truestar.data.workers.WorkerPool`: one pipe per worker, a job goes to the
+  worker with the fewest unanswered jobs, and the loader reads a job's answer from its own worker's
+  pipe. No queue or manager threads, so the main process spends far less per batch; float32 rows of
+  128 features (batch 256) went from about 1.1 to 2.0 million samples/s with 2 to 8 workers on an
+  8 vCPU L40S host (dev timing). A dead worker still raises TS1384.
+- Process workers start the next epoch's first batches while the current epoch drains; the next
+  iteration uses them only when it asks for exactly those jobs.
+- With `pin_memory=True` and a `device`, shared memory slots are page locked once and batches are
+  copied to the device straight from their slot (no staging copy); a slot is reused only after an
+  event behind its copy says the device has read it.
+- `Loader(device_scale={field: s})`: a uint8, int8 or int16 field ships as it is and becomes float32
+  `field * float32(s)` where the batch lands, bit equal to the same product in numpy (every value of
+  each dtype tested on the GPU; every image of both A8 JPEG data sets checked batch for batch). JPEG
+  224 px, batch 64, 4 workers to CUDA: 4.5k to 8.4k or more samples/s, because the float32 multiply of
+  the transposed image was 70 percent of each worker's per sample time (dev timing).
+- Whole batch reads (`ArraySource.get_batch`) and `RandomCropFlip.batch` build their output in the
+  worker's shared memory slot, so the batch is not copied again. Bits unchanged.
+
+### CPU bits on arm64 (row J4)
+
+The CPU bits corpus ran on a Graviton3 (c7g, arm64) and on x86_64 from the same tree. The release
+bits set (8 cases) and the self test (7) matched; two differences were bugs, fixed here:
+
+* A cast of a NaN to bfloat16 (and float16) now has defined bits (SEM-CAST-5): the sign and the top
+  payload bits, quiet. PyTorch's x86 vector conversion gave 0xFFFF for every bfloat16 NaN and arm64
+  0x7FC0, so the witness case cast_bf16/halfway_overflow differed. Its recorded x86 output changes
+  from 0xFFFF0000 to 0x7FC00000 (witness corpus.json regenerated for that case only); the kernel
+  set digest is not affected.
+* `erfinv` folded at import (Gemma 3n's cut) is now Truestar's own correctly rounded float64 value
+  (`importer_current.erfinv64`), not torch's, which follows the C library: erfinv(0.9) was
+  1.1630870719457722 on x86_64 and 1.163087071945772 on arm64, so zoo/op/gaussian_cut had another
+  kernel constant and the kernel set digest differed between the two.
+* A float32 division or square root of Truestar's own CPU kernels with the NaN rule on now stores
+  0x7FC00000 for every NaN on both instruction sets: the rule's sqrt helper replaced `_bsqrt`, which
+  already stored that NaN, and gave 0xFFC00000 on arm64. test_cpu_nan_rule's division and sqrt rows
+  were stale against the plain store and now expect the canonical NaN on every machine.
+* The half precision lookup tables built a NaN rule helper (`_nmul`) into a generator that never
+  defines it; on arm64 that was a NameError at compile time. The table generator now has the rule off.
+* `truestar import gguf|mlx` printed a TypeError traceback for every refused file: its except clause
+  named `CodedError`, a mixin and not an exception class. It prints the TS code again (found by the
+  doc shell checks).
+* Measured torch differences on arm64 (torch 2.15.0+cpu, Graviton3), not Truestar bugs: float32
+  tanh up to 1324 ulp off (0.56 on x86_64), log up to 102760 ulp, float16 conv2d accumulating
+  narrower than float32 (0.0023 of the sum of |a w|, 0.00012 on x86_64), and float64 tan flushing a
+  subnormal argument to 0. Truestar's checks rightly call the models built on them SUSPECT. The
+  tests that assert a clean verdict for such a model, and one more whose cause is torch's (the gemm
+  prefilter defers torch's float32 F.linear, whose rms error is 1.7 times x86_64's; plain repros in
+  tests/test_torch_arm64_repros.py), are strict expected failures on arm64 only, so a torch that
+  fixes them fails the suite until the mark is removed.
+* The tree step (truestar.parallel.tree) at tp=4, 6 and 8 holds one attention head per rank, and
+  torch's float32 batched matmul gives a head alone other bits than the same head among 4 on arm64
+  (167 of 512 scores; repro in tests/test_torch_arm64_repros.py), so the tp step was not bitwise the
+  one device step there. The tree step now runs every batched matmul of the model (attention scores
+  and weighted values, forward and backward) as `batched_tree` under `TreeBatchedMatmul`: each output
+  a pairwise tree of single multiplies, whose bits do not depend on the batch count on any ISA. The
+  plain step is unchanged. The strict expected failures at tp=4, 6 and 8 are gone.
+* torch.randn of one seed gives other bits on arm64 than on x86_64. The compiled CPU Muon check ran
+  on other data per instruction set; on the Graviton's data it was refused on both (next item). The
+  check now draws its inputs from torch.rand, the same bits everywhere; the Graviton's are kept in
+  tests/data/muon_bf16_tie_inputs.pt.
+
+### 16 bit roundings are decisions of the noise verdict
+
+* A cast of a float32 value to bfloat16 or float16 in a verified float32 step picks a point of the
+  16 bit grid. A correct float32 operand can round to another point than float64's operand, and
+  everything after it moves by whole 16 bit steps: a Muon step with bfloat16 Newton Schulz
+  iterations was refused end to end (3e-4 against a bar of 1.9e-6) while every region matched its
+  own reference. The verified call now records each pick: a stored rounding from the stored value,
+  one folded into its readers from the stored operand rounded as the readers round it, and one
+  fused inside a kernel from a float32 evaluation of that kernel's group on the values it read.
+  The noise verdict judges every pick that differs from float64's like a comparison: the distance
+  from the float64 operand to the edge of the interval that rounds to the pick, relative to the
+  operand's rms, must be within 8 times the float32 evaluation's noise. Then it is a near tie,
+  replayed in both references and named in a TS783 warning; else it is refused. No bar moves. On
+  the saved Graviton Muon inputs: 7 picks in 5 roundings, the largest 1.6e-7 of the rms from its
+  edge against a noise of 7e-7 to 2.3e-6.
+
+### Tighter accumulation bound of 16 bit sums (row J6, DUET-146)
+
+* `verify.magnitude_kernel` sizes a sum of exact 16 bit terms by the smaller of its older bound and a
+  grid bound (docs/KERNEL_IR.md, Grid bound): planted sums 1% or 3% wrong that passed fall from 40
+  of 273 to 4, with 0 false refusals of 9540 correct outputs. No bound is loosened: the new size is
+  the minimum of the two. `scripts/checker_sum_sweep.py --parts gridprobe` measures every float32
+  order and matrix unit model against it. GPU sweep (`--parts gpu`, L40S, Triton 3.9, head and the
+  parent commit on the same rows): Truestar's own kernels refuse 0 of 2520 correct outputs on both,
+  wrong outputs over the plain tolerance that pass fall from 1255 to 655 of 6254, and 0 of 360
+  float32 accumulators of its sums lie above the grid bound. torch's default cuBLAS (reduced
+  precision reduction on) is refused at K 4096 on cancelling data: bfloat16 already at the parent,
+  float16 now too (6 more); with the flag off every one of those products passes.
+* The GPU sweep's 655 false passes, by cause: 224 were the sweep's own measure, which judged an
+  element that overflowed to the correctly rounded infinity as wrong (the sweep now measures with
+  the stored dtype, as the check does; 184 of those were the correct output bit for bit). An output
+  that is its sum is now held to its grid bound once plus its store's rounding, not twice the bound:
+  16 more refused, 0 correct outputs refused. Of the 415 left, about 200 planted errors sit below the
+  hardware's own rounding error on the same data (the L40S's own float32 accumulation, float32 orders
+  and matrix unit models), and no sound check can catch them; the rest lie inside the order free
+  worst case of a correct float32 accumulator, which a tighter probabilistic bound would only close by
+  refusing correct tensor core outputs (the L40S's own matmul at K 4096 is up to 16 times over it).
+
+### Docs that run with their output (row A10d)
+
+* `scripts/check_docs_snippets.py` runs the shell commands of every page, not only a listed set,
+  and holds each to the output the page shows for it (transcript lines under a `$ ` line, or the
+  `text` block after the shell block): every shown line in order, `...` skipping lines.
+* Found by those runs: `truestar attest wrap` refused every manifest `scripts/kernel_diff.py` writes
+  (its format 2, TS2125); it accepts formats 1 and 2, which share the digest.
+
+### A later process reuses the float64 check of the first (check receipt)
+
+- **Default changed.** The float64 check runs on the first ever call of an exact compile cache key;
+  its record is sealed with a check receipt (key file TRUESTAR_RECEIPT_KEY_FILE, default
+  ~/.config/truestar/receipt.key), and a later process with the same key, toolchain and binaries reuses
+  the receipt instead of checking again (TS1356). A broken seal is refused (TS1357).
+  `TRUESTAR_RECHECK=1` checks the first call of every process again, as before. The record also
+  carries the check's noise verdict, which a reused first call reports. Warm and load rows 0.27 to
+  0.73 s faster on the A1 A/B, cold unchanged; kernels and bits unchanged.
+
+### 16 bit conv cotangents stored channels last where their gradients read them
+
+- The kernel that computes a 16 bit conv's cotangent (the relu backward after a strided conv) now
+  stores it channels last, so the input and weight gradients read one layout and no permute copy
+  runs; batch norm backward cotangents stay NCHW. Neutral on the resnet50 plain call and graph rows;
+  outputs and bits unchanged. `TRUESTAR_FUSE_SKIP=cotcl` turns it off. tests/test_cot_channels_last.py.
+
+### S1 rows: grouped 16 bit linear cross entropy, refused tuning picks keep looking
+
+- **Bits changed** (kernel set 8030a401369bc764987e0bb4, by the new kernel only; outputs unchanged). A
+  16 bit linear cross entropy over many blocks holds the gradient of up to 256 MiB of blocks, runs dx
+  once over the group and dw through one kernel that keeps each block's chain and its add to the
+  running sum: the GPT-124M head goes from 35.3 to 18.9 ms with the same outputs, the S1 step from
+  99.2 to 82.7 ms. A tuned tile refused by the seeded bitwise check now falls to the next fastest timed
+  tile that gives the default's bits (the default's K walk first) instead of the default tile (TS1790).
+  The branch decision diagnosis keeps only each decision and its operands, so the GPT-124M step needs
+  about the plain run's peak instead of 160 GiB. tests/test_lce_group.py, test_kblock.py,
+  test_flips_budget.py.
+
+### Fixed: a two layer masked model no longer reads the next layer's attention before it is written
+
+- With mask live ranges, the grouping passes join layer 2's mask range reductions into layer 1's
+  kernel. The kernel's head output then handed every node of the kernel to its readers' region
+  check, so layer 1's attention kernel took in layer 2's attention and read its q, k and v before
+  they were written ("reads slot ... before any step writes it" at build; 38 Hugging Face models on
+  CUDA). Each output of such a kernel now carries only its own nodes. No kernel source changes.
+  tests/test_attention_mask_ranges.py (a GPT-2 two layer model; fails before).
+
+### Known issues
+
+- **JAX out of memory rows in the S3 and S8 bench sets.** On the 48 GB L40S the JAX side raises
+  RESOURCE_EXHAUSTED on the S3 S16384 rows (40.00 GiB allocation), on the S8 T4096 and T8192 rows
+  (38.28 GiB) and, in the S8 Truestar pass, "Failed to get configs for 4 out of 33 instructions". They
+  stay `error` sides and are not rated; they are a limit of the card for the rival, not a Truestar
+  result.
+- **S4 decode pass, block B1 N16384.** The torch eager CUDA graph side of that row raises a device side
+  assert (`index_copy_(): index out of bounds`) and the pass exits 1. It repeats on a rerun. The fault
+  is on the benchmark harness side as far as known; it is not triaged.
+- **torch 2.11 with Triton 3.6, tests/test_kernel_tune.py.** The second process reuse test fails on its
+  last line: Triton 3.6.0 is not on the list of Triton versions whose launcher the lean launch calls
+  (3.7.1, 3.8.0, 3.9.0), so each process warns once and keeps Triton's launcher. It fails the same way at
+  0.3.0 and passes on torch 2.15 with Triton 3.9.
+- **tests/test_lce_loss_part.py (full GPU suite).** One case (products_parts_off, s6_shape) failed in the
+  full suite on two of two runs on an L40S and passes alone and in other arrangements. The cause is not
+  reproduced. A refused part only stays one unit, so a result is never wrong; the test states a
+  performance claim.
+- **A10G (sm_86): tests/test_lumen_shipped_keys.py.** Four cases report "no shipped validation found"
+  after the sm_86 library rebuild; they pass on the CPU test box and on the L40S. The A10G
+  dependence is not found.
+- **GPU test suites at the release commit** (our own boxes; GitHub CI is CPU only). Every red of the
+  full suites passed when rerun alone on the same tree (L40S 11 of 11, A10G 10 of 10); the reds under a
+  full parallel run were host memory or time limit victims of 8 vCPU, 30 GB hosts.
+
 ## 0.5.0 (2026-12-10)
 
 ### Attention backward, 16 bit delta
@@ -28,6 +347,63 @@ All notable changes are listed here. Versions follow semantic versioning
   `_plan_tile`) stored a [BR, BC] block through [1, BC] addresses, which Triton refuses. ViT-B/16's
   step holds such a kernel (two [1] outputs from reductions over [1] buffers) and stopped at its first
   call once blocks.11 passed. Such kernels now take the row plan. tests/test_tile_lane_only.py.
+
+### CPU convolution tiles fit the vector registers without AVX-512
+
+- On x86 CPUs without AVX-512 (and on arm64) the float32 convolution's grid tile held more accumulators
+  than the chip has vector registers, so the compiler spilled them to the stack in every tap loop. The
+  narrow tile (one block of 16 channels by 6 or 4 pixels) now runs there, chosen as the matmul's narrow
+  tiles are; `TRUESTAR_MM32_NARROW` (owned by kernel/cpu_shared.py) forces either tile for both. Same
+  bits. tests/test_cpu_conv_f32_narrow.py.
+- CPU compile workers started by a cold cache warm start run at the lowest priority, so they no longer
+  take the cores of the program that started them. tests/test_cpu_procs_nice.py.
+- A CPU matmul of two float32 matrices (no batch axes) skips the broadcast steps, which the CPU linear
+  cross entropy spent time in. Same bits. tests/test_cpu_matmul_2d.py.
+
+### Large training blocks (row M9)
+
+- A grouped query attention keeps the fused attention backward: its gradient pass expands k and v to
+  the query heads instead of lowering the layer to score sized parts. Same bits.
+  tests/test_attention_grad.py.
+- A 16 bit weight gradient summed over 16384 or more terms keeps its own kernel on the full tile and its
+  optimizer update runs after it, instead of in an epilogue that held the product to a small tile
+  (`TRUESTAR_WGRAD_FUSE_MAX_K`, 0 keeps every update fused). Same bits. tests/test_wgrad_update.py.
+- New switch `TRUESTAR_PW_GRAD16`, off by default: 1 holds the float32 cotangent of a pointwise op that
+  reads a 16 bit operand in that 16 bit dtype. tests/test_pw_grad16.py.
+
+### A warm tune cache keeps the tuned tile of folded products
+
+- A folded contraction's tile check that had no GPU memory room at its launch ran the default tile from
+  then on, so a process with a warm tune cache could run the SwiGLU products slower than a cold one. The
+  check now runs again at the end of the checked first call and the tuned tile is kept; a check settled
+  there also runs before the launch fit test, so a tile with other bits is still refused with TS1790.
+  Same bits. tests/test_folded_tune.py.
+
+### Convolution networks (row M12: ResNet-50, ConvNeXt-T)
+
+- **Bits changed (kernel set digest).** A window kernel (pooling, depthwise convolution) over a channels
+  last input runs blocks of pixels by channels, so its depthwise weights and per channel loads are rows
+  of the block, not gathers. The values of every output are the same; the kernel source is new, so the
+  digest moves. tests/test_window_lane_order.py.
+- A 16 bit convolution layer that no per layer tile table names takes its input gradient tile from a
+  shape rule (kernel size, stride, channel and pixel bands) instead of one class default
+  (`TRUESTAR_CONV_TILE_RULE`, 0 keeps the default); the per image overrides for Triton 3.9 are gone.
+  Same bits. tests/test_conv_tile_rule.py.
+- With weight copies on, a convolution's momentum update stayed out of its weight gradient's last
+  pass when the copies added outputs to the momentum kernel (one launch more per layer on a toy
+  network). The update stays in that pass again. Same bits. tests/test_update_bundles_resnet.py.
+
+### Small batch float32 products can split K (switch, off by default)
+
+- New switch `TRUESTAR_LUMEN_SPLIT_SMALL_M`, off by default, which keeps every bit. On, a strict
+  float32 GEMM of 9 to 128 rows with at most 131072 outputs (M x N), A stored [M, K] and K above 256
+  sums in the declared split order (chunks of 256, chunk sums added left to right), so it runs
+  ceil(K / 256) times the blocks: on an L40S the S6 MLP at batch 64 went from 134.5 to 87.5 us graphed
+  and a 32 x 4096 x 4096 product from 148.9 to 85.9 us (dev numbers). The trade is batch size: a row
+  then has other bits when its product has 9 to 128 rows than when it has 1 to 8 or more than 128, so
+  the same input can give other bits at another batch size, and an eager run with graphs off at batch
+  64 is slower (138.6 to 182.8 us). The default stays batch invariant. tests/test_lumen_gemm_f32.py,
+  tests/test_lumen_gemm_f32_gpu.py.
 
 ### Checker depth (row 05-37)
 

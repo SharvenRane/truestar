@@ -13,19 +13,55 @@ from __future__ import annotations
 import collections
 import concurrent.futures as cf
 import concurrent.futures.process as cfp
+import math
 import weakref
 from typing import Any, Callable, Dict, Iterator, Optional
 
 import numpy as np
 
-from .collate import collate as default_collate, to_torch
+from .collate import collate as default_collate, in_slot, to_torch, usual_memory
 from .errors import DataError, raise_
 from .order import epoch_order, sample_keys, shard, usable
 from . import shm as _shm
+from .workers import WorkerPool
 from .sources import ArraySource, fingerprint_of
 
 STATE_VERSION = 1
 MODES = ("thread", "process")
+# integer fields ``device_scale`` converts: every value is exact in float32 and value x scale is exact
+# in float64, so the float32 product has one rounding wherever it runs
+SCALE_DTYPES = ("uint8", "int8", "int16")
+
+
+def _scale_spec(device_scale: Any) -> Optional[Dict[Any, np.float32]]:
+    """``device_scale`` checked: {field: float32 scale}; field None means the batch is one array."""
+    if device_scale is None:
+        return None
+    if not isinstance(device_scale, dict) or not device_scale:
+        raise_("TS1380", f"device_scale must be a non empty dict of field to scale, got {device_scale!r:.120}")
+    out: Dict[Any, np.float32] = {}
+    for k, s in device_scale.items():
+        if isinstance(k, bool) or not (k is None or isinstance(k, (int, str))):
+            raise_("TS1380", f"device_scale field {k!r} must be a tuple position (int), a dict key (str) or "
+                             "None for a batch that is one array")
+        try:
+            f = float(s)
+        except (TypeError, ValueError):
+            raise_("TS1380", f"device_scale[{k!r}] must be a number, got {s!r:.60}")
+        s32 = np.float32(f) if math.isfinite(f) and abs(f) <= float(np.finfo(np.float32).max) else None
+        if s32 is None:
+            raise_("TS1380", f"device_scale[{k!r}] = {s!r} is not a finite float32")
+        out[k] = s32
+    if None in out and len(out) > 1:
+        raise_("TS1380", "device_scale field None (the whole batch) cannot be combined with other fields")
+    return out
+
+
+def _scaled_numpy(a: np.ndarray, s: np.float32, where: str) -> np.ndarray:
+    if not isinstance(a, np.ndarray) or a.dtype.name not in SCALE_DTYPES:
+        raise_("TS1385", f"device_scale field {where} must be an array of one of {SCALE_DTYPES}, got "
+                         f"{getattr(a, 'dtype', type(a).__name__)}")
+    return np.multiply(a, s, dtype=np.float32)
 
 
 class _Job:
@@ -41,9 +77,13 @@ class _Job:
     def __call__(self, epoch: int, number: int, indices: np.ndarray):
         try:
             if self.batched:
-                batch = self.source.get_batch(indices)
                 if self.transform is None:
-                    return batch
+                    return self.source.get_batch(indices)       # gathered into the slot when filling
+                if in_slot():
+                    with usual_memory():                       # the read before the transform
+                        batch = self.source.get_batch(indices)
+                else:
+                    batch = self.source.get_batch(indices)
                 return self.transform.batch(batch, sample_keys(self.seed, epoch, indices))
             if self.transform is None:
                 samples = [self.source[int(i)] for i in indices]
@@ -73,9 +113,11 @@ def _run_in_worker(epoch: int, number: int, indices: np.ndarray):
 
 
 def _run_in_worker_shm(epoch: int, number: int, indices: np.ndarray, slot: Optional[str], size: int, keep: int):
-    if _WORKER_JOB.batched or _WORKER_JOB.collate is not None:     # no default collate to build in place
+    if _WORKER_JOB.collate is not None:     # a custom collate: nothing builds in place
         return _shm.put(_WORKER_JOB(epoch, number, indices), slot, size, keep)
-    with _shm.filling(slot, size, keep):     # the default collate builds the batch inside the slot
+    # the default collate, a whole batch read or a batch transform allocates the batch's arrays
+    # inside the slot (collate._empty); put() then finds them in place and copies nothing
+    with _shm.filling(slot, size, keep):
         batch = _WORKER_JOB(epoch, number, indices)
     return _shm.put(batch, slot, size, keep)
 
@@ -92,7 +134,14 @@ class Loader:
     tensors in page locked memory when CUDA is available (``self.pinned`` says whether it did) and
     ``device`` moves them there without blocking. ``shared_memory`` (process workers only): workers
     write batches of numeric arrays into a ring of shared memory slots that the loader maps without a
-    copy, instead of pickling them through a pipe; the batches are the same bits either way.
+    copy, instead of pickling them through a pipe; the batches are the same bits either way. With
+    ``pin_memory`` and ``device`` as well, the slots are page locked once when they are made and each
+    batch is copied to the device straight from its slot; the slot goes back to the ring only after
+    that copy has finished. ``device_scale={field: s}`` ships an integer field (uint8, int8, int16) as it is
+    and turns it into float32 ``field * float32(s)`` where the batch lands (on ``device``, else on the
+    CPU): the same bits as ``np.multiply(field, np.float32(s), dtype=np.float32)`` in the worker, with
+    a quarter of the bytes on the way for uint8 images. Process workers start the next epoch's first
+    batches while the current epoch drains.
 
     One ``for batch in loader`` serves the rest of the current epoch, then moves to the next epoch.
 
@@ -114,6 +163,9 @@ class Loader:
         device: where to move each batch, for example "cuda"; default None keeps it on the CPU.
         as_torch: True (default) gives torch tensors; False keeps numpy arrays.
         shared_memory: True (default; process workers only) passes batches through shared memory.
+        device_scale: None (default), or {field: scale} with field a tuple position (int), a dict key
+            (str), or None when a batch is one array; each such field (uint8, int8 or int16)
+            becomes float32 ``field * float32(scale)`` after the move to ``device``.
     Returns:
         The loader. Iterating it yields batches in the structure of a sample (a tensor, a tuple or a
         dict of tensors). ``len(loader)`` is the batches per epoch on this rank, ``epoch`` and
@@ -122,11 +174,12 @@ class Loader:
         (or ``with``) stops the workers.
     Raises:
         TS1380 (DataError): for a bad setting (``batch_size``, ``world``, ``rank``, ``mode``,
-            ``workers`` or ``prefetch``).
+            ``workers``, ``prefetch`` or ``device_scale``).
         TS1381 (DataError): when the source is invalid, for example an array source read out of range.
         TS1384 (DataError): while iterating, when loading a batch raised or a worker process died;
             the message names the epoch, batch and samples.
-        TS1385 (DataError): while iterating, when the default collate cannot stack the samples.
+        TS1385 (DataError): while iterating, when the default collate cannot stack the samples, or a
+            ``device_scale`` field is missing or not a uint8, int8 or int16 array.
         TS1382 (DataError): from ``load_state_dict``, when the saved position has other settings.
         TS1383 (DataError): from ``load_state_dict``, when the dataset changed.
     Example:
@@ -163,7 +216,7 @@ class Loader:
                  transform: Optional[Callable[[Any, int], Any]] = None,
                  collate: Optional[Callable[[list], Any]] = None, workers: int = 0, mode: str = "thread",
                  prefetch: int = 2, pin_memory: bool = False, device: Any = None, as_torch: bool = True,
-                 shared_memory: bool = True):
+                 shared_memory: bool = True, device_scale: Optional[Dict[Any, float]] = None):
         if not isinstance(batch_size, int) or batch_size < 1:
             raise_("TS1380", f"batch_size must be an int of at least 1, got {batch_size!r}")
         if not isinstance(world, int) or world < 1:
@@ -175,6 +228,9 @@ class Loader:
         if not isinstance(workers, int) or workers < 0 or prefetch < 1:
             raise_("TS1380", f"workers must be an int of at least 0 and prefetch at least 1, got {workers!r}, "
                              f"{prefetch!r}")
+        self.scale = _scale_spec(device_scale)
+        if self.scale is not None and device is not None and not as_torch:
+            raise_("TS1380", "device_scale with a device needs as_torch=True (numpy arrays stay on the CPU)")
         if not (hasattr(source, "__len__") and hasattr(source, "__getitem__")) or _is_array(source):
             source = ArraySource(source)
         self.source, self.batch_size, self.seed = source, batch_size, int(seed)
@@ -191,6 +247,12 @@ class Loader:
         self.shared_memory = bool(shared_memory) and mode == "process"
         self._ring: Optional[_shm.Ring] = None
         self._ring_closer = None
+        # batches copied to the device straight from a page locked slot: (event, CPU batch) until the
+        # copy is done, so the slot is not written again before the device has read it
+        self._inflight: collections.deque = collections.deque()
+        self._scale_dev: Dict[Any, Any] = {}       # (device, field) -> float32 scale tensor on the device
+        # process workers: jobs of the next epoch already submitted, (key, [(future, slot), ...])
+        self._carry: Optional[tuple] = None
         self.epoch = 0
         self.position = 0           # positions of this epoch's order consumed across all ranks
         self._order_cache = (None, None)
@@ -242,101 +304,194 @@ class Loader:
                     # created before the workers (see Ring)
                     self._ring = _shm.Ring(keep=self.workers * self.prefetch + 4)
                     self._ring_closer = weakref.finalize(self, self._ring.close)
-                self._pool = cf.ProcessPoolExecutor(self.workers, initializer=_init_worker, initargs=(self._job,))
+                    pager = _page_locker() if self.pinned and self.device is not None and self.as_torch else None
+                    if pager is not None:
+                        self._ring.lock_pages(*pager)
+                self._pool = WorkerPool(self.workers, _init_worker, (self._job,))
         return self._pool
 
-    def _finish(self, batch):
-        return to_torch(batch, self.pinned, self.device) if self.as_torch else batch
+    def _finish(self, batch, locked: bool = False):
+        if not self.as_torch:
+            return self._scale_host(batch) if self.scale is not None else batch
+        if self.device is None:
+            if self.scale is not None:
+                batch = self._scale_host(batch)
+            return to_torch(batch, self.pinned, None)
+        if locked:
+            out = self._move_from_slot(batch)
+        else:
+            out = to_torch(batch, self.pinned, self.device)
+        return self._scale_on_device(out) if self.scale is not None else out
+
+    def _fields(self, batch, fn):
+        """``batch`` with ``fn(value, field)`` applied to every ``device_scale`` field."""
+        if None in self.scale:
+            return fn(batch, None)
+        if isinstance(batch, tuple):
+            out = list(batch)
+        elif isinstance(batch, dict):
+            out = dict(batch)
+        else:
+            raise_("TS1385", f"device_scale names fields {sorted(map(repr, self.scale))} but a batch is a "
+                             f"{type(batch).__name__}, not a tuple or dict")
+        for k in self.scale:
+            try:
+                v = out[k]
+            except (IndexError, KeyError, TypeError):
+                raise_("TS1385", f"device_scale field {k!r} is not in the batch")
+            out[k] = fn(v, k)
+        return tuple(out) if isinstance(batch, tuple) else out
+
+    def _scale_host(self, batch):
+        return self._fields(batch, lambda v, k: _scaled_numpy(v, self.scale[k], repr(k)))
+
+    def _scale_on_device(self, batch):
+        import torch
+
+        def one(t, k):
+            if not isinstance(t, torch.Tensor) or str(t.dtype).replace("torch.", "") not in SCALE_DTYPES:
+                raise_("TS1385", f"device_scale field {k!r} must be an array of one of {SCALE_DTYPES}, got "
+                                 f"{getattr(t, 'dtype', type(t).__name__)}")
+            key = (t.device, k)
+            s = self._scale_dev.get(key)
+            if s is None:
+                s = self._scale_dev[key] = torch.tensor(float(self.scale[k]), dtype=torch.float32, device=t.device)
+            # uint8 x float32 tensor -> float32: each value converted exactly, one float32 product
+            # rounded to nearest; the same bits as numpy's float32 multiply (tests/test_dataio_device.py)
+            return torch.mul(t, s)
+        return self._fields(batch, one)
+
+    def _move_from_slot(self, batch):
+        """Copy a batch mapped from a page locked slot to the device with no host copy. The CPU views
+        (and so the slot) stay referenced until an event recorded after the copies says they are done."""
+        import torch
+
+        cpu = to_torch(batch, False, None)
+        dev = torch.device(self.device)
+        out = _tree_map(cpu, lambda t: t.to(dev, non_blocking=True))
+        ev = torch.cuda.Event()
+        ev.record(torch.cuda.current_stream(dev))
+        self._inflight.append((ev, cpu))
+        cap = self.workers * self.prefetch + 2
+        while self._inflight and (len(self._inflight) > cap or self._inflight[0][0].query()):
+            e, _cpu = self._inflight.popleft()
+            e.synchronize()
+        return out
+
+    def _settle(self) -> None:
+        """Wait for every copy still reading a slot, then let the slots go."""
+        while self._inflight:
+            e, _cpu = self._inflight.popleft()
+            try:
+                e.synchronize()
+            except Exception:  # noqa: BLE001 (a finalizer path must not raise)
+                pass
+
+    def _jobs(self, epoch: int, start: int) -> list:
+        mine = shard(self.order(epoch), self.rank, self.world, start, self.epoch_size)
+        B = self.batch_size
+        return [(epoch, k, mine[k * B:(k + 1) * B]) for k in range(-(-len(mine) // B))]
+
+    def _key(self, epoch: int, start: int) -> tuple:
+        """Everything the jobs of an iteration depend on besides the data itself."""
+        return (epoch, start, self.rank, self.world, self.batch_size, self.seed, self.shuffle, self.drop_last,
+                len(self.source))
 
     def __iter__(self) -> Iterator[Any]:
         epoch, start = self.epoch, self.position
-        mine = shard(self.order(epoch), self.rank, self.world, start, self.epoch_size)
-        B, step = self.batch_size, self.batch_size * self.world
-        jobs = [(epoch, k, mine[k * B:(k + 1) * B]) for k in range(-(-len(mine) // B))]
+        jobs = self._jobs(epoch, start)
+        step = self.batch_size * self.world
         pool = self._executor()
         if pool is None:
-            results = (self._job(*j) for j in jobs)
+            results = ((self._job(*j), False) for j in jobs)
         else:
-            results = self._ordered(pool, jobs)
-        for k, batch in enumerate(results):
+            results = self._ordered(pool, jobs, epoch, start)
+        for k, (batch, locked) in enumerate(results):
             self.position = min(start + (k + 1) * step, self.epoch_size)
-            yield self._finish(batch)
+            yield self._finish(batch, locked)
         if self.epoch == epoch:
             self.epoch, self.position = epoch + 1, 0
 
-    def _ordered(self, pool: cf.Executor, jobs):
-        """Results of ``jobs`` in job order with a bounded number in flight. A dead worker process
-        breaks the pool; whether ``submit`` or ``result`` sees it first is a race, so both say TS1384."""
+    def _ordered(self, pool: cf.Executor, jobs, epoch: int, start: int):
+        """(batch, slot is page locked) for ``jobs`` in job order with a bounded number in flight. A dead
+        worker process breaks the pool; whether ``submit`` or ``result`` sees it first is a race, so both
+        say TS1384."""
         try:
-            yield from self._ordered_any(pool, jobs)
+            yield from self._ordered_any(pool, jobs, epoch, start)
         except cfp.BrokenProcessPool as e:
             raise self._broken(e) from None
 
-    def _ordered_any(self, pool: cf.Executor, jobs):
-        if self._ring is not None:
-            yield from self._ordered_shm(pool, jobs, self._ring)
-            return
-        fn = self._job if self.mode == "thread" else _run_in_worker
+    def _ordered_any(self, pool: cf.Executor, jobs, epoch: int, start: int):
+        """With shared memory a slot belongs to its job until the job is done, then to the batch mapped
+        from it, then back to the ring. Process workers go on with the first jobs of the next epoch
+        (from position 0) once this epoch's jobs are all submitted; when the iteration ends normally
+        those jobs are kept, and the next iteration uses them if it asks for exactly those jobs (same
+        epoch, position and settings), else drops them. A batch is a pure function of its job and the
+        data, and process workers hold their own copy of the source, so this changes no bits."""
+        ring = self._ring
         window = self.workers * self.prefetch
-        pending: collections.deque = collections.deque()
-        it = iter(jobs)
-        try:
-            for j in it:
-                pending.append(pool.submit(fn, *j))
-                if len(pending) >= window:
-                    break
-            while pending:
-                fut = pending.popleft()
-                nxt = next(it, None)
-                if nxt is not None:
-                    pending.append(pool.submit(fn, *nxt))
-                yield self._result(fut)
-        finally:
-            for f in pending:
-                f.cancel()
-
-    def _ordered_shm(self, pool: cf.Executor, jobs, ring: "_shm.Ring"):
-        """``_ordered`` for process workers writing into shared memory slots. A slot belongs to its
-        job until the job is done, then to the batch mapped from it, then back to the ring."""
-        window, keep = self.workers * self.prefetch, self.workers * self.prefetch + 4
-        pending: collections.deque = collections.deque()
+        keep = window + 4
+        fn = _run_in_worker_shm if ring is not None else self._job if self.mode == "thread" else _run_in_worker
+        ahead = self.mode == "process"
+        pending: collections.deque = collections.deque()    # (future, slot) in job order
+        carry, self._carry = self._carry, None
+        if carry is not None:
+            if carry[0] == self._key(epoch, start) and carry[2] is ring:
+                pending.extend(carry[1])
+            else:
+                _drop(carry[1], carry[2])
+        it = iter(jobs[len(pending):])
+        nxt: list = []          # [key, iterator] of the next epoch's jobs, made when this epoch's run out
 
         def submit(j):
+            if ring is None:
+                pending.append((pool.submit(fn, *j), None))
+                return
             s = ring.acquire()
             try:
-                fut = pool.submit(_run_in_worker_shm, *j, s.name if s else None, s.size if s else 0, keep)
+                fut = pool.submit(fn, *j, s.name if s else None, s.size if s else 0, keep)
             except BaseException:
                 ring.release(s)
                 raise
             pending.append((fut, s))
 
-        it = iter(jobs)
+        def refill() -> bool:
+            j = next(it, None)
+            if j is None and ahead:
+                if not nxt:
+                    nxt.extend([self._key(epoch + 1, 0), iter(self._jobs(epoch + 1, 0))])
+                j = next(nxt[1], None)
+            if j is None:
+                return False
+            submit(j)
+            return True
+
         try:
-            for j in it:
-                submit(j)
-                if len(pending) >= window:
-                    break
-            while pending:
+            while len(pending) < window and refill():
+                pass
+            for _ in range(len(jobs)):
                 fut, s = pending.popleft()
-                nxt = next(it, None)
-                if nxt is not None:
-                    submit(nxt)
+                refill()
                 try:
                     out = self._result(fut)
                 except BaseException:
-                    ring.release(s)
+                    if ring is not None:
+                        ring.release(s)
                     raise
-                if out[0] == "shm":
-                    yield ring.view(s, out[1])
+                if ring is None:
+                    yield out, False
+                elif out[0] == "shm":
+                    yield ring.view(s, out[1]), s.locked
                 else:
                     ring.release(s)
                     ring.grow(out[2])
-                    yield out[1]
+                    yield out[1], False
+            if pending:
+                self._carry = (nxt[0], list(pending), ring)
+                pending.clear()
         finally:
             # a running job may still write its slot: the slot is freed only once the job is done
-            for f, s in pending:
-                f.cancel()
-                f.add_done_callback(lambda _f, s=s: ring.release(s))
+            _drop(pending, ring)
 
     def _result(self, fut):
         try:
@@ -370,6 +525,10 @@ class Loader:
 
         Batches already returned stay readable. A later iteration starts new workers; calling it again does nothing.
         """
+        carry, self._carry = self._carry, None
+        if carry is not None:
+            _drop(carry[1], carry[2])
+        self._settle()
         if self._pool is not None:
             self._pool.shutdown(wait=True, cancel_futures=True)
             self._pool = None
@@ -394,7 +553,11 @@ class Loader:
         # process pool is only let go, and its manager thread stops the processes once the pool is
         # collected (its shutdown lock is shared with that manager thread, which may be the thread
         # running this collection). The ring is released by its own weakref.finalize. close() and the
-        # context manager still wait for every worker.
+        # context manager still wait for every worker. Device copies still reading a page locked slot are
+        # waited for (a CUDA event, no Python lock involved), so no slot is unlocked and unmapped under a
+        # running copy; the ring's finalizer runs after this one.
+        if getattr(self, "_inflight", None):
+            self._settle()
         pool, self._pool = getattr(self, "_pool", None), None
         if isinstance(pool, cf.ThreadPoolExecutor):
             try:
@@ -438,6 +601,48 @@ class Loader:
             raise_("TS1382", "an elastic resume with drop_last=True and another world size would drop other "
                              "samples than the original run; resume with drop_last=False")
         self.epoch, self.position = int(state["epoch"]), int(state["position"])
+
+
+def _drop(entries, ring) -> None:
+    """Cancel submitted jobs; a slot goes back to its ring once its job is done (a running job may
+    still write it)."""
+    for f, s in entries:
+        f.cancel()
+        if s is not None and ring is not None:
+            f.add_done_callback(lambda _f, s=s, r=ring: r.release(s))
+    entries.clear()
+
+
+def _tree_map(batch: Any, fn: Callable[[Any], Any]) -> Any:
+    import torch
+
+    if isinstance(batch, tuple):
+        return tuple(_tree_map(b, fn) for b in batch)
+    if isinstance(batch, dict):
+        return {k: _tree_map(v, fn) for k, v in batch.items()}
+    return fn(batch) if isinstance(batch, torch.Tensor) else batch
+
+
+def _page_locker():
+    """(lock(address, size) -> bool, unlock(address)) through the CUDA runtime, or None without CUDA.
+    A page locked range is read by device copies directly (no staging copy, truly asynchronous)."""
+    try:
+        import torch
+
+        if not torch.cuda.is_available():
+            return None
+        rt = torch.cuda.cudart()
+        register, unregister = rt.cudaHostRegister, rt.cudaHostUnregister
+    except Exception:  # noqa: BLE001 (no CUDA runtime binding: slots stay ordinary memory)
+        return None
+
+    def lock(addr: int, size: int) -> bool:
+        return int(register(addr, size, 0)) == 0
+
+    def unlock(addr: int) -> None:
+        unregister(addr)
+
+    return lock, unlock
 
 
 def _is_array(x: Any) -> bool:

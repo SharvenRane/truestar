@@ -261,6 +261,14 @@ class AttentionPlan:
     # where(max_j S == -inf, 0, attention), and this is that condition. The epilogue gives it as the
     # online softmax's running max being -inf (_dead_rows_select)
     dead: Optional[Expr] = None
+    # each query row's live key range read from buffers (_dyn_bounds): ([loads of the first key],
+    # [loads of the last key + 1]); the program walks the key blocks the union of its rows' ranges
+    # covers. Empty lists: no such bound.
+    dyn: Tuple = ((), ())
+    # each query row's interior run read from buffers (_dyn_inner): ([loads of its first key],
+    # [loads of its last key + 1]); key blocks inside every row's run need no mask (an interior run
+    # is all live). Empty lists: none.
+    dyn_in: Tuple = ((), ())
 
 
 def _dead_rows_select(e: Expr):
@@ -900,8 +908,109 @@ def _plan_attention(k: Kernel, reds: List[Reduce]) -> AttentionPlan:
             raise Unschedulable("the zero row select does not read the softmax's own scores")
         p.dead = dead
     _mask_bounds(p)
+    p.dyn = _dyn_bounds(p)
+    p.dyn_in = _dyn_inner(p)
     _fold_query_heads(p, i_s - {i})
     return p
+
+
+def _dyn_cond(c: Expr, i: Axis, j: Axis, B):
+    """("lo", load) for ``j >= load``, ("hi", load) for ``j < load``, where the load reads a buffer
+    at the query row (and batch axes) only: a row's first live key and last live key + 1
+    (compiler/lower.py mask_live_ranges). None for any other comparison."""
+    if not (isinstance(c, Binary) and c.op in ("ge", "lt") and isinstance(c.a, Index) and c.a.axis == j
+            and isinstance(c.b, Load) and not c.b.is_strided):
+        return None
+    ax = set(c.b.axes())
+    if i not in ax or not ax <= set(B) | {i}:
+        return None
+    return ("lo" if c.op == "ge" else "hi"), c.b
+
+
+def _dyn_bounds(p: AttentionPlan):
+    """(lo loads, hi loads) of the key range every term's top mask chain bounds by a row's own
+    range values (_dyn_cond). A key outside [min over rows of lo, max over rows of hi) is masked for
+    every row of a program in each such term, so the walk may leave its block out. Each term must
+    have the bound (one term without it: none); a term's several bounds keep its first."""
+    los, his = [], []
+    for t in p.terms:
+        tl_, th_ = None, None
+        for c in _mask_chain(t.score):
+            d = _dyn_cond(c, p.i, p.j, p.batch)
+            if d is None:
+                continue
+            if d[0] == "lo" and tl_ is None:
+                tl_ = d[1]
+            if d[0] == "hi" and th_ is None:
+                th_ = d[1]
+        los.append(tl_)
+        his.append(th_)
+    lo = () if any(x is None for x in los) else tuple(dict.fromkeys(los))
+    hi = () if any(x is None for x in his) else tuple(dict.fromkeys(his))
+    return lo, hi
+
+
+def _dyn_run(c: Expr, i: Axis, j: Axis, B):
+    """(lo load, hi load) for ``x | (j >= lo & j < hi)``, either side of the or, with both bounds
+    row range loads (_dyn_cond): a mask written with the row's interior run (compiler/lower.py
+    mask_live_ranges), true inside the run. None for any other conjunct."""
+    if not (isinstance(c, Binary) and c.op == "or"):
+        return None
+    for run in (c.b, c.a):
+        parts = _conjuncts(run)
+        if len(parts) != 2:
+            continue
+        d = [_dyn_cond(x, i, j, B) for x in parts]
+        if all(x is not None for x in d) and {x[0] for x in d} == {"lo", "hi"}:
+            return tuple(x[1] for x in sorted(d, key=lambda x: x[0] != "lo"))
+    return None
+
+
+def _dyn_inner(p: AttentionPlan):
+    """(lo loads, hi loads) of the interior runs every term's top mask chain carries (_dyn_run): keys
+    in [max over rows of lo, min over rows of hi) are inside each row's run, where that conjunct, the
+    row range bounds (_dyn_cond) and so the whole chain hold. Each term must have one, else none."""
+    los, his = [], []
+    for t in p.terms:
+        r = next((x for x in (_dyn_run(c, p.i, p.j, p.batch) for c in _mask_chain(t.score)) if x), None)
+        if r is None:
+            return (), ()
+        los.append(r[0])
+        his.append(r[1])
+    return tuple(dict.fromkeys(los)), tuple(dict.fromkeys(his))
+
+
+def _strip_dyn(score: Expr, i: Axis, j: Axis, B) -> Expr:
+    """The score with every analysed index comparison, row range bound and interior run conjunct
+    removed from its top mask chain: equal to the score on key blocks inside every row's interior
+    run (and inside the analysed index bounds)."""
+    if isinstance(score, Where) and ir.is_neg_inf(score.b):
+        inner = _strip_dyn(score.a, i, j, B)
+        keep = [c for c in _conjuncts(score.cond) if _cond_bound(c, i, j) is None
+                and _dyn_cond(c, i, j, B) is None and _dyn_run(c, i, j, B) is None]
+        if not keep:
+            return inner
+        cond = keep[0]
+        for c in keep[1:]:
+            cond = Binary("and", cond, c)
+        return Where(cond, inner, score.b)
+    return score
+
+
+def _strip_run(score: Expr, i: Axis, j: Axis, B) -> Expr:
+    """The score with the interior run conjunct (_dyn_run, ``mask | run``) removed from its top mask
+    chain, every other conjunct kept: equal to the score on every row whose live keys are one whole
+    run (its range bounds then select exactly the keys where the mask is true), with no mask load."""
+    if isinstance(score, Where) and ir.is_neg_inf(score.b):
+        inner = _strip_run(score.a, i, j, B)
+        keep = [c for c in _conjuncts(score.cond) if _dyn_run(c, i, j, B) is None]
+        if not keep:
+            return inner
+        cond = keep[0]
+        for c in keep[1:]:
+            cond = Binary("and", cond, c)
+        return Where(cond, inner, score.b)
+    return score
 
 
 def _query_axis(o, w: Expr, j: Axis, cands) -> Axis:
@@ -938,6 +1047,8 @@ def _fold_query_heads(p: AttentionPlan, extra) -> None:
     if not all(isinstance(s, int) for s in sizes) or _prod(fold + (p.i,), {}) > DECODE_ROWS:
         return
     if p.lo_off is not None or p.hi_off is not None or _interior_bounds(p) != (None, None):
+        return
+    if any(p.dyn):        # row ranges are per query row: the folded rows would mix them
         return
     if any(_any_bound(t.score, p.i, p.j) for t in p.terms):
         return
@@ -1620,7 +1731,7 @@ def _store(em: Emitter, o: ir.Output, ctx: Ctx, val: str, shape: str, mask: str,
     off = " + ".join(parts) or "0"
     v = val if full else em.var(f"{val} + tl.zeros({shape}, {em.cdt})")
     _store_checks(em, o, v, mask)
-    em.line(f"tl.store(p_{o.name} + {off}, {half_cast(em.opts, v, o.dtype)}, mask={mask})")
+    em.line(f"tl.store(p_{o.name} + {off}, {store_cast(em.opts, v, o.dtype)}, mask={mask})")
 
 
 def _store_checks(em: Emitter, o: ir.Output, v: str, mask: str):
@@ -2849,7 +2960,7 @@ def _attention_epilogue(em: Emitter, k: Kernel, p: AttentionPlan, base, md):
             lse = em.var(f"(m0 + tl.log2(l0)) * {LN2!r}" if _att_exp2(em.opts) else "m0 + tl.log(l0)", "lse")
         off = " + ".join(f"({'ri' if a == p.i else base[a][0]}) * st_{lo.name}_{dpos}"
                          for dpos, a in enumerate(lo.axes))
-        em.line(f"tl.store(p_{lo.name} + {off}, {half_cast(em.opts, lse, lo.dtype)}, mask=ri < {em.size(p.i.size)})")
+        em.line(f"tl.store(p_{lo.name} + {off}, {store_cast(em.opts, lse, lo.dtype)}, mask=ri < {em.size(p.i.size)})")
 
 
 def kv_leaf(p, env: Dict[str, int], cfg: Dict) -> int:
@@ -2925,6 +3036,54 @@ def _emit_kv_merge(em: Emitter, p: AttentionPlan, NJ: str, ex: str, spelled: boo
     em.pop()
 
 
+# A split KV decode (KV_CHUNK > 0, at most DECODE_ROWS query rows per program) skips a key block whose
+# every score is masked to -inf for every row of its program: a static cache decode attends over every
+# slot with the slots past the position masked (2048 slots with 1025 live in the S4 gptfast step), and
+# those blocks were read and added as zeros. The test reads the mask conditions alone (`_mask_conds`:
+# the score is a select of -inf under conditions free of the dot product), never the keys, so a block
+# is skipped by its mask alone; a score of any other form is never skipped. A skipped block changes nothing
+# the update would have kept: the running max stays, the sums are scaled by exp(0) = 1 and the added
+# weights are exact zeros (the one difference: an accumulator of -0.0 stays -0.0 where adding 0 * v
+# would have made it +0.0). False walks every block (to time against). Measured 2026-12-10 on an L40S
+# at 1500 MHz: see local_agents/DONE_06_L4_S4.md.
+DECODE_SKIP_MASKED = True
+
+
+def _mask_conds(score) -> Optional[List[Tuple[object, bool]]]:
+    """The conditions under which a score is live, as (condition, holds) pairs, or None.
+
+    The score must be a chain of selects with -inf on one side, ``where(c, s, -inf)`` (live where c
+    holds) or ``where(c, -inf, s)`` (live where c does not), each condition free of every placeholder
+    (the dot product), down to the remaining score. Where every pair is false the score is -inf
+    whatever the dot product; where some is true the score may still be -inf, so the test errs on the
+    side of reading the block."""
+    out = []
+    e = score
+    while isinstance(e, ir.Where) and not any(isinstance(x, Placeholder) for x in walk(e.cond)):
+        if ir.is_neg_inf(e.b):
+            out.append((e.cond, True))
+            e = e.a
+        elif ir.is_neg_inf(e.a):
+            out.append((e.cond, False))
+            e = e.b
+        else:
+            break
+    return out or None
+
+
+def _score_masks(p: AttentionPlan) -> bool:
+    """True when every score term has mask conditions (`_mask_conds`), so a block may be skipped."""
+    return all(_mask_conds(t.score) is not None for t in p.terms)
+
+
+def _fold_extreme(op: str, vals: List[str]) -> str:
+    """Code for the elementwise min or max (op) of the given values, first to last."""
+    out = vals[0]
+    for v in vals[1:]:
+        out = f"tl.{'minimum' if op == 'min' else 'maximum'}({out}, {v})"
+    return out
+
+
 def gen_attention(k: Kernel, p: AttentionPlan, opts) -> str:
     """Online softmax attention, `kern`, and its split KV combine, `kern_splitkv`.
 
@@ -2967,22 +3126,55 @@ def gen_attention(k: Kernel, p: AttentionPlan, opts) -> str:
     sig += [f"BC{t}: tl.constexpr" for t in range(T)]
     sig += ["LPT: tl.constexpr", "SPLIT: tl.constexpr", "KV_CHUNK: tl.constexpr",
             "FUSE: tl.constexpr", "KV_ALL: tl.constexpr", "KV_LEAF: tl.constexpr"]
+    if _runs_plan(p):     # WHOLE_RUNS: only a kernel that can take the two launches has RUNS
+        sig.append("RUNS: tl.constexpr")
     head = [_jit_line(sig), f"def kern({', '.join(sig)}):"]
     NI, NJ = _att_rows_code(em, p), em.size(p.j.size)
     use_exp2 = _att_exp2(opts)
     ex = "exp2" if use_exp2 else "exp"
     base, md = _attention_head(em, p)
     vdt = _dot_dtype(p.v)
+    wr = _runs_plan(p)
+    if wr:
+        # WHOLE_RUNS: a row is a whole run when its run starts at its first live key (a row with a hole
+        # has the run (N, 0); a row without live keys has both at N). RUNS 1 leaves the programs
+        # whose rows all are to RUNS 2, and RUNS 2 the others to RUNS 1.
+        em.line("if RUNS > 0:")
+        em.push()
+        cr = Ctx({**base, p.i: (_irow(p), "mi")}, {})
+        a, b = em.ex(p.dyn_in[0][0], cr), em.ex(p.dyn[0][0], cr)
+        em.line(f"ts_wr = tl.min(tl.where(mi, ({a} <= {b}).to(tl.int32), 1))")
+        em.line("if RUNS == 1:")
+        em.push()
+        em.line("if ts_wr == 1:")
+        em.line("    return")
+        em.pop()
+        em.line("else:")
+        em.push()
+        em.line("if ts_wr == 0:")
+        em.line("    return")
+        em.pop()
+        em.pop()
     # scores as written (edge blocks) and with the analysed index masks removed (interior
-    # blocks); with exp2 both are multiplied by log2(e), folded into the score's constants
-    scores, inner = [], []
+    # blocks); with exp2 both are multiplied by log2(e), folded into the score's constants. The
+    # whole run programs (RUNS 2) take both without the interior run conjunct: inside a whole run
+    # row's range its mask is true, so the score is the same without reading it (_strip_run)
+    scores, inner, inner_dyn, wscores, winner = [], [], [], [], []
     for term in p.terms:
         sc = term.score
         st = _strip_bounds(sc, p.i, p.j)
+        sd = _strip_dyn(sc, p.i, p.j, p.batch) if any(p.dyn_in) else st
+        ws = _strip_run(sc, p.i, p.j, p.batch)
+        wi = _strip_bounds(ws, p.i, p.j)
         if use_exp2:
-            sc, st = _scale_expr(sc, LOG2E), _scale_expr(st, LOG2E)
+            sc, st, sd = _scale_expr(sc, LOG2E), _scale_expr(st, LOG2E), _scale_expr(sd, LOG2E)
+            ws, wi = _scale_expr(ws, LOG2E), _scale_expr(wi, LOG2E)
         scores.append(sc)
         inner.append(st)
+        inner_dyn.append(sd)
+        wscores.append(ws)
+        winner.append(wi)
+    cur = {"scores": scores, "inner": inner}
     # queries: loaded once per program
     qs = []
     for t, term in enumerate(p.terms):
@@ -3000,7 +3192,7 @@ def gen_attention(k: Kernel, p: AttentionPlan, opts) -> str:
         em.line(f"l{t} = tl.zeros((BM,), tl.float32)")
         em.line(f"acc{t} = tl.zeros((BM, BD), tl.float32)")
 
-    def body(masked: bool):
+    def body(masked: bool, skip: bool = False, run: bool = False):
         em.push()
         em.line("rj = n0 + tl.arange(0, BN)")
         if masked:
@@ -3009,6 +3201,18 @@ def gen_attention(k: Kernel, p: AttentionPlan, opts) -> str:
             jr, jc = "mjr", "mjc"
         else:
             jr = jc = None
+        if skip:
+            # a key block whose every score is masked to -inf for every row of the program
+            # (DECODE_SKIP_MASKED) is not read: its update would keep the running max, scale the
+            # sums by exp(0) = 1 and add zeros. Live: some term's mask conditions all hold.
+            cz = Ctx({**base, p.i: (_irow(p), "mi"), p.j: ("rj[None, :]", jr)}, {})
+            live = []
+            for term in p.terms:
+                conds = [f"(({em.ex(c, cz)}) {'!=' if holds else '=='} 0)" for c, holds in _mask_conds(term.score)]
+                live.append("(" + " & ".join(conds) + ")")
+            em.line(f"ts_live = tl.max(tl.where(({' | '.join(live)}) & mjr & mi, 1, 0)) > 0")
+            em.line("if ts_live:")
+            em.push()
         cv = Ctx({**base, p.j: ("rj[:, None]", jc), p.d: ("rd[None, :]", md)}, {})
         v = em.operand(p.v, cv, vdt, jc)
         v = em.full(v, p.v, (p.j, p.d), "(BN, BD)", _TL[vdt], "v")
@@ -3025,10 +3229,15 @@ def gen_attention(k: Kernel, p: AttentionPlan, opts) -> str:
                 dot = em.var(f"tl.dot({q}, {kt}{_precision_arg(qdt, opts)})", "qk")
             cs = Ctx({**base, p.i: (_irow(p), "mi"), p.j: ("rj[None, :]", jr)}, {})
             em.values[Placeholder("dot")] = dot
-            s = em.ex(scores[t] if masked else inner[t], cs)
+            s = em.ex(cur["scores"][t] if masked else (inner_dyn[t] if run else cur["inner"][t]), cs)
             del em.values[Placeholder("dot")]
             if masked:
                 s = em.var(f"tl.where(mjr, {s}, float('-inf'))", "s")
+            elif run:
+                # a select between the scaled score and its uses, as every masked block has, so the
+                # compiler has no other chance to contract the scaling into exp2's subtraction here than
+                # in the masked walk (whose bits the run blocks keep). Rows past the end take -inf.
+                s = em.var(f"tl.where(mi, {s}, float('-inf'))", "s")
             em.line(f"mnew{t} = tl.maximum(m{t}, tl.max({s}, axis=1))")
             em.line(f"msafe{t} = tl.where(mnew{t} == float('-inf'), 0.0, mnew{t})")
             em.line(f"alpha{t} = {em.fn(ex, f'm{t} - msafe{t}')}")
@@ -3058,6 +3267,8 @@ def gen_attention(k: Kernel, p: AttentionPlan, opts) -> str:
                 em.line(f"acc{t} = acc{t} * alpha{t}[:, None] + "
                         f"tl.dot(pr{t}.to({_TL[vdt]}), {v}{_precision_arg(vdt, opts)})")
             em.line(f"m{t} = mnew{t}")
+        if skip:
+            em.pop()
         em.pop()
 
     lo = "0"
@@ -3068,6 +3279,22 @@ def gen_attention(k: Kernel, p: AttentionPlan, opts) -> str:
     if p.hi_off is not None:
         em.line(f"hi = tl.minimum(start_m + BM + ({p.hi_off}), {NJ})")
         hi = "hi"
+    dlo, dhi = getattr(p, "dyn", ((), ()))
+    if dlo or dhi:
+        # the rows' own live key ranges (_dyn_bounds): the walk starts at the block of the smallest
+        # first key of the program's rows and stops after the largest last key; rows past the end
+        # take no part. Same blocks on the BN grid as the full walk, in the same order.
+        cr = Ctx({**base, p.i: (_irow(p), "mi")}, {})
+        if dlo:
+            v = [em.ex(x, cr) for x in dlo]
+            em.line(f"ts_dlo = tl.min(tl.where(mi, {_fold_extreme('min', v)}, {NJ})).to(tl.int32)")
+            em.line(f"lo = tl.maximum({lo}, (ts_dlo // BN) * BN)")
+            lo = "lo"
+        if dhi:
+            v = [em.ex(x, cr) for x in dhi]
+            em.line(f"ts_dhi = tl.max(tl.where(mi, {_fold_extreme('max', v)}, 0)).to(tl.int32)")
+            em.line(f"hi = tl.minimum({hi}, ts_dhi)")
+            hi = "hi"
     il, ih = _interior_bounds(p)
     em.line("if KV_CHUNK > 0:")
     em.push()
@@ -3090,7 +3317,7 @@ def gen_attention(k: Kernel, p: AttentionPlan, opts) -> str:
         em.line(f"l{t} = tl.zeros((BM,), tl.float32)")
         em.line(f"acc{t} = tl.zeros((BM, BD), tl.float32)")
     em.line(f"for n0 in range(tl.maximum({lo}, lf), tl.minimum({hi}, lf + {leaf}), BN):")
-    body(True)
+    body(True, skip=DECODE_SKIP_MASKED and _score_masks(p))
     em.line("if KV_ALL:")
     em.push()
     for t in range(T):
@@ -3169,24 +3396,59 @@ def gen_attention(k: Kernel, p: AttentionPlan, opts) -> str:
         return "\n".join(head + em.lines) + "\n\n\n" + _attention_splitkv(k, p, opts, NJ, ex, merge_spelled)
     em.line("if SPLIT:")
     em.push()
-    # key blocks [lo, a_in): masked (window start); [a_in, b_in): interior, no masks at all;
-    # [b_in, hi): masked (causal diagonal and the ragged tail)
-    if il is not None:
-        em.line(f"a_in = {lo} + ((tl.maximum(start_m + BM - 1 + ({il}) - {lo}, 0) + BN - 1) "
-                f"// BN) * BN")
-        em.line(f"a_in = tl.minimum(a_in, {hi})")
-        em.line(f"for n0 in range({lo}, a_in, BN):")
+    def walk():     # the walk of one launch (WHOLE_RUNS: of each, with its own scores)
+        rlo, rhi = p.dyn_in
+        # key blocks [lo, a_in): masked (window start); [a_in, b_in): interior, no masks at all;
+        # [b_in, hi): masked (causal diagonal and the ragged tail)
+        if il is not None:
+            em.line(f"a_in = {lo} + ((tl.maximum(start_m + BM - 1 + ({il}) - {lo}, 0) + BN - 1) "
+                    f"// BN) * BN")
+            em.line(f"a_in = tl.minimum(a_in, {hi})")
+            em.line(f"for n0 in range({lo}, a_in, BN):")
+            body(True)
+            a_in = "a_in"
+        else:
+            a_in = lo
+        hin = f"tl.minimum(start_m + ({ih + 1}), {NJ})" if ih is not None else NJ
+        if dhi:      # the interior ends with the rows' ranges as well (blocks past them are left out)
+            hin = f"tl.minimum({hin}, {hi})"
+        em.line(f"b_in = {lo} + (tl.maximum({hin} - {lo}, 0) // BN) * BN")
+        em.line(f"b_in = tl.maximum(b_in, {a_in})")
+        if rlo and rhi:
+            # inside [a_in, b_in), the blocks inside every row's interior run (_dyn_inner) skip the row
+            # range bounds and the mask itself: [a_in, c_in) and [d_in, b_in) as before, [c_in, d_in)
+            # without them. The same blocks in the same order, and the same scores (all live there).
+            cr = Ctx({**base, p.i: (_irow(p), "mi")}, {})
+            vlo = _fold_extreme("max", [em.ex(x, cr) for x in rlo])
+            vhi = _fold_extreme("min", [em.ex(x, cr) for x in rhi])
+            em.line(f"ts_ilo = tl.max(tl.where(mi, {vlo}, 0)).to(tl.int32)")
+            em.line(f"ts_ihi = tl.min(tl.where(mi, {vhi}, {NJ})).to(tl.int32)")
+            em.line(f"c_in = tl.minimum(tl.maximum(((ts_ilo + BN - 1) // BN) * BN, {a_in}), b_in)")
+            em.line("d_in = tl.minimum(tl.maximum((ts_ihi // BN) * BN, c_in), b_in)")
+            em.line(f"for n0 in range({a_in}, c_in, BN):")
+            body(False)
+            em.line("for n0 in range(c_in, d_in, BN):")
+            body(False, run=True)
+            em.line("for n0 in range(d_in, b_in, BN):")
+            body(False)
+        else:
+            em.line(f"for n0 in range({a_in}, b_in, BN):")
+            body(False)
+        em.line(f"for n0 in range(b_in, {hi}, BN):")
         body(True)
-        a_in = "a_in"
+    if wr:
+        em.line("if RUNS == 2:")
+        em.push()
+        cur.update(scores=wscores, inner=winner)
+        walk()
+        cur.update(scores=scores, inner=inner)
+        em.pop()
+        em.line("else:")
+        em.push()
+        walk()
+        em.pop()
     else:
-        a_in = lo
-    hin = f"tl.minimum(start_m + ({ih + 1}), {NJ})" if ih is not None else NJ
-    em.line(f"b_in = {lo} + (tl.maximum({hin} - {lo}, 0) // BN) * BN")
-    em.line(f"b_in = tl.maximum(b_in, {a_in})")
-    em.line(f"for n0 in range({a_in}, b_in, BN):")
-    body(False)
-    em.line(f"for n0 in range(b_in, {hi}, BN):")
-    body(True)
+        walk()
     em.pop()
     em.line("else:")
     em.push()
@@ -3285,6 +3547,16 @@ def _ts_to_bf16(x):
     r = (u + 32767 + ((u >> 16) & 1)) >> 16
     r = tl.where(a > 2139095040, 32704, r)
     return (r & 65535).to(tl.int16).to(tl.bfloat16, bitcast=True)
+
+
+@triton.jit
+def _ts_to_f32c(x):
+    # same bits mode's float32 store: every NaN as the canonical quiet NaN 0x7FC00000, chosen on
+    # the integer bits (an NVIDIA add or multiply makes 0x7FFFFFFF, and LLVM may fold a float select
+    # between NaNs), every other value as it is
+    u = x.to(tl.float32).to(tl.int32, bitcast=True)
+    u = tl.where((u & 2147483647) > 2139095040, 2143289344, u)
+    return u.to(tl.float32, bitcast=True)
 """.strip("\n")
 
 
@@ -3294,6 +3566,21 @@ def half_cast(opts, v: str, dt: str) -> str:
     if opts.get("math") == "round_once" and dt in ("float16", "bfloat16"):
         return f"_ts_to_{'f16' if dt == 'float16' else 'bf16'}({v})"
     return f"({v}).to({_TL[dt]})"
+
+
+def same_bits_store(opts) -> bool:
+    """Whether every float32 output's NaN is stored as the canonical quiet NaN (_ts_to_f32c): the
+    same bits mode, math="round_once" with deterministic=True, as the 'cpu' backend stores it
+    (cpu_backend.same_bits_mode). The half outputs of round once kernels already are (half_cast)."""
+    return opts.get("math") == "round_once" and bool(opts.get("deterministic"))
+
+
+def store_cast(opts, v: str, dt: str) -> str:
+    """Source converting value v to an output of dtype dt for its store: half_cast, and in same
+    bits mode a float32 output with the canonical NaN (same_bits_store)."""
+    if dt == "float32" and same_bits_store(opts):
+        return f"_ts_to_f32c({v})"
+    return half_cast(opts, v, dt)
 
 
 def _att_exp2(opts) -> bool:
@@ -4250,7 +4537,37 @@ def _contraction_heuristic(p, env: Dict[str, int]) -> Dict:
     # contractions only.
     if sms < REF_SMS and c["SPLIT_K"] == 1 and not p.fold:
         return _mid_sm_ieee(p, env, M, progs, sms, c)
+    if sms > REF_SMS and c["SPLIT_K"] == 1 and not p.fold:
+        return _wide_sm_ieee(c, progs, sms)
     return c
+
+
+# Strict float32 on GPUs with more SMs than the reference (an L40S has 142): the 70 SM rules pick a
+# 128 x 64 tile for a 512 x 512 weight gradient over 64 rows, 32 programs, so four SMs in five sat
+# idle and the AdamW update in its epilogue took 26.5 us of a 130 us training step (2026-12-09, the
+# S6 mlp256 B64 step; the tuner, TRUESTAR_TUNE=on, found 16 x 64 with 2 warps, 8.6 us). A launch
+# with at most a quarter wave of programs halves its larger tile side, down to 16, until it fills
+# the SMs once. Only BM, BN and the warps move: BK, KTAIL and split K stay, and without split K
+# each output is one fused multiply add chain over K in order whatever the tile (_mid_sm_ieee),
+# so the bits are the wide tile's (tests/test_wide_sm_tiles.py). Other GPUs, folded rows and the
+# reference plans (the kernel set digest) are unchanged.
+WIDE_SM_IDLE = 4    # programs x WIDE_SM_IDLE <= SMs: the launch takes smaller tiles
+
+
+def _wide_sm_ieee(c: Dict, progs, sms: int) -> Dict:
+    """``c`` with BM and BN halved (down to 16) until its programs fill ``sms`` SMs once, when it has
+    at most a quarter of that (see above); else ``c``."""
+    bm, bn = c["BM"], c["BN"]
+    if progs(bm, bn) * WIDE_SM_IDLE > sms:
+        return c
+    while progs(bm, bn) < sms and max(bm, bn) > 16:
+        if bm >= bn:
+            bm //= 2
+        else:
+            bn //= 2
+    out = dict(c, BM=bm, BN=bn)
+    out["num_warps"] = max(1, min(c["num_warps"], bm * bn // 512))
+    return out
 
 
 def _ref_sm_ieee(p, env: Dict[str, int], M: int, progs, sms: int) -> Dict:
@@ -5175,6 +5492,32 @@ def kv_all(p, env: Dict[str, int], cfg: Dict) -> bool:
     return bool(ch) and _sz(p.j.size, env) <= ch
 
 
+# Masked attention whose rows carry interior runs (_dyn_inner) launches its kernel twice (RUNS 1 and
+# 2, kernel/compiler.py's second launch, as a split K merge is): RUNS 2 runs the programs whose rows
+# are all whole runs (every live key of the row in one run, lower.mask_live_ranges) with scores that
+# never load the mask, so that compile holds no mask stage buffers; RUNS 1 runs the others as before.
+# Each launch returns at once from the other's programs. Same blocks, same order, same scores.
+WHOLE_RUNS = True
+
+
+def _runs_plan(p) -> bool:
+    """Whether an attention plan's kernel has the RUNS parameter and the whole run walk (WHOLE_RUNS):
+    one score term with one row range and one interior run. Other kernels keep their source."""
+    if getattr(p, "kind", None) != "attention" or len(p.terms) != 1:
+        return False
+    dlo, _ = getattr(p, "dyn", ((), ()))
+    rlo, rhi = getattr(p, "dyn_in", ((), ()))
+    return len(dlo) == 1 and len(rlo) == 1 and len(rhi) == 1
+
+
+def whole_runs(p, cfg: Dict) -> bool:
+    """True when an attention launch takes the two launches of WHOLE_RUNS: a plan with the whole run
+    walk (_runs_plan), the interior walk (SPLIT) and no split KV, outside the policy invariant grid."""
+    if not WHOLE_RUNS or not _runs_plan(p):
+        return False
+    return bool(cfg.get("SPLIT")) and not cfg.get("KV_CHUNK") and not getattr(p, "policy_invariant", False)
+
+
 def kv_workspace_elems(p, env: Dict[str, int], cfg: Dict) -> int:
     """float32 elements of a split KV workspace: leaves x batch x query rows x terms x (BD + 2)."""
     if not cfg.get("KV_CHUNK") or kv_all(p, env, cfg):
@@ -5320,6 +5663,13 @@ def split_k_epilogue(module, p, env: Dict[str, int], cfg: Dict, meta: Optional[D
 def _split_k_epilogue(module, p, env: Dict[str, int], cfg: Dict):
     """(function, grid, meta) of the second pass of a split K or split KV launch, or None."""
     if p.kind == "attention":
+        if whole_runs(p, cfg):      # the whole run programs (WHOLE_RUNS): the same grid, RUNS 2
+            nm = _cdiv(att_rows(p, env), cfg["BM"])
+            nb = _prod(p.batch, env)
+            bd, bcs = _att_dims(p, env)
+            meta = dict(cfg, BD=bd, FUSE=0, KV_ALL=0, KV_LEAF=kv_leaf(p, env, cfg), RUNS=2,
+                        **{f"BC{t}": b for t, b in enumerate(bcs)})
+            return module.kern, ((nb, nm, 1) if cfg["LPT"] else (nm, nb, 1)), meta
         if not cfg.get("KV_CHUNK") or kv_all(p, env, cfg):
             return None
         import triton
@@ -5647,6 +5997,6 @@ def _prepare(module, k: Kernel, p, env: Dict[str, int], config: Optional[Dict] =
     grid = (nb, nm, nch) if cfg["LPT"] else (nm, nb, nch)
     tk = kv_tickets(p, env, cfg) if tickets else 0
     meta = dict(cfg, BD=bd, FUSE=1 if tk else 0, KV_ALL=1 if kv_all(p, env, cfg) else 0,
-                KV_LEAF=kv_leaf(p, env, cfg),
+                KV_LEAF=kv_leaf(p, env, cfg), **({"RUNS": 1 if whole_runs(p, cfg) else 0} if _runs_plan(p) else {}),
                 **{f"BC{t}": b for t, b in enumerate(bcs)})
     return module.kern, grid, [tk], meta

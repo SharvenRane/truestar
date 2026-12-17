@@ -28,6 +28,19 @@ def matmul(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
     from numpy.lib.stride_tricks import as_strided
     from ..kernel import cpu_backend, cpu_mm32, cpu_shared
 
+    if (a.dim() == 2 and b.dim() == 2 and a.dtype == b.dtype == torch.float32 and a.shape[1] == b.shape[0]
+            and a.numel() and b.numel() and cpu_backend.acc_mode() == "float32"):
+        # two float32 matrices (the CPU linear cross entropy's three products): the views and the
+        # mm32 call of the general path below, without its broadcast steps (about 75 us of a 64 x
+        # 1024 x 10 product's 0.13 ms on the EPYC 7R13; the product itself took 0.05)
+        an, bn = a.detach().numpy(), b.detach().numpy()
+        M, K = an.shape
+        N = bn.shape[1]
+        A = as_strided(an, (1, 1, M, K), (0, 0, an.strides[0], an.strides[1]))
+        B = as_strided(bn, (1, 1, M, K, N), (0, 0, 0, bn.strides[0], bn.strides[1]))
+        C = np.empty((M, N), dtype=np.float32)
+        cpu_mm32.mm32(A, B, C, 0, M)
+        return torch.from_numpy(C)
     dt = torch.promote_types(a.dtype, b.dtype)
     M, K = a.shape[-2], a.shape[-1]
     N = b.shape[-1]

@@ -46,6 +46,7 @@ from numba.extending import intrinsic, overload
 from numba.np.ufunc.parallel import _iget_num_threads
 
 from .cpu_shared import _as_strided, _crow, _keep, _outlined, _pf32, _pf64, _pi32, _v2, _v4, _v5
+from .cpu_shared import narrow_registers as _narrow_registers_shared
 from .cpu_wide import fma32 as _fma32
 from .cpu_bits import f32bits as _f32bits
 from .cpu_vexp import GELU32_SYMBOL as _GELU32_SYMBOL
@@ -76,31 +77,8 @@ SW = 4 * 32      # columns per row of S (four panels)
 _I = _nt.int64
 
 
-def _narrow_registers() -> bool:
-    """Whether the code numba emits has 512 bytes of vector registers rather than 2 KiB: x86 without
-    AVX-512 (16 registers of 32 bytes: AVX2, as the AMD EPYC 7R13 of the S7 bench host) and arm64
-    (32 of 16 bytes). The tiles above keep up to 24 accumulators of 16 float32 (MR rows by two
-    panels, MV_ROWS rows by four): 24 of the 32 zmm registers of AVX-512, but 48 ymm registers on
-    AVX2, which LLVM spills to the stack and reloads on every k step. Read from numba's own target
-    features (NUMBA_CPU_NAME / NUMBA_CPU_FEATURES included), so it matches the code it compiles.
-    TRUESTAR_MM32_NARROW=1 or 0 forces it (tests compare both forms on one machine)."""
-    import os
-    import platform
-    v = os.environ.get("TRUESTAR_MM32_NARROW", "").strip()
-    if v in ("0", "1"):
-        return v == "1"
-    if platform.machine().lower() not in ("x86_64", "amd64", "x86", "i686"):
-        return True
-    try:
-        from numba.core.registry import cpu_target
-        feats = cpu_target.target_context.codegen()._tm_features.split(",")
-    except Exception:   # noqa: BLE001  (a numba without that attribute: the host's own features)
-        try:
-            import llvmlite.binding as _b
-            return not _b.get_host_cpu_features().get("avx512f", False)
-        except Exception:   # noqa: BLE001
-            return False
-    return "+avx512f" not in feats
+# _narrow_registers lives in cpu_shared (the float32 conv tiles read it too): kept here by name
+_narrow_registers = _narrow_registers_shared
 
 
 # NARROW: every tile runs with at most 6 accumulators of 16 float32 (12 of the 16 ymm registers of

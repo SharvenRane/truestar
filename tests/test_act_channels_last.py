@@ -89,7 +89,7 @@ def _perm(cp):
 @pytest.mark.parametrize("dt", [torch.bfloat16, torch.float16])
 def test_channels_last_and_side_stream_keep_the_bits(dt, monkeypatch):
     torch.backends.cuda.matmul.allow_tf32 = False
-    monkeypatch.setenv("TRUESTAR_FUSE_SKIP", "actcl")
+    monkeypatch.setenv("TRUESTAR_FUSE_SKIP", "actcl,cotcl")
     monkeypatch.setenv("TRUESTAR_WGRAD_STREAM", "0")
     off = CompiledTrainStep(_step(dt), "cuda", "float32")
     assert _perm(off.cp) == []
