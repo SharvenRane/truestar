@@ -50,7 +50,9 @@ ROOT = Path(__file__).resolve().parents[1]
 SRC = ROOT / "src" / "truestar"
 TS = re.compile(r"\bTS\d{3,4}\b")
 BUILTIN_REFUSALS = {"ValueError", "TypeError", "RuntimeError", "NotImplementedError"}
-INTERNAL = {"NotLowerable", "Unschedulable"}
+# SimError: the Kiln IR interpreter (lumen/amd/irsim.py) is a test oracle; its errors mean Kiln emitted IR outside the
+# modelled subset, raised in tests and in the corpus build only, never a refusal a user meets
+INTERNAL = {"NotLowerable", "Unschedulable", "SimError"}
 # kernel IR errors raised inside the compiler's lowering rules are caught there (another path is tried)
 INTERNAL_QUALIFIED = {("kir", "IRError")}
 # user facing modules: path prefixes relative to src/truestar

@@ -19,37 +19,52 @@ carries its logprob under the sampling mask it was drawn from (temperature, top 
 experts every routed layer chose for it, and the policy version (a parameter digest and a counter).
 ``PolicyClock`` refuses stale or foreign samples (TS1830, TS1831), ``DeltaSender`` and
 ``apply_delta`` move only the changed bytes of the weights to the sampler, hash checked (TS1832),
-and ``tp`` runs the row parallel layers as fixed segment trees so TP 2 and TP 4 equal TP 1 bitwise.
+``tp`` runs the row parallel layers as fixed segment trees so TP 2 and TP 4 equal TP 1 bitwise,
+``gather_tp`` and ``gather_experts`` assemble sharded and expert parallel weights into the one tree a
+sampler runs (replicas checked bitwise, TS1834), and ``RolloutPool`` drives ``truestar serve --rollout``
+servers: weight syncs over HTTP to every server, prompts split over them, the same bits as one server.
 
 Names are imported on first use.
 ```
 
-18 public names, 18 with a docstring.
+30 public names, 30 with a docstring.
 
 | name | kind | first line |
 |---|---|---|
 | [`Delta`](#delta) | class | One sync: per leaf name ``(form, arrays)``, the trainer's ``digest`` after it and the |
 | [`DeltaSender`](#deltasender) | class | Trainer side. ``encode(params)`` returns the Delta that turns the sampler's last synced |
+| [`GatherError`](#gathererror) | exception | Sharded weights that do not assemble one tree; ``code`` is TS1834. |
 | [`PolicyClock`](#policyclock) | class | The trainer's record of its policy versions. ``current`` is the newest; ``advance(params)`` |
 | [`PolicyError`](#policyerror) | exception | A refused sample or weight sync; ``code`` is TS1830 (stale), TS1831 (digest of another policy) |
 | [`PolicyModel`](#policymodel) | class | The trainer's and the sampler's programs of one DecoderLM (module text). |
 | [`PolicyVersion`](#policyversion) | class | The policy a sample came from. |
 | [`Rollout`](#rollout) | class | One sampled sequence. |
+| [`RolloutClient`](#rolloutclient) | class | One rollout server. |
+| [`RolloutError`](#rollouterror) | exception | A rollout server refused a request with a code outside TS1830 to TS1832: TS1404 (a bad field or |
+| [`RolloutPool`](#rolloutpool) | class | Several rollout servers behind one trainer. |
 | [`TPPolicy`](#tppolicy) | class | The rank programs of one ``DecoderLM`` built with ``row_segments`` S at TP ``tp``. |
 | [`apply_delta`](#apply_delta) | function | Write a Delta into the sampler's weights in place and check the result's digest. |
 | [`draw`](#draw) | function | A keyed draw from the softmax of ``logits / temperature`` over ``mask``: the inverse CDF in |
 | [`full_bytes`](#full_bytes) | function | Bytes of a full sync: every leaf's raw bytes plus its header. |
+| [`full_delta`](#full_delta) | function | Every leaf in ``full`` form, with no base: the first sync of a sampler, or a resync. |
+| [`gather_experts`](#gather_experts) | function | The full tree of expert parallel ranks: every ``experts`` dict the union of the ranks' |
+| [`gather_tp`](#gather_tp) | function | The full DecoderLM tree of every rank's ``TPPolicy.shard`` (rank order), bitwise the tree the |
+| [`pack_delta`](#pack_delta) | function | The wire bytes of a Delta. |
 | [`pack_mask`](#pack_mask) | function | bool [..., V] packed to uint8 [..., ceil(V / 8)] (None stays None). |
 | [`param_digest`](#param_digest) | function | blake2b (16 bytes, hex) over every leaf in key order: its name, dtype, shape and raw bytes. Equal |
 | [`policy_logprobs`](#policy_logprobs) | function | float64 logprob of ``tokens[r]`` under row r of ``logits`` at ``temperature``, renormalized over |
 | [`rollouts_equal`](#rollouts_equal) | function | True when every pair of float64 arrays is bitwise equal (NaN payloads included). |
 | [`sampling_mask`](#sampling_mask) | function | The vocabulary a draw may pick from: the ``top_k`` largest logits (0 keeps all; equal logits to |
+| [`shard_experts`](#shard_experts) | function | Rank r's tree under expert parallelism ``ep``: in every routed layer only the experts of the |
+| [`tp_generate`](#tp_generate) | function | Sample with the model split over ``tp`` ranks: every forward is ``TPPolicy.forward`` (the rank |
+| [`tp_score`](#tp_score) | function | The trainer's logprob of every generated token at TP ``tp`` over the sampler's masks and |
 | [`tree_sum`](#tree_sum) | function | Pairwise in rank order: ``p0`` / ``p0 + p1`` / ``(p0 + p1) + (p2 + p3)``, in the parts' dtype. |
+| [`unpack_delta`](#unpack_delta) | function | A Delta from its wire bytes. |
 | [`unpack_mask`](#unpack_mask) | function | The inverse of ``pack_mask``: uint8 [..., ceil(V / 8)] to bool [..., V] (None stays None). |
 
 ## Delta
 
-class: `Delta(parts, digest, version, nbytes, full, forms=<_HAS_DEFAULT_FACTORY_CLASS>)`
+class: `Delta(parts, digest, version, nbytes, full, forms=<_HAS_DEFAULT_FACTORY_CLASS>, base=None)`
 
 ```text
 One sync: per leaf name ``(form, arrays)``, the trainer's ``digest`` after it and the
@@ -62,6 +77,7 @@ Args:
     nbytes: bytes sent, headers included.
     full: bytes of a full sync.
     forms: number of leaves per form.
+    base: ``param_digest`` of the weights the delta was made from; None for a full sync (any base).
 ```
 
 ## DeltaSender
@@ -73,7 +89,8 @@ Trainer side. ``encode(params)`` returns the Delta that turns the sampler's last
 weights into ``params`` and remembers ``params`` as synced.
 
 Args:
-    params: the weights the sampler starts with (sent in full once, outside the deltas).
+    params: the weights the sampler starts with (sent in full once, outside the deltas, for
+        example with ``full_delta``).
 ```
 
 ### DeltaSender.encode
@@ -87,7 +104,18 @@ Args:
     params: the trainer's new weights (the dtype the sampler runs).
     version: the PolicyVersion they are, default None.
 Returns:
-    a Delta.
+    a Delta whose ``base`` is the digest of the last synced weights.
+```
+
+## GatherError
+
+exception: `GatherError(message)`
+
+```text
+Sharded weights that do not assemble one tree; ``code`` is TS1834.
+
+Args:
+    message: what does not fit.
 ```
 
 ## PolicyClock
@@ -230,7 +258,7 @@ Returns:
 
 ### PolicyModel.generate
 
-method: `generate(self, params, prompts, steps, temperature=1.0, top_k=0, top_p=1.0, seed=0, chunk=0, eos=None, version=None, logits_out=None)`
+method: `generate(self, params, prompts, steps, temperature=1.0, top_k=0, top_p=1.0, seed=0, chunk=0, eos=None, version=None, logits_out=None, row_ids=None)`
 
 ```text
 Sample ``steps`` tokens after each prompt, rows in lockstep.
@@ -248,6 +276,9 @@ Args:
     version: the PolicyVersion of ``params``, tagged on every rollout.
     logits_out: optional dict; entry b becomes the list of the logits [V] row b's tokens were
         drawn from, on the host (``truestar rlpair --rollout`` checks them on another machine).
+    row_ids: optional int per prompt, the row each draw is keyed by (default 0, 1, ...): a pool
+        that splits one batch over several samplers passes each prompt's index in the whole
+        batch, so a prompt draws the same tokens whichever sampler runs it.
 Returns:
     one Rollout per prompt.
 ```
@@ -280,6 +311,121 @@ Args:
         or None for a dense model.
     version: the PolicyVersion that sampled it, or None.
     temperature: the sampling temperature.
+```
+
+## RolloutClient
+
+class: `RolloutClient(url, timeout=3600.0)`
+
+```text
+One rollout server.
+
+Args:
+    url: the server's base URL, "http://host:port" (a trailing "/v1" is accepted).
+    timeout: seconds per HTTP request, default 3600.
+```
+
+### RolloutClient.policy
+
+method: `policy(self)`
+
+```text
+The server's /v1/policy body: step, digest, synced, model, dtype, device, vocab, syncs.
+```
+
+### RolloutClient.sync
+
+method: `sync(self, delta)`
+
+```text
+Push a weight sync; returns the server's policy after it.
+
+Args:
+    delta: from ``DeltaSender.encode`` or ``full_delta``.
+Raises:
+    TS1832: the server refused it (PolicyError).
+```
+
+### RolloutClient.rollouts
+
+method: `rollouts(self, prompts, steps, *, temperature=1.0, top_k=0, top_p=1.0, seed=0, chunk=0, eos=None, row_ids=None, expect_digest=None)`
+
+```text
+Sample ``steps`` tokens after each prompt on this server.
+
+Args:
+    prompts: int token id sequences.
+    steps: tokens per rollout.
+    temperature, top_k, top_p, seed, chunk, eos: as ``PolicyModel.generate``.
+    row_ids: the draw key of each prompt, default 0, 1, ...
+    expect_digest: the digest the server must hold, else TS1831.
+Returns:
+    one Rollout per prompt, tagged with the server's PolicyVersion.
+```
+
+## RolloutError
+
+exception: `RolloutError(code, message)`
+
+```text
+A rollout server refused a request with a code outside TS1830 to TS1832: TS1404 (a bad field or
+route; another code from the server is kept at the head of the message).
+
+Args:
+    code: the server's TS code.
+    message: the server's message.
+```
+
+## RolloutPool
+
+class: `RolloutPool(servers)`
+
+```text
+Several rollout servers behind one trainer.
+
+Args:
+    servers: base URLs or RolloutClient objects.
+```
+
+### RolloutPool.adopt
+
+method: `adopt(self)`
+
+```text
+Take the policy every server already holds (all must hold the same digest, else TS1831);
+returns that policy. Use it when the servers loaded the trainer's starting weights themselves.
+```
+
+### RolloutPool.sync
+
+method: `sync(self, delta)`
+
+```text
+Push one weight sync to every server (in parallel); each must end on ``delta.digest``.
+
+Args:
+    delta: from ``DeltaSender.encode`` or ``full_delta``.
+Returns:
+    each server's policy after the sync.
+Raises:
+    TS1832: a server refused it (PolicyError).
+```
+
+### RolloutPool.rollouts
+
+method: `rollouts(self, prompts, steps, **kw)`
+
+```text
+Split ``prompts`` into contiguous parts, one per server, sample them in parallel and return
+the rollouts in prompt order. Each draw is keyed by the prompt's index in ``prompts`` and every
+request expects the last pushed digest.
+
+Args:
+    prompts: int token id sequences.
+    steps: tokens per rollout.
+    kw: temperature, top_k, top_p, seed, chunk, eos (as ``RolloutClient.rollouts``).
+Returns:
+    one Rollout per prompt.
 ```
 
 ## TPPolicy
@@ -345,9 +491,11 @@ Write a Delta into the sampler's weights in place and check the result's digest.
 
 Args:
     params: the sampler's weights (a nested dict of tensors, on any device).
-    delta: from ``DeltaSender.encode``.
+    delta: from ``DeltaSender.encode`` or ``full_delta``.
 Raises:
-    TS1832: after the write the weights do not hash to the trainer's digest (PolicyError).
+    TS1832: the delta's base is not the digest of ``params``, or its leaves do not fit them
+        (nothing written); or after the write the weights do not hash to the trainer's digest
+        (PolicyError).
 ```
 
 ## draw
@@ -379,6 +527,70 @@ Bytes of a full sync: every leaf's raw bytes plus its header.
 
 Args:
     params: the parameter tree (nested dicts of tensors).
+```
+
+## full_delta
+
+function: `full_delta(params, version=None)`
+
+```text
+Every leaf in ``full`` form, with no base: the first sync of a sampler, or a resync.
+
+Args:
+    params: the trainer's weights (the dtype the sampler runs).
+    version: the PolicyVersion they are, default None.
+Returns:
+    a Delta.
+```
+
+## gather_experts
+
+function: `gather_experts(trees, experts=None)`
+
+```text
+The full tree of expert parallel ranks: every ``experts`` dict the union of the ranks'
+experts (each held by exactly one rank, or by several with the same bits), every other leaf
+checked bitwise equal across the ranks.
+
+Args:
+    trees: one tree per rank.
+    experts: optional path of each ``experts`` dict (``"l0.mlp.experts"``) to its expert count;
+        default: experts 0 .. the largest id any rank holds.
+Returns:
+    the parameter tree.
+Raises:
+    TS1834: a replica differs between ranks, an expert is held by no rank, or two ranks hold one
+        expert with other bits (GatherError).
+```
+
+## gather_tp
+
+function: `gather_tp(policy, shards)`
+
+```text
+The full DecoderLM tree of every rank's ``TPPolicy.shard`` (rank order), bitwise the tree the
+shards were cut from.
+
+Args:
+    policy: the ``tp.TPPolicy`` the shards belong to.
+    shards: one shard per rank, ``policy.tp`` of them, in rank order.
+Returns:
+    the parameter tree.
+Raises:
+    TS1834: the shard count is not the policy's TP, or a replica differs between ranks (GatherError).
+```
+
+## pack_delta
+
+function: `pack_delta(delta)`
+
+```text
+The wire bytes of a Delta.
+
+Args:
+    delta: from ``DeltaSender.encode`` or ``full_delta``.
+Returns:
+    bytes.
 ```
 
 ## pack_mask
@@ -453,6 +665,70 @@ Returns:
     bool [V], or None when every entry is kept.
 ```
 
+## shard_experts
+
+function: `shard_experts(params, ep, r)`
+
+```text
+Rank r's tree under expert parallelism ``ep``: in every routed layer only the experts of the
+rank's contiguous block (the tensors shared, not copied); every other leaf replicated.
+
+Args:
+    params: the full parameter tree.
+    ep: ranks, an int that divides every routed layer's expert count.
+    r: the rank, in [0, ep).
+Returns:
+    the rank's tree.
+Raises:
+    TS1834: ``ep`` does not divide a layer's expert count (GatherError).
+```
+
+## tp_generate
+
+function: `tp_generate(model, params, prompts, steps, tp, device='cpu', ranks='inline', temperature=1.0, top_k=0, top_p=1.0, seed=0, row_ids=None, version=None, backend='gloo')`
+
+```text
+Sample with the model split over ``tp`` ranks: every forward is ``TPPolicy.forward`` (the rank
+programs, the all gather of segment results and the fixed tree), so the rollouts' logprobs equal
+``tp_score`` at TP 1, 2 or 4 bitwise. Draws are keyed like ``PolicyModel.generate`` (seed, row,
+step). The decode recomputes the whole fixed buffer every step (no KV cache): an exactness
+reference, not a fast sampler.
+
+Args:
+    model: a DecoderLM built with row_segments 4 (or 2).
+    params: its full parameter tree.
+    prompts: int64 prompt sequences (>= 1 token each).
+    steps: tokens to generate per row.
+    tp: 1, 2 or 4.
+    device: "cpu" or "cuda" (ranks="process" with backend "nccl" puts rank r on cuda:r).
+    ranks: "inline" (ranks in turn, gather as a list) or "process" (one process per rank).
+    temperature, top_k, top_p, seed: as ``PolicyModel.generate``.
+    row_ids: optional draw key per prompt, default 0, 1, ...
+    version: the PolicyVersion tagged on every rollout.
+    backend: for ranks="process": "gloo" (gather through the host) or "nccl" (on the GPUs).
+Returns:
+    one ``Rollout`` per prompt.
+```
+
+## tp_score
+
+function: `tp_score(model, params, rollouts, tp=1, device='cpu', ranks='inline', clock=None)`
+
+```text
+The trainer's logprob of every generated token at TP ``tp`` over the sampler's masks and
+temperature: the rows are right padded to the sampler's buffer (longest prompt plus tokens), as
+``tp_generate`` sampled them.
+
+Args:
+    model, params: as ``tp_generate``.
+    rollouts: from ``tp_generate`` (all with the same number of tokens).
+    tp: 1, 2 or 4, default 1.
+    device, ranks: as ``tp_train_logits``.
+    clock: optional PolicyClock; its ``check`` runs first (TS1830, TS1831).
+Returns:
+    one float64 array [n] per rollout.
+```
+
 ## tree_sum
 
 function: `tree_sum(parts)`
@@ -462,6 +738,21 @@ Pairwise in rank order: ``p0`` / ``p0 + p1`` / ``(p0 + p1) + (p2 + p3)``, in the
 
 Args:
     parts: one or more tensors of the same shape, in rank order; odd counts above 1 are not supported.
+```
+
+## unpack_delta
+
+function: `unpack_delta(data)`
+
+```text
+A Delta from its wire bytes.
+
+Args:
+    data: from ``pack_delta``.
+Returns:
+    a Delta.
+Raises:
+    TS1832: the bytes are not a weight sync message, or an array lies outside the payload (PolicyError).
 ```
 
 ## unpack_mask

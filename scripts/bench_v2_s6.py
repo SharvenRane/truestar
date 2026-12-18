@@ -24,7 +24,8 @@ pt / jx rows (all three frameworks, same numpy weights and inputs):
   jx fori100 sgd mlp256 B64        the same with SGD momentum 0.9
   The two loop rows' torch sides: cuda_graph_100 (100 steps in one CUDA graph), eager_loop_100 (the
   eager class) and compile_reduce_overhead (forward plus loss and opt.step under torch.compile
-  reduce-overhead, 100 steps per call).
+  reduce-overhead, 100 steps per call). Truestar sides: ts_graph_step_x100 (100 calls of the graphed
+  step) and ts_graph_repeat100 (CompiledTrainStep(repeat=100): the 100 steps of one call in one graph).
 """
 
 from __future__ import annotations
@@ -51,6 +52,7 @@ TINY_JX = (128, 512, 512, 128)
 TRAIN_DIMS = (256, 512, 512, 10)
 TRAIN_B = 64
 STEPS = 100
+TS_REPEAT_SIDE = f"ts_graph_repeat{STEPS}"   # CompiledTrainStep(repeat=STEPS): STEPS steps in one captured graph
 
 
 def mlp_weights(dims, seed):
@@ -606,6 +608,39 @@ def run_torch_like(out, sets, rows, fw):
                     return hundred, {"loss0": l0, "loss_step101": l100}
                 side_us(out, set_, row, "ts_graph_step_x100", build, torch_sync, pipelined_G=False,
                         flags=f"CompiledTrainStep(graph=True) float32, {opt_kind}, {STEPS} calls per timed call")
+
+                def build_rep(opt_kind=opt_kind):
+                    """CompiledTrainStep(repeat=STEPS): the STEPS steps of one call recorded in one CUDA
+                    graph, every step reading the same x and y (as the torch cuda_graph_100 and the JAX
+                    fori_loop sides do). The loss after the first call is checked against a plain
+                    repeat=1 step run STEPS times on fresh parameters: the same bits."""
+                    from truestar import ir, train as T
+                    from truestar.train.compiled import CompiledTrainStep
+                    x, y = torch.from_numpy(xn).cuda(), torch.from_numpy(yn).cuda()
+
+                    def make():
+                        m = torch_mlp(TRAIN_DIMS, ws, torch.float32)
+                        prog = ir.import_module(m.eval(), (torch.from_numpy(xn),))
+                        o = T.AdamW(LR, weight_decay=0.01) if opt_kind == "adamw" else T.SGD(LR, momentum=0.9)
+                        return T.build_train_step(prog, T.CrossEntropy(), o, params=m)
+                    one = CompiledTrainStep(make(), "cuda", graph=False)
+                    l0 = None
+                    for _ in range(STEPS):
+                        lo = one(x, y, lr=LR)[0]
+                        l0 = float(lo) if l0 is None else l0
+                    plain = float(lo)
+                    del one
+                    cs = CompiledTrainStep(make(), "cuda", graph=True, repeat=STEPS)
+
+                    def hundred():
+                        return cs(x, y, lr=LR)[0]
+                    l100 = float(hundred())
+                    if np.float32(l100).tobytes() != np.float32(plain).tobytes():
+                        raise RuntimeError(f"repeat={STEPS} loss {l100!r} differs from {STEPS} plain steps {plain!r}")
+                    return hundred, {"loss0": l0, "loss_step100": l100, "loss_step100_plain": plain}
+                side_us(out, set_, row, TS_REPEAT_SIDE, build_rep, torch_sync, pipelined_G=False,
+                        flags=f"CompiledTrainStep(graph=True, repeat={STEPS}) float32, {opt_kind}, one call "
+                              f"({STEPS} steps in one captured graph) per timed call")
 
 
 def with_default_sets(argv, sets="ts,pt,jx"):

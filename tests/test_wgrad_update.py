@@ -49,10 +49,10 @@ SM90 = CUDA and torch.cuda.get_device_capability() >= (9, 0)
 
 def _fused_weights() -> int:
     """Weights whose update joins its gradient kernel in the 3 layer steps here: all 3, or 2 with the
-    linear cross entropy (TRUESTAR_LINEAR_CROSS_ENTROPY, on by default), whose kernel computes the
-    last layer's weight gradient itself, so that gradient is no stored matrix product."""
-    off = os.environ.get("TRUESTAR_LINEAR_CROSS_ENTROPY", "1").strip().lower() in ("0", "off", "false", "no")
-    return 3 if off else 2
+    linear cross entropy (ir.fused_ce.LINEAR, on by default), whose kernel computes the last
+    layer's weight gradient itself, so that gradient is no stored matrix product."""
+    from truestar.ir import fused_ce
+    return 2 if fused_ce.LINEAR else 3
 
 
 def _bits(t: torch.Tensor) -> bytes:
@@ -423,10 +423,10 @@ def test_the_cpu_backend_never_fuses_where_the_bits_would_change(opt, amp, monke
     """The CPU loops mix float32 loads with float64 sums, so an update inside the product would see
     the gradient in float64 (measured: other first moments from the second AdamW step). Refused."""
     pol = T.AutocastPolicy.cuda(torch.bfloat16) if amp else None
-    monkeypatch.setenv("TRUESTAR_MULTI_OUTPUT", "all")
-    monkeypatch.setenv("TRUESTAR_WGRAD_UPDATE", "0")
+    monkeypatch.setattr("truestar.compiler.lower.MULTI_OUTPUT", "all")
+    monkeypatch.setattr("truestar.compiler.lower.WGRAD_UPDATE", "0")
     off = CompiledTrainStep(_step(opt, amp=pol), "cpu", "float32")
-    monkeypatch.delenv("TRUESTAR_WGRAD_UPDATE")
+    monkeypatch.setattr("truestar.compiler.lower.WGRAD_UPDATE", "1")
     on = CompiledTrainStep(_step(opt, amp=pol), "cpu", "float32", verify="all")
     assert _wgrad_steps(on.cp) == []
     assert _run(off, 3, "cpu") == _run(on, 3, "cpu")
@@ -592,7 +592,7 @@ def test_weight_copies_are_on_by_default_where_the_step_can_keep_them(monkeypatc
 def test_checkpoint_without_weight_copies_is_refused_with_a_clear_code(monkeypatch):
     from truestar.data.errors import DataError
     amp = T.AutocastPolicy.cuda(torch.bfloat16)
-    monkeypatch.setenv("TRUESTAR_MULTI_OUTPUT", "all")
+    monkeypatch.setattr("truestar.compiler.lower.MULTI_OUTPUT", "all")
     old = T.Trainer(_step("sgd", amp=amp, weight_copies=False))
     blob = old.checkpoint_bytes()
     new = T.Trainer(_step("sgd", amp=amp, weight_copies=True))
@@ -617,9 +617,9 @@ def test_gpu_update_in_the_gradient_kernel_same_bits_graph_and_buffers(opt, amp,
     # the monitor's row reductions folded into this kernel sum in another order (a bits change of
     # the gradient norm alone, tests/test_monitor_rowfold.py): the update is compared without them
     monkeypatch.setenv("TRUESTAR_ROWFOLD", "0")
-    monkeypatch.setenv("TRUESTAR_WGRAD_UPDATE", "0")
+    monkeypatch.setattr("truestar.compiler.lower.WGRAD_UPDATE", "0")
     off = CompiledTrainStep(_step(opt, amp=pol), "cuda", "float32")
-    monkeypatch.delenv("TRUESTAR_WGRAD_UPDATE")
+    monkeypatch.setattr("truestar.compiler.lower.WGRAD_UPDATE", "1")
     on = CompiledTrainStep(_step(opt, amp=pol), "cuda", "float32", verify="all")
     graph = CompiledTrainStep(_step(opt, amp=pol), "cuda", "float32", graph=True, warmup=2)
     assert len(_wgrad_steps(on.cp)) == _fused_weights()
@@ -675,7 +675,7 @@ def test_gpu_weight_copies_stay_put_so_the_graph_copies_none_back(opt):
 @gpu
 @pytest.mark.skipif(not SM90, reason="programmatic dependent launch needs sm_90 or newer")
 def test_pdl_kernels_wait_first_and_keep_the_bits(monkeypatch):
-    """TRUESTAR_PDL=1: every generated kernel's first statement is the grid dependency wait and it
+    """kernel.compiler.PDL on: every generated kernel's first statement is the grid dependency wait and it
     launches with launch_pdl; a training step plain and from a CUDA graph has the bits of plain
     launches. Before: no wait, no attribute."""
     torch.backends.cuda.matmul.allow_tf32 = False
@@ -687,9 +687,9 @@ def test_pdl_kernels_wait_first_and_keep_the_bits(monkeypatch):
             assert lines[1] == "ts_gdc_wait()", part
     assert "ts_gdc_wait" not in tb.generate(ck, {})[0]
     pol = T.AutocastPolicy.cuda(torch.bfloat16)
-    monkeypatch.delenv("TRUESTAR_PDL", raising=False)
+    monkeypatch.setattr("truestar.kernel.compiler.PDL", False)
     plain = CompiledTrainStep(_step("adamw", amp=pol), "cuda", graph=True, warmup=2)
-    monkeypatch.setenv("TRUESTAR_PDL", "1")
+    monkeypatch.setattr("truestar.kernel.compiler.PDL", True)
     assert kcompiler.pdl_enabled()
     checked = CompiledTrainStep(_step("adamw", amp=pol), "cuda", verify="all")   # no graph: checks read back
     pdl = CompiledTrainStep(_step("adamw", amp=pol), "cuda", graph=True, warmup=2)
@@ -799,7 +799,7 @@ def test_without_the_fpstrict_hook_the_fused_update_stays_off(monkeypatch):
     monkeypatch.setattr(fpstrict, "install", lambda: True)
     assert len(_cuda_plan_wgrad_heads(_step("sgd", amp=amp))) == _fused_weights() == 2
     assert len(_cuda_plan_wgrad_heads(_step("sgd", amp=amp, weight_copies=True))) == 2
-    monkeypatch.setenv("TRUESTAR_LINEAR_CROSS_ENTROPY", "0")
+    monkeypatch.setattr("truestar.ir.fused_ce.LINEAR", False)
     assert len(_cuda_plan_wgrad_heads(_step("sgd", amp=amp))) == _fused_weights() == 3
 
 
@@ -922,9 +922,9 @@ def test_gpu_packed_float32_update_has_no_fused_multiply_add():
 
 
 def test_pdl_is_off_without_the_switch(monkeypatch):
-    monkeypatch.delenv("TRUESTAR_PDL", raising=False)
+    monkeypatch.setattr("truestar.kernel.compiler.PDL", False)
     assert not kcompiler.pdl_enabled()
-    monkeypatch.setenv("TRUESTAR_PDL", "1")
+    monkeypatch.setattr("truestar.kernel.compiler.PDL", True)
     if not SM90:
         assert not kcompiler.pdl_enabled()      # no CUDA or an older GPU: plain launches
 
@@ -950,9 +950,7 @@ def test_the_fused_update_does_not_depend_on_how_triton_was_first_found(tmp_path
             "from truestar import fpstrict\n"
             "n = len(W._cuda_plan_wgrad_heads(W._step('sgd', amp=W.T.AutocastPolicy.cuda(torch.bfloat16))))\n"
             "print('RESULT', n, fpstrict.installed())\n")
-    env = dict(os.environ)
-    env.pop("TRUESTAR_LINEAR_CROSS_ENTROPY", None)
-    r = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, env=env, timeout=600)
+    r = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, env=dict(os.environ), timeout=600)
     line = [ln for ln in r.stdout.splitlines() if ln.startswith("RESULT")]
     assert line, r.stdout[-2000:] + r.stderr[-2000:]
     assert line[-1] == "RESULT 2 True"
@@ -1019,22 +1017,22 @@ def _run_static(cs, steps, n=64, lr=1e-2):
 @gpu
 @pytest.mark.parametrize("opt", ["sgd", "adamw"])
 def test_gpu_a_long_k_half_gradient_runs_its_update_apart_with_the_fused_bits(opt, monkeypatch):
-    """PLAN_06 M9 fix (a), compiler/lower.py _wgrad_long_k: from TRUESTAR_WGRAD_FUSE_MAX_K summed terms a
+    """PLAN_06 M9 fix (a), compiler/lower.py _wgrad_long_k: from lower.WGRAD_FUSE_MAX_K summed terms a
     16 bit weight gradient keeps its own product kernel (its own tile) and its update runs after it.
     The bits are the fused kernel's: same outputs and carried state over 4 steps, every call checked.
     A float32 product (no autocast) keeps the update in its epilogue whatever K."""
     torch.backends.cuda.matmul.allow_tf32 = False
     monkeypatch.setenv("TRUESTAR_ROWFOLD", "0")
     amp = T.AutocastPolicy.cuda(torch.bfloat16)
-    monkeypatch.setenv("TRUESTAR_WGRAD_FUSE_MAX_K", "0")
+    monkeypatch.setattr("truestar.compiler.lower.WGRAD_FUSE_MAX_K", 0)
     fused = CompiledTrainStep(_static_step(opt, amp), "cuda", "float32", verify="all")
     assert len(_wgrad_steps(fused.cp)) == _fused_weights()
-    monkeypatch.setenv("TRUESTAR_WGRAD_FUSE_MAX_K", "64")        # K = 64 tokens: at the limit
+    monkeypatch.setattr("truestar.compiler.lower.WGRAD_FUSE_MAX_K", 64)        # K = 64 tokens: at the limit
     apart = CompiledTrainStep(_static_step(opt, amp), "cuda", "float32", verify="all")
     assert _wgrad_steps(apart.cp) == []
     assert _run_static(fused, 4) == _run_static(apart, 4)
-    monkeypatch.setenv("TRUESTAR_WGRAD_FUSE_MAX_K", "65")        # one below the limit: fused again
+    monkeypatch.setattr("truestar.compiler.lower.WGRAD_FUSE_MAX_K", 65)        # one below the limit: fused again
     assert len(_wgrad_steps(CompiledTrainStep(_static_step(opt, amp), "cuda", "float32").cp)) == _fused_weights()
-    monkeypatch.setenv("TRUESTAR_WGRAD_FUSE_MAX_K", "16")
+    monkeypatch.setattr("truestar.compiler.lower.WGRAD_FUSE_MAX_K", 16)
     f32 = CompiledTrainStep(_static_step(opt, None), "cuda", "float32")
     assert len(_wgrad_steps(f32.cp)) == _fused_weights()

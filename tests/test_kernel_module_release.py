@@ -35,7 +35,7 @@ def _bits(t):
 
 
 @pytest.mark.parametrize("dev", DEVICES)
-def test_clearing_the_kernel_cache_releases_the_generated_modules(dev):
+def test_clearing_the_kernel_cache_releases_the_generated_modules(dev, monkeypatch):
     torch.manual_seed(0)
     x = torch.randn(4, 16)
     prog = ir.import_module(_Net().eval(), (x,), name="releasenet")
@@ -51,6 +51,9 @@ def test_clearing_the_kernel_cache_releases_the_generated_modules(dev):
     gc.collect()
     assert not loaded & set(sys.modules)
     assert all(r() is None for r in refs), "a cleared kernel module is still reachable"
+    # the clear recorded the queued program image; images off, so the recompile loads the modules
+    # again instead of mapping that image (compiler/image.py)
+    monkeypatch.setenv("TRUESTAR_IMAGES", "0")
     cp = compile_program(prog, dev, "float32")
     assert _bits(cp([x.to(dev)])[0]) == want
     assert loaded <= set(sys.modules)

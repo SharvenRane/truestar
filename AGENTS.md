@@ -87,7 +87,9 @@ with `cpu` (the control) before reporting a bug.
 `isError` is true only when the tool could not run. Tools: `explain_code`, `list_backends`,
 `check_model`, `grad_check`, `run_repro`, `port_check`, `invariance_check`, `record`, `diff`,
 `export_model`, `verify_kernel`, `verify_foreign_kernel`, `first_divergence`, `bits_check`,
-`migrate_check`, `evalcert_check`.
+`migrate_check`, `evalcert_check`, `environment`, `compile_native`, `run_artifact`, `certify`,
+`bisect`. Spec 2026-07-28 (stateless, `server/discover`, tasks extension) and the 2025 handshake;
+progress, cancellation and resources: [docs/MCP_SERVER.md](docs/MCP_SERVER.md).
 
 ```json
 {"mcpServers": {"truestar": {"command": "python", "args": ["-m", "truestar", "mcp"]}}}

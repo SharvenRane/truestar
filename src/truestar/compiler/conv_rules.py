@@ -25,7 +25,6 @@ pad value belongs to a stored tensor, not to an expression.
 from __future__ import annotations
 
 import math
-import os
 from typing import List, Optional, Sequence, Tuple
 
 import torch
@@ -269,13 +268,15 @@ def _cpu_channel_lanes(L, node, wshape) -> bool:
 
 
 CPU_BLOCK_PIXELS = 256     # most output pixels of a many pixel 3 x 3 conv with its weight in blocks
+POOL_WINNERS = True        # the max pool gradient as two kernels (winners, then cells); False: one
+CPU_DS_BLOCKS = True       # 1 x 1 conv weights in blocks (_cpu_weight_blocks); False: the earlier layouts
 
 
 def _cpu_ds_blocks() -> bool:
     """Whether a float32 CPU program's 1 x 1 convs keep their weight in blocks (_cpu_weight_blocks):
-    TRUESTAR_CPU_DS_BLOCKS, default on; 0 keeps the earlier layouts (the weight rows contiguous
-    for at most 32 output pixels, the output channel contiguous for more) for timing."""
-    return os.environ.get("TRUESTAR_CPU_DS_BLOCKS", "1").strip().lower() not in ("0", "off", "false", "no")
+    CPU_DS_BLOCKS, default on; False keeps the earlier layouts (the weight rows contiguous for at
+    most 32 output pixels, the output channel contiguous for more) for timing."""
+    return CPU_DS_BLOCKS
 
 
 def _cpu_many_pixel_blocks(L, node, wshape) -> bool:
@@ -886,7 +887,7 @@ def _max_pool2d_grad(L, node):
     winner was computed again inside the cell kernel for every tap of every cell (k * k windows of
     2 k * k loads each, 162 loads per cell at 3 x 3) though only ceil(k / s)^2 windows can contain a
     cell; now each window is decided once. The cell sum is the same sum in the same order, so the
-    bits are the old kernel's. TRUESTAR_POOL_WINNERS=0 keeps the one kernel form."""
+    bits are the old kernel's. POOL_WINNERS False keeps the one kernel form."""
     xv, gv = node.inputs
     x = L.strided_operand(xv)
     g = L.strided_operand(gv)
@@ -895,7 +896,7 @@ def _max_pool2d_grad(L, node):
     OH, OW = _ints("max_pool2d output sizes", g.shape[-2:])
     out = L.shape_of(node.output)
     BIG = float(kh * kw)
-    winners_on = os.environ.get("TRUESTAR_POOL_WINNERS", "1").strip().lower() not in ("0", "off", "false", "no")
+    winners_on = bool(POOL_WINNERS)
 
     def first_max(lead, hbase, wbase, tag, mx=None):
         """(row major index of the first maximum, -1 for a NaN window) of the window whose top left

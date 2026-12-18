@@ -92,6 +92,18 @@ def test_decode_rows_run_along_the_k_chunks(sms, dtype):
                     assert tb.default_config(p, {"s0": M})["SPLIT_K"] == 1
 
 
+def test_a_decode_product_short_of_one_tile_per_sm_splits_along_k():
+    """A 2048 column weight at batch 8 has 128 narrow decode tiles: on an L40S (142 SMs) that is
+    under one program per SM, so it also runs along its K chunks (DECODE_TILE_FILL 1.0: o and down
+    projections of the S4 gptfast step, 2026-12-16)."""
+    with tb.target_limits(142, 101376, 48 << 30):
+        for Kd in (2048, 5632):
+            p = plan(linear(2048, Kd, "bfloat16", t=1))
+            c = tb.default_config(p, {"s0": 8})
+            assert tb._programs(8, 2048, c["BM"], c["BN"]) == 128
+            assert c["SPLIT_K"] > 1, (Kd, c)
+
+
 def test_a_twin_splits_along_the_k_chunks_with_a_partial_per_sum(monkeypatch):
     # FOLDED_TILE's 16 x 64 tile, whose few tiles split along K (DECODE_TILE gives enough tiles here)
     monkeypatch.setattr(tb, "DECODE_TILE", None)

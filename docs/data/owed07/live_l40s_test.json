@@ -1,0 +1,41 @@
+{
+ "device": "NVIDIA L40S",
+ "rows": {
+  "bare": {
+   "wall_ms_per_call": 0.6342756250001003
+  },
+  "rate_1.0": {
+   "checked": 200,
+   "cost": 4.080438287126726,
+   "wall_ms_per_call": 3.663628049999943,
+   "check_ms_per_check": 2.9175889450050363,
+   "primary_ms_per_check": 0.7150185199981252
+  },
+  "rate_0.1": {
+   "checked": 21,
+   "cost": 0.424664105113962,
+   "wall_ms_per_call": 0.9428814750003767,
+   "check_ms_per_check": 2.902174523823998,
+   "primary_ms_per_check": 0.717574952372637
+  },
+  "rate_0.01": {
+   "checked": 1,
+   "cost": 0.020529125067811557,
+   "wall_ms_per_call": 0.6317298850001407,
+   "check_ms_per_check": 2.9215079999858062,
+   "primary_ms_per_check": 0.7115519999842945
+  },
+  "latency_inline": {
+   "call": 3,
+   "seen_at": 3,
+   "latency_s": 0.00463949799996044,
+   "wall_s": 0.01662657700001091
+  },
+  "latency_behind": {
+   "call": 3,
+   "seen_at": 7,
+   "latency_s": 0.00743194400001812,
+   "wall_s": 0.01550282900007005
+  }
+ }
+}

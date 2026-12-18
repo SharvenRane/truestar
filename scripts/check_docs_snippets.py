@@ -133,6 +133,26 @@ SKIP = [
      "needs a case file holding a device's integer output; matching is tested in tests/test_intref.py"),
     ("docs/INTREF.md", "(no jobs)", "hardware",
      "reads the job cache of runs on a phone NPU; the --summary line after it runs from the recorded numbers"),
+    # shell lines of the wave 07 pages (evidence, numerics receipts, ML-BOM, SPDX)
+    ("docs/EVIDENCE_REPORT.md", "truestar export model.py -o model.tstar", "reader",
+     "the reader's model.py; `truestar evidence demo` further down runs the same report on a built in model"),
+    ("docs/EVIDENCE_REPORT.md", "--runtimes tstar:cpu --golden pc.tsgold", "reader",
+     "the reader's model.py and its export; conform bundles are tested in tests/test_conform.py"),
+    ("docs/EVIDENCE_REPORT.md", "--runtimes tstar:cuda --golden t4.tsgold", "gpu", "asks for the cuda runtime"),
+    ("docs/EVIDENCE_REPORT.md", "--labels \"PC,T4\" -o evidence.html", "reader",
+     "the bundles of the two machines above; the report is tested in tests/test_evidence.py"),
+    ("docs/EVIDENCE_REPORT.md", "fp_t4.json --date 2026-12-05", "reader",
+     "the bundles, record and fingerprint of the reader's machines; tested in tests/test_evidence.py"),
+    ("docs/ATTEST.md", "truestar attest numerics model.tstar inputs.safetensors", "reader",
+     "the reader's model and inputs; signing and checking are tested in tests/test_attest_numerics.py"),
+    ("docs/ATTEST.md", "truestar attest verify model.outputs.numerics.dsse.json", "reader",
+     "verifies the receipt the line before writes from the reader's model"),
+    ("docs/ATTEST.md", "truestar attest mlbom model.tstar --numerics", "reader",
+     "the reader's model and receipt; the ML-BOM is tested in tests/test_attest_numerics.py"),
+    ("docs/ATTEST.md", "truestar attest spdx model.tstar --emit", "reader",
+     "the reader's model and receipt; the SPDX emitter is tested in tests/test_attest_numerics.py"),
+    ("docs/ATTEST.md", "truestar attest spdx vendor.spdx.json", "reader",
+     "a vendor's SPDX document the reader brings; the check is tested in tests/test_attest_numerics.py"),
     # shell lines of the pages A10d added (0.6): each names what this CPU box lacks
     ("README_DRAFT.md", "truestar check planted_model.py", "schematic",
      "the draft's illustration file, not in the repository; the same check runs on examples/cpu_check.py "
@@ -164,14 +184,14 @@ SKIP = [
     ("docs/COREML.md", "coreml collect DIR", "hardware", "converts and runs the battery in Core ML on a Mac (coremltools)"),
     ("docs/COREML.md", "conform coreml DIR [--format agent]", "placeholder",
      "`DIR` is the folder the Mac's collect line writes, `[--format agent]` optional syntax"),
-    ("docs/CROSS_CHIP.md", "fingerprint --json mine.json --fresh-cache", "gpu",
+    ("docs/CROSS_CHIP.md", "fingerprint --json-out mine.json --fresh-cache", "gpu",
      "fingerprints this machine's CUDA GPU; the compare line after it runs on two recorded fingerprints"),
     ("docs/DAY_ONE.md", "--platform <cuda|rocm|metal|tpu|cpu>", "placeholder", "`<platform>` and `<name>` are the reader's"),
     ("docs/DAY_ONE.md", "python -m pip install", "network", "installs pinned packages from the network on the rented GPU host"),
     ("docs/DAY_ONE.md", "dayone.py --platform cuda", "gpu", "the day one row of a CUDA GPU"),
     ("docs/DAY_ONE.md", "nv_compile_matrix.py --targets sm_80", "gpu",
      "a step of the rented CUDA host's recipe (the pinned ptxas of its Triton)"),
-    ("docs/DAY_ONE.md", "truestar fingerprint --json fp.json", "gpu", "fingerprints a CUDA GPU"),
+    ("docs/DAY_ONE.md", "truestar fingerprint --json-out fp.json", "gpu", "fingerprints a CUDA GPU"),
     ("docs/DETERMINISM_COST.md", "bench_determinism.py remote-ops --skip-ops", "gpu", "times decode on a remote L4 GPU"),
     ("docs/DETERMINISM_COST.md", "bench_determinism.py remote-ops --decode", "gpu",
      "times the ops rows on a remote L4 GPU, about 45 minutes"),
@@ -221,16 +241,12 @@ SKIP = [
     ("docs/PREFIX_CHECK.md", "[--tolerance 1e-3] [--format agent]", "placeholder",
      "a synopsis: `[...]` is optional syntax and the three .pt files are the reader's KV cache dumps"),
     ("docs/QUALIFICATION.md", "--tests /path/to/truestar-checkout", "placeholder", "`/path/to/` is the reader's checkout"),
-    ("docs/REFEREE.md", "--log requests.jsonl --device cuda:0", "gpu",
-     "records on a CUDA GPU with the reader's spec and inputs; the demo and verify lines above run on the CPU"),
-    ("docs/REFEREE.md", "record model.tstar inputs.npz", "gpu",
-     "records the reader's model on a CUDA GPU"),
-    ("docs/REFEREE.md", "verify requests.jsonl --device cpu", "gpu",
-     "verifies the log the CUDA record line before it writes"),
     ("docs/RL_PAIR.md", "--device cuda --batch-sizes", "gpu", "runs the pair on CUDA"),
     ("docs/RL_PAIR.md", "--device cuda --strict --tp 2", "gpu", "runs the pair on CUDA"),
     ("docs/RL_PAIR.md", "--rollout roll.npz --device cuda", "gpu", "samples a rollout on CUDA"),
     ("docs/RL_PAIR.md", "--score roll.npz --device cuda", "gpu", "scores the CUDA rollout on CUDA"),
+    ("docs/ONPOLICY.md", "serve --rollout --model HuggingFaceTB/SmolLM2-135M", "server",
+     "starts a rollout server on CUDA that runs until stopped (tests/test_rlpool.py runs it on CUDA and CPU)"),
     ("docs/ROCM.md", "--backends cpu,rocm", "gpu", "asks for the ROCm backends (an AMD GPU)"),
     ("docs/ROCM.md", "rocm/whl-next", "network", "installs the ROCm torch wheel for an AMD GPU from the network"),
     ("docs/ROCM.md", "triton-windows", "network", "installs a Windows wheel from the network"),
@@ -491,6 +507,19 @@ src = os.path.dirname(os.path.dirname(os.path.abspath(truestar.__file__)))
 os.symlink(src, "src")
 os.symlink(os.path.join(os.path.dirname(src), "scripts"), "scripts")
 '''
+# REFEREE.md records the reader's program spec and inputs, and the reader's .tstar model: here a six op
+# chain over [4, 32] and the audit suite's small IR model on [8, 48] float16 inputs.
+_REFEREE_SETUP = r'''
+import json, numpy as np, torch
+from truestar import referee as R
+from truestar.fingerprint.models import portable_normal
+from truestar.ir import serialize
+from truestar.referee.suite import ir_model
+json.dump(R.chain_spec(6, 32), open("spec.json", "w"))
+np.savez("inputs.npz", x=portable_normal(5, 0, (4, 32)).numpy())
+serialize.save(ir_model(torch.float16), "model.tstar")
+np.savez("model_in.npz", **{"x.in": portable_normal(3, 0, (8, 48)).to(torch.float16).numpy()})
+'''
 
 
 def _links(*names):
@@ -598,6 +627,9 @@ SHELL_PAGES = {
     "docs/PROFILE.md": _TINY_MODEL,
     "docs/BISECT.md": _BISECT_SETUP,
     "docs/EVAL_CERT.md": 'import shutil; shutil.copy("examples/evalcert_mlp.py", "eval.py")\n',
+    # the page's own block writes agent_model.py and records run.tslog; eval.py is the evalcert example
+    "docs/REPLAY.md": (_page_python("docs/REPLAY.md", 'AgentLog.create("run.tslog"')
+                       + 'import shutil; shutil.copy("examples/evalcert_mlp.py", "eval.py")\n'),
     "docs/CONFORM.md": "",
     "docs/CHANGE_PACK.md": _CHANGE_PACK_SETUP,
     "docs/ERRORS.md": "",
@@ -608,6 +640,7 @@ SHELL_PAGES = {
     "docs/INTREF.md": "",
     "docs/TENSOR_CORE_MODELS.md": _TINY_MODEL,
     "docs/DEVICES.md": "",
+    "docs/REFEREE.md": _REFEREE_SETUP,
 }
 # README_DRAFT.md is a development page that the public tree does not carry; collect() reads only the
 # pages that exist, so a missing draft is not a page to run

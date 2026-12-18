@@ -245,10 +245,28 @@ def test_ref_f64_is_a_routed_moe():
 
 
 def test_jax_memory_fraction_default_and_override(monkeypatch):
-    monkeypatch.delenv("XLA_PYTHON_CLIENT_MEM_FRACTION", raising=False)
-    assert S8.jax_env() == S8.JAX_MEM_FRACTION == "0.92"
+    for n in C.JAX_MEM_NAMES:
+        monkeypatch.delenv(n, raising=False)
+    assert S8.jax_env() == S8.JAX_MEM_FRACTION == C.JAX_MEM_FRACTION == "0.95"
+    assert os.environ["XLA_PYTHON_CLIENT_MEM_FRACTION"] == "0.95" and "XLA_CLIENT_MEM_FRACTION" not in os.environ
     monkeypatch.setenv("XLA_PYTHON_CLIENT_MEM_FRACTION", "0.5")
     assert S8.jax_env() == "0.5"
+
+
+def test_every_framework_runs_each_long_s8_row_in_its_own_process():
+    for fw in ("torch", "truestar", "jax"):
+        cmds = S8.framework_commands("/p", "/x/bench_v2_s8.py", fw, {"pt", "jx"}, "o.jsonl")
+        assert all(c[:4] == ["/p", "/x/bench_v2_s8.py", "--framework", fw] for c in cmds)
+        assert cmds[0][-2:] == ["--span", "short"] and sum("--span" in c for c in cmds) == 1
+        keys = [c[c.index("--row-key") + 1] for c in cmds if "--row-key" in c]
+        assert keys == [r[4] for r in S8.set_rows("pt")]          # T 4096 and 16384, one process each
+    ts = S8.framework_commands("/p", "s", "jax", {"ts"}, "o")
+    assert [c[c.index("--row-key") + 1] for c in ts[1:]] == [r[4] for r in S8.ts_rows() if r[2] == 8192]
+    only = S8.framework_commands("/p", "s", "torch", {"pt"}, "o", rows="T16384")
+    assert len(only) == 2 and all("--span" not in c and c[c.index("--rows") + 1] == "T16384" for c in only)
+    rows = S8.all_rows({"ts", "pt", "jx"})
+    assert all(r[2] < S8.LONG_T for r in S8.selected(rows, "", "short"))
+    assert [r[4] for r in S8.selected(rows, "", None, "moe_pt qwen3 T4096 bfloat16")] == ["moe_pt qwen3 T4096 bfloat16"]
 
 
 def test_the_scripts_import_without_torch_for_the_jax_child():

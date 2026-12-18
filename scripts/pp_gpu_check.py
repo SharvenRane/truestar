@@ -45,11 +45,14 @@ def native_model(world, d):
     import truestar
     from truestar import Tensor, nn
     from truestar.parallel.pipeline import boundary
-    assert world == 2, "the native model here has two stages"
+    assert world in (2, 3, 4), "the native model here has 2, 3 or 4 stages"
     first = nn.Sequential(nn.Linear(8, 64), nn.GELU(), nn.Linear(64, 64))
+    mid = nn.Sequential(nn.GELU(), nn.Linear(64, 64))
     head = nn.Sequential(nn.GELU(), nn.Linear(64, 3))
-    globals().update(Tensor=Tensor, nn=nn, first=first, head=head, truestar=truestar, boundary=boundary,
-             SPEC={"a": first.spec, "z": head.spec})
+    mids = [f"m{i}" for i in range(1, world - 1)]
+    spec = {"a": first.spec, **{k: mid.spec for k in mids}, "z": head.spec}
+    globals().update(Tensor=Tensor, nn=nn, first=first, mid=mid, head=head, truestar=truestar, boundary=boundary,
+             SPEC=spec)
 
     @truestar.native
     def s_first(p: first.spec, x: Tensor["B", 8]) -> Tensor["B", 64]:
@@ -58,21 +61,45 @@ def native_model(world, d):
     @truestar.native
     def s_last(p: head.spec, h: Tensor["B", 64], y: Tensor["B", "i64"]) -> Tensor[()]:
         return nn.cross_entropy(head(p, h), y)
-    globals().update(s_first=s_first, s_last=s_last)
-
     @truestar.native
-    def whole(p: SPEC, x: Tensor["B", 8], y: Tensor["B", "i64"]) -> Tensor[()]:
-        return s_last(p["z"], s_first(p["a"], x), y)
+    def s_mid(p: mid.spec, h: Tensor["B", 64]) -> Tensor["B", 64]:
+        return boundary(mid(p, h))
+    globals().update(s_first=s_first, s_mid=s_mid, s_last=s_last)
+
+    # only the chain of this world is decorated: decoration checks the body against SPEC
+    if world == 2:
+        @truestar.native
+        def whole(p: SPEC, x: Tensor["B", 8], y: Tensor["B", "i64"]) -> Tensor[()]:
+            return s_last(p["z"], s_first(p["a"], x), y)
+    elif world == 3:
+        @truestar.native
+        def whole(p: SPEC, x: Tensor["B", 8], y: Tensor["B", "i64"]) -> Tensor[()]:
+            return s_last(p["z"], s_mid(p["m1"], s_first(p["a"], x)), y)
+    else:
+        @truestar.native
+        def whole(p: SPEC, x: Tensor["B", 8], y: Tensor["B", "i64"]) -> Tensor[()]:
+            return s_last(p["z"], s_mid(p["m2"], s_mid(p["m1"], s_first(p["a"], x))), y)
     gen = torch.Generator().manual_seed(5)
     data = [(torch.randn(ROWS, 8, generator=gen), torch.randint(0, 3, (ROWS,), generator=gen)) for _ in range(3)]
-    return whole, [("a", s_first), ("z", s_last)], {"a": first.init(seed=0), "z": head.init(seed=1)}, data
+    stages = [("a", s_first)] + [(k, s_mid) for k in mids] + [("z", s_last)]
+    init = {"a": first.init(seed=0), **{k: mid.init(seed=2 + i) for i, k in enumerate(mids)}, "z": head.init(seed=1)}
+    return whole, stages, init, data
 
 
 def bridge_model(world, d):
     from truestar.parallel.nn_pipeline import sequential_stages
     torch.manual_seed(0)
-    m = torch.nn.Sequential(torch.nn.Linear(6, 32), torch.nn.GELU(), torch.nn.LayerNorm(32),
-                            torch.nn.Linear(32, 32), torch.nn.Tanh(), torch.nn.Linear(32, 3))
+    if world <= 2:
+        m = torch.nn.Sequential(torch.nn.Linear(6, 32), torch.nn.GELU(), torch.nn.LayerNorm(32),
+                                torch.nn.Linear(32, 32), torch.nn.Tanh(), torch.nn.Linear(32, 3))
+    else:
+        # two children per stage, each stage with parameters (the bridge cannot cut out a stage that
+        # holds none: its parameter structure would be empty, TS1813)
+        body = [torch.nn.Linear(6, 32), torch.nn.GELU(), torch.nn.LayerNorm(32), torch.nn.Linear(32, 32),
+                torch.nn.Tanh(), torch.nn.Linear(32, 32)]
+        for _ in range(world - 3):
+            body += [torch.nn.GELU(), torch.nn.Linear(32, 32)]
+        m = torch.nn.Sequential(*body, torch.nn.GELU(), torch.nn.Linear(32, 3))
     gen = torch.Generator().manual_seed(3)
     x, y = torch.randn(ROWS, 6, generator=gen), torch.randn(ROWS, 3, generator=gen)
     whole, stages, init = sequential_stages(m, world, [x], y, lambda out, t: ((out - t) ** 2).mean(), directory=d)

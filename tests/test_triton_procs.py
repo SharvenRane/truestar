@@ -189,11 +189,12 @@ AHEAD = r"""
 import hashlib, json, os
 import torch
 from truestar.lumen import gemm_f32 as g
+g.TUNE_AHEAD = os.environ.get("TS_TEST_TUNE_AHEAD") != "0"
 a = torch.randn(96, 64, generator=torch.Generator().manual_seed(1)).cuda()
 b = torch.randn(64, 128, generator=torch.Generator().manual_seed(2)).cuda()
 bias = torch.randn(128, generator=torch.Generator().manual_seed(3)).cuda()
 started = g.prefetch_tune(a, b, "kn", "strict", bias, None, True, False)
-if os.environ.get("TRUESTAR_LUMEN_TUNE_AHEAD") != "0":
+if g.TUNE_AHEAD:
     rec = g._ahead[next(iter(g._ahead))]
     g._inflight[rec[0]].wait(600)                   # the dry run's prebuild is over
     calls = [0]
@@ -212,7 +213,7 @@ def test_a_gemm_timed_ahead_on_stand_ins_is_not_timed_again_and_gives_the_same_b
     """gemm_f32.tune_ahead times a GEMM the dry run registered (prefetch_tune) once its prebuild is
     over, on zero filled operands of its shapes; the GEMM's own first call then finds the winner
     (no second autotune), and its bits are those of a process that times at the call
-    (TRUESTAR_LUMEN_TUNE_AHEAD=0: every schedule gives the same bits)."""
+    (gemm_f32.TUNE_AHEAD False: every schedule gives the same bits)."""
     def run(name, **extra):
         e = dict(os.environ, TRUESTAR_CACHE_DIR=str(tmp_path / name), PYTHONPATH=os.path.join(ROOT, "src"))
         e.pop("TRITON_CACHE_DIR", None)
@@ -222,7 +223,7 @@ def test_a_gemm_timed_ahead_on_stand_ins_is_not_timed_again_and_gives_the_same_b
         import json
         return json.loads(r.stdout.strip().splitlines()[-1])
     on = run("on")
-    off = run("off", TRUESTAR_LUMEN_TUNE_AHEAD="0")
+    off = run("off", TS_TEST_TUNE_AHEAD="0")
     assert on["started"] and off["started"]
     assert on["ahead"] == {"timed": 1, "failed": 0} and on["left"] == 0, on
     assert on["before"] == 1 and on["autotunes"] == 1, on      # timed ahead, not again at the call

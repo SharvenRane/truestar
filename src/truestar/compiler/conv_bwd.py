@@ -132,18 +132,15 @@ def _kind(dtype: torch.dtype, tf32: bool) -> str:
 # pair kernel keeps its store (no gain). The same elements are loaded and stored and every dot is the
 # same, so the bits are the same (tests/test_conv_bwd_native.py runs both ways; every layer of
 # scripts/bench_conv_bwd.py gave one digest per mode on 3.6 and 3.9, either way). None: by the Triton
-# version (3.9 on); TRUESTAR_CONV_ROWS_LAST=0/1 forces it. Read when a plan is built, not in the
-# per call key (an environment read there cost about 0.7 us a call): the bits are the same either
-# way, so a plan built before a change is still exact (_PLANS.clear() rebuilds with the new form).
+# version (3.9 on); True or False forces it (a measurement hook; an environment switch until 0.7).
+# Read when a plan is built, not in the per call key: the bits are the same either way, so a
+# plan built before a change is still exact (_PLANS.clear() rebuilds with the new form).
 ROWS_LAST: Optional[bool] = None
 
 
 def rows_last() -> bool:
     """True when the conv gradient kernels write their tie broken loads and stores turned around
     (ROWS_LAST): Triton 3.9 and later, where the layout tie rule runs a tile's last axis fastest."""
-    env = os.environ.get("TRUESTAR_CONV_ROWS_LAST")
-    if env is not None and env.strip() != "":
-        return env.strip() != "0"
     if ROWS_LAST is not None:
         return bool(ROWS_LAST)
     return _triton_at_least(3, 9)
@@ -342,11 +339,14 @@ def fwd_dgrad_config(dtype: torch.dtype, tf32: bool, key, KW: int, sw: int):
     return t
 
 
+TILE_RULE = True    # False: the one class default tile for layers no table names (for the tile tests)
+
+
 def tile_rule_on() -> bool:
-    """TRUESTAR_CONV_TILE_RULE (default on): a layer that no per layer table names takes its
+    """TILE_RULE (default True): a layer that no per layer table names takes its
     convolution gradient tiles from the shape rules (dgrad_rule, wgrad_rule) instead of the one class
     default tile. Speed only: every tile keeps the bits (tests/test_conv_tile_rule.py)."""
-    return os.environ.get("TRUESTAR_CONV_TILE_RULE", "1").strip().lower() not in ("0", "off", "false", "no")
+    return bool(TILE_RULE)
 
 
 def dgrad_rule(kind: str, key):
@@ -554,11 +554,12 @@ def wgrad_image_blocks(dtype: torch.dtype, tf32: bool, key) -> bool:
 # cotangent channels last, input channels last)}. Speed only: the chunks, their order and the left to
 # right float32 adds of the partials are the split's, so every entry gives the bits of the two launch
 # path (tests/test_conv_bwd_serial.py); it drops the float32 partials and their ordered sum where the
-# tiles alone fill the GPU. TRUESTAR_WGRAD_SERIAL=0 keeps the split.
+# tiles alone fill the GPU. WGRAD_SERIAL False keeps the split.
 # Entries: L40S at 1500 MHz, batch 32 (resnet18's AMP step), GPU time of a CUDA graph of 20 calls
 # (2026-12-06), the fastest of 84 serial configs (7 tiles x 2 BK x 2 stages x 3 layouts), each bitwise
 # equal to the split first; every other resnet18 layer (S 8 to 32, and float32 at batch 16) measured
 # slower serial than split (r9 wgsum sweep: l3_3x3 85 -> 135 us, float32 l4_1x1s2 31 -> 53).
+WGRAD_SERIAL = True     # False keeps the split for every layer (the tests compare the two)
 WG_SERIAL: dict = {
     "f32": {},
     "tf32": {},
@@ -569,8 +570,8 @@ WG_SERIAL: dict = {
 
 
 def wgrad_serial_config(dtype: torch.dtype, tf32: bool, key):
-    """WG_SERIAL's config for the layer key, or None (also when TRUESTAR_WGRAD_SERIAL=0)."""
-    if key is None or os.environ.get("TRUESTAR_WGRAD_SERIAL", "1").strip().lower() in ("0", "off", "false", "no"):
+    """WG_SERIAL's config for the layer key, or None (also when WGRAD_SERIAL is False)."""
+    if key is None or not WGRAD_SERIAL:
         return None
     t = WG_SERIAL.get(_kind(dtype, tf32), {}).get(tuple(key))
     return tuple(t) if t is not None else None
@@ -1666,7 +1667,7 @@ def _wg_switches():
     """The module values a weight gradient plan reads (tests patch them): part of its key."""
     # the kernels by id: a JITFunction's own hash recomputes its cache key, on every call
     return (wgrad_cl_on(), WGRAD_CL_MIN_C, WG_PART_BYTES, wgrad_split, wgrad_tiles, wgrad_cl_config, wgrad_gather_g_in_place, wgrad_image_blocks, wgrad_gather_t_config,
-            wgrad_serial_config, os.environ.get("TRUESTAR_WGRAD_SERIAL", "1"), id(WG_SERIAL),
+            wgrad_serial_config, WGRAD_SERIAL, id(WG_SERIAL),
             id(_wgrad_cl_kernel), id(_wgrad_kernel), id(_wgrad_gt_kernel), id(_ordered_sum), id(_ordered_sum_taps), id(_permute_copy), tile_rule_on())
 
 
@@ -1896,7 +1897,7 @@ def _wgrad_build(x, g, ks, st, pd, dl, tf32, tiles, chunk_images, cl_tiles) -> _
 def _dg_switches():
     """The module values an input gradient plan reads (tests patch them): part of its key."""
     return (DG_ACROSS_BELOW, id(_dgrad_kernel), id(_dgrad_pair_kernel), id(_dgrad_fwd_kernel), id(_dgrad_fwd_pair_kernel),
-            id(_permute_copy), os.environ.get("TRUESTAR_LUMEN_CONV", "1"), id(LUMEN_DGRAD_CONFIGS),
+            id(_permute_copy), _lumen_route(), id(LUMEN_DGRAD_CONFIGS),
             tile_rule_on())
 
 
@@ -1976,7 +1977,7 @@ class _LumenRun:
 
 # The tap conv schedule of the input gradient per (layer key (C, O, KH, KW, stride, H, W), channels
 # last cotangent) for 16 bit operands: speed only (every schedule gives the bits of the Triton kernels,
-# which sum each entry in the same order). Only these layers run on the tap conv (TRUESTAR_LUMEN_CONV=all:
+# which sum each entry in the same order). Only these layers run on the tap conv (lumen.conv.ROUTE "all":
 # every one it takes, on lumen.conv.pick_config). L40S at 1500 MHz, bfloat16, batch 32, GPU time of a
 # CUDA graph of 20 calls (2026-12-07, dgbench.py): the entries beat the Triton plan; with an NCHW
 # cotangent, and at stride 2 (one launch per residue class), the Triton plan stayed faster.
@@ -1993,9 +1994,14 @@ def _lumen_dgrad_table():
 
 
 def lumen_dgrad_on() -> bool:
-    """TRUESTAR_LUMEN_CONV (default 1) also routes 16 bit input gradients to the tap conv."""
+    """lumen.conv.ROUTE (default on) also routes 16 bit input gradients to the tap conv."""
     from ..lumen import conv as LC
     return LC.enabled()
+
+
+def _lumen_route() -> str:
+    from ..lumen import conv as LC
+    return LC.ROUTE
 
 
 def _lumen_dgrad_build(g, w, hw, st, pd) -> Optional[_Plan]:

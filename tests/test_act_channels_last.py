@@ -90,11 +90,11 @@ def _perm(cp):
 def test_channels_last_and_side_stream_keep_the_bits(dt, monkeypatch):
     torch.backends.cuda.matmul.allow_tf32 = False
     monkeypatch.setenv("TRUESTAR_FUSE_SKIP", "actcl,cotcl")
-    monkeypatch.setenv("TRUESTAR_WGRAD_STREAM", "0")
+    monkeypatch.setattr("truestar.compiler.runtime.WGRAD_STREAM", False)
     off = CompiledTrainStep(_step(dt), "cuda", "float32")
     assert _perm(off.cp) == []
     monkeypatch.delenv("TRUESTAR_FUSE_SKIP")
-    monkeypatch.delenv("TRUESTAR_WGRAD_STREAM")
+    monkeypatch.setattr("truestar.compiler.runtime.WGRAD_STREAM", True)
     on = CompiledTrainStep(_step(dt), "cuda", "float32")
     checked = CompiledTrainStep(_step(dt), "cuda", "float32", verify="all")
     graph = CompiledTrainStep(_step(dt), "cuda", "float32", graph=True, warmup=2)
@@ -141,9 +141,9 @@ def test_adamw_weight_copies_and_the_side_stream_keep_the_bits(monkeypatch):
     the carried state."""
     torch.backends.cuda.matmul.allow_tf32 = False
     from truestar.compiler.memory import step_io
-    monkeypatch.setenv("TRUESTAR_WGRAD_STREAM", "0")
+    monkeypatch.setattr("truestar.compiler.runtime.WGRAD_STREAM", False)
     off = CompiledTrainStep(_step(torch.bfloat16, "adamw"), "cuda", "float32")
-    monkeypatch.delenv("TRUESTAR_WGRAD_STREAM")
+    monkeypatch.setattr("truestar.compiler.runtime.WGRAD_STREAM", True)
     on = CompiledTrainStep(_step(torch.bfloat16, "adamw"), "cuda", "float32")
     graph = CompiledTrainStep(_step(torch.bfloat16, "adamw"), "cuda", "float32", graph=True, warmup=2)
     assert on.step_def.weight_copies

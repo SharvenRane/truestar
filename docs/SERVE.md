@@ -26,6 +26,7 @@ truestar serve --check --device cpu                # the guarantee, checked bit 
 | `--decode-buckets` | none | row counts such as `1,8,32` to pad every step to (see Decode buckets); none pads to powers of two |
 | `--chunk` | none | prefill tokens per step (chunked prefill); none prefills whole prompts |
 | `--no-prefix-cache` | off | turn the prefix cache off |
+| `--receipt-diff A B` | none | compare two serve receipts and exit (see Receipts) |
 
 At start up every row count the engine can use runs once, so each compiled step program passes its
 float64 check before the first request.
@@ -139,6 +140,62 @@ the combinations, and compares tokens, logprobs and top logprobs with `==` again
 float64 reference server's (a difference only at a near tie), and the reference server must equal a
 plain forward of the whole text with no KV cache (TS1408). Exit codes: 0 holds, 1 a finding, 2 usage
 error, the executor is unavailable (TS1407) or the check could not complete (TS1438).
+
+## Receipts
+
+Every finished request has a receipt: the conditions it was served under and, for each condition,
+what [BITS_SCOPE.md](BITS_SCOPE.md) says happens to the output bits when that condition changes, with
+the test or result file the page cites. A response carries it as `truestar.receipt` (in a stream, on
+the last event before `[DONE]`); in Python it is `engine.receipt(seq)` or `seq.receipt()`. Building it
+reads the output the engine already produced: the tokens and logprobs are the same bits with or
+without it (tests/test_serve_receipt.py compares every step's logits bytes).
+
+| field | what it holds |
+|---|---|
+| `conditions.batch` | the fewest and most live rows of the steps the request ran in |
+| `conditions.decode_bucket` | the declared bucket sizes, pad and layout (null: powers of two) and the padded row counts of its steps |
+| `conditions.table_width` | the block table widths of its steps |
+| `conditions.prefix_cache` | whether the cache was on, and the prompt tokens taken from it |
+| `conditions.chunked_prefill` | the chunk size (null: whole prompts) and the steps its prompt took |
+| `conditions.tp_size` | tensor parallel size, 1: the server runs one device |
+| `conditions.executor`, `dtype`, `deterministic` | the step runner: `cpu` or `cuda` compiled in float32, or the reference and eager executors |
+| `conditions.gpu_model`, `vendor` | the GPU name and `sm_XY` capability and its vendor, null on the CPU |
+| `conditions.kernel_set` | the kernel set ID of the install (`truestar switches --id`), its effective ID with the bit settings, the version |
+| `identity` | sha256 of the weights and config, and of the request (prompt ids, limits, sampling, stops; a greedy request's seed is left out) |
+| `output` | sha256 of the token ids, logprobs and top logprobs (float64 bytes) and the finish reason |
+| `digest` | sha256 of the canonical JSON of `schema`, `conditions`, `identity` and `output` |
+| `scope` | the scope column and, per condition, the verdict, row, column and cited files |
+| `timing` | creation time, seconds from submit to finish and the steps it ran in; outside the digest |
+
+The scope rule. The verdicts come from a table in the package (`truestar.serve.receipt_scope`) that
+copies the cells of the scope table of BITS_SCOPE.md: `KEPT` where a cell says identical and links a
+test or result file, `CHANGED` where it says the bits differ, and `NOT_MEASURED`, `DOES_NOT_APPLY` or
+`NO_PROMISE` in the cell's own words. A test fails when a copied quote is no longer in its cell, a
+cited file is missing, a verdict does not match its quote, or the page gains a row the table does not
+place, so the receipt cannot claim more than the page. A request falls in a column of the page when it runs as
+a compiled program in deterministic mode: the CPU column for `cpu`, the NVIDIA column for `cuda` on an
+NVIDIA GPU. The reference and eager executors, `deterministic=False` and an AMD GPU outside the cross
+vendor mode fall in none, and then every verdict is `NOT_MEASURED`. A condition no row names (TP size,
+executor, dtype, deterministic mode) is `NOT_MEASURED` in every column.
+
+What the page measures for serving today, on the CPU and NVIDIA columns: batch rows, decode buckets,
+table width, prefix cache and chunked prefill `KEPT`; the GPU model `CHANGED` on NVIDIA (float32
+attention differs between sm_75 and sm_120) and `DOES_NOT_APPLY` on the CPU; the vendor `DOES_NOT_APPLY`
+(the server does not run the cross vendor mode); the kernel set `NO_PROMISE`.
+
+Two receipts of one request are compared with
+
+```text
+truestar serve --receipt-diff a.json b.json --format agent
+```
+
+where each file is a receipt or a saved response body holding one. It lists every condition whose value
+differs with its verdict and citation, and names the differing conditions that are not `KEPT` as the
+explanation. Codes: TS2762 the output bits are equal (exit 0); TS2764 they differ and a condition
+outside the measured scope explains it (exit 1); TS2763 they differ though every differing condition is
+`KEPT`, or none differs, so a measured row did not hold (exit 1, worth a report); TS2765 the receipts
+are of different weights or requests, TS2760 a file is not a receipt, TS2761 a receipt was edited
+(exit 2). In Python: `truestar.serve.receipt.diff(a, b)`.
 
 ## Checkpoints
 

@@ -4,7 +4,7 @@ W[n, k] at [n // 32, k, n % 32], and kernel/cpu_shared.contract_pnl reads each p
 (_mvp_ir: no transposes in registers). Every column must stay the plain sum: acc = 0.0, then for k in
 order acc + float64(a[k]) * float64(w[n, k]) (an exact product, rounded once by the add), bit for bit,
 on column tails, strided rows, special values, the copy back form (more rows, float64 rows), and in
-compiled programs against TRUESTAR_CPU_TILE=0 and through an export round trip."""
+compiled programs against cpu_backend.TILE off and through an export round trip."""
 
 import numpy as np
 import pytest
@@ -154,7 +154,7 @@ def test_lowering_stores_few_row_linear_weights_in_panels(monkeypatch, rows, pan
                                            (70, 40, (9,), True)])
 def test_compiled_linear_on_panels_same_bits(monkeypatch, N, K, rows, bias, acc):
     """A compiled linear at batch 1 calls contract_pnl (under the float32 contract
-    kernel/cpu_mm32.mm32_pnl, at any batch) and gives the bits of TRUESTAR_CPU_TILE=0, which reads the
+    kernel/cpu_mm32.mm32_pnl, at any batch) and gives the bits of cpu_backend.TILE off, which reads the
     same panels per element, and of the float64 reference rounded within its bar."""
     from truestar import kernel as K_
     from truestar.compiler import compile_program
@@ -166,13 +166,13 @@ def test_compiled_linear_on_panels_same_bits(monkeypatch, N, K, rows, bias, acc)
     prog, m, x = _linear_program(N, K, rows, bias, seed=N + K)
     outs = []
     for tile in ("0", "1"):
-        monkeypatch.setenv("TRUESTAR_CPU_TILE", tile)
+        monkeypatch.setattr("truestar.kernel.cpu_backend.TILE", tile != "0")
         if tile == "1":
             K_.clear_memory_cache()     # load the kernels again: their imports register what they call
             monkeypatch.delitem(reg, name, raising=False)
         cp = compile_program(prog, "cpu", "float32")
         outs.append(cp([x])[0])
-    monkeypatch.delenv("TRUESTAR_CPU_TILE")
+    monkeypatch.setattr("truestar.kernel.cpu_backend.TILE", True)
     assert name in reg
     old, new = outs
     assert torch.equal(old.view(torch.int32), new.view(torch.int32))

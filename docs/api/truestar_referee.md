@@ -26,7 +26,7 @@ gives one answer on every device, so the dispute ends with an exact comparison o
 no tolerance, no calibration, no emulator per GPU generation.
 ```
 
-28 public names, 28 with a docstring.
+32 public names, 32 with a docstring.
 
 | name | kind | first line |
 |---|---|---|
@@ -55,6 +55,10 @@ no tolerance, no calibration, no emulator per GPU generation.
 | [`make_spec`](#make_spec) | function | A checked spec from Python values (version 2 when an op is a matmul, else version 1); Python |
 | [`mlp_spec`](#mlp_spec) | function | A two layer MLP block with exact products (spec version 2): h = x @ w1, a = silu(h), |
 | [`program_id`](#program_id) | function | The program's identity: sha256 over a domain tag and the canonical JSON of the checked spec. |
+| [`SuiteResult`](#suiteresult) | class | The verify of one suite on one device. |
+| [`read_manifest`](#read_manifest) | function | The suite's manifest; LogError (TS2600) when it is missing or not a suite this version reads. |
+| [`record_suite`](#record_suite) | function | Record every case into ``outdir`` (one log per program, then ``suite.json``); returns the manifest. |
+| [`verify_suite`](#verify_suite) | function | Verify every log of a suite on ``device`` and check each verdict (module docstring). |
 | [`VerifyResult`](#verifyresult) | class | The verdict on one logged request. |
 | [`verify_log`](#verify_log) | function | Verify every request of a log (or the ones named), replaying on ``device``. Raises LogError |
 | [`verify_request`](#verify_request) | function | Verify one request line (see the module docstring). |
@@ -486,6 +490,104 @@ Args:
     spec: a program spec; it is checked first (SpecError when it is not valid).
 ```
 
+## SuiteResult
+
+class: `SuiteResult(recorded, verified, rows=<_HAS_DEFAULT_FACTORY_CLASS>, plant_replay=None, seconds=0.0)`
+
+```text
+The verify of one suite on one device.
+
+Args:
+    recorded: the recorder's env (device, device name, vendor, versions).
+    verified: the verifier's env.
+    rows: one dict per request: log, request, want, got (the verify verdict), ok.
+    plant_replay: the op the verifier's replay was changed at, or None.
+    seconds: wall time.
+```
+
+### SuiteResult.ok
+
+property
+
+```text
+Requests whose verdict is the expected one.
+```
+
+### SuiteResult.bad
+
+property
+
+```text
+Requests whose verdict is not the expected one.
+```
+
+### SuiteResult.first_divergent_ops
+
+method: `first_divergent_ops(self)`
+
+```text
+Per log with an unexpected verdict, the first one: the request, its status and the first op
+whose bits differ between the recording and the verifying device (the 06-09 answer).
+```
+
+### SuiteResult.as_dict
+
+method: `as_dict(self)`
+
+```text
+JSON ready.
+```
+
+### SuiteResult.summary
+
+method: `summary(self)`
+
+```text
+One line for people.
+```
+
+## read_manifest
+
+function: `read_manifest(suite_dir)`
+
+```text
+The suite's manifest; LogError (TS2600) when it is missing or not a suite this version reads.
+
+Args:
+    suite_dir: the suite folder.
+```
+
+## record_suite
+
+function: `record_suite(outdir, device='cpu', quick=False, model=None, tf32=False, progress=None)`
+
+```text
+Record every case into ``outdir`` (one log per program, then ``suite.json``); returns the manifest.
+
+Args:
+    outdir: the suite folder, created when missing; it must not hold a suite already.
+    device: where the requests run, "cpu", "cuda[:i]" or "auto".
+    quick: small shapes.
+    model: (``.tstar`` path, ``.npz`` inputs) of a model to add, or None.
+    tf32: let that model's float32 products round to TF32.
+    progress: called with one line per recorded request, or None.
+```
+
+## verify_suite
+
+function: `verify_suite(suite_dir, device='cpu', plant_replay=None, logs=None, progress=None)`
+
+```text
+Verify every log of a suite on ``device`` and check each verdict (module docstring).
+
+Args:
+    suite_dir: the suite folder (``suite.json`` plus the logs).
+    device: where to replay, "cpu", "cuda[:i]" or "auto".
+    plant_replay: plant a one ulp fault in this device's replay at this op, or None.
+    logs: only these logs (by name), default all.
+    progress: called with one line per request, or None.
+```
+
 ## VerifyResult
 
 class: `VerifyResult(request, status, device, op_index=None, op=None, culprit=None, rounds=0, hashes_exchanged=0, replay_seconds=0.0, referee_seconds=0.0, detail='', notes=<_HAS_DEFAULT_FACTORY_CLASS>)`
@@ -527,7 +629,7 @@ One line for people.
 
 ## verify_log
 
-function: `verify_log(path, device='cpu', requests=None)`
+function: `verify_log(path, device='cpu', requests=None, replay_tamper=None)`
 
 ```text
 Verify every request of a log (or the ones named), replaying on ``device``. Raises LogError
@@ -537,11 +639,12 @@ Args:
     path: the request log.
     device: "cpu" or "cuda[:i]".
     requests: request ids to verify, default all.
+    replay_tamper: as ``verify_request``.
 ```
 
 ## verify_request
 
-function: `verify_request(req, programs, device='cpu', base_dir='.', cache=None)`
+function: `verify_request(req, programs, device='cpu', base_dir='.', cache=None, replay_tamper=None)`
 
 ```text
 Verify one request line (see the module docstring).
@@ -552,4 +655,6 @@ Args:
     device: where the replay runs, "cpu" or "cuda[:i]".
     base_dir: the log's folder (tensor files are relative to it).
     cache: program id -> built program, shared across calls so each program compiles once.
+    replay_tamper: a planted fault of the verifying device, as ``core.trace``'s tamper (op index,
+        output) to output, or None; for drills that show a faulty verifier is named.
 ```

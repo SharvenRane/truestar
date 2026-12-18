@@ -19,6 +19,7 @@ in order into a file and it runs.
 | [Serve a model](serve.md) | the engine generating text in process, the same answer alone and in a batch, the HTTP server | under a minute |
 | [Distributed training](distributed.md) | two processes training data parallel over gloo, bitwise equal to one process | under a minute |
 | [Export and deploy](export.md) | a verified `.tstar` artifact, run in a fresh runner with no model class | under a minute |
+| [Any shape, any branch](any_shape.md) | one handle that compiles new size ranges, new shapes and untraced Python branches on first use, each bit for bit its static compile | under a minute |
 
 Before these: [FIRST_TEN_MINUTES.md](../FIRST_TEN_MINUTES.md) (install, check, same bits, a bad build traced to its layer). Coming
 from PyTorch: [PORTING.md](../PORTING.md) maps each PyTorch idiom to its Truestar form. Every public

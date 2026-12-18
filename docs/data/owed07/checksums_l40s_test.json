@@ -1,0 +1,14 @@
+{
+ "device": "NVIDIA L40S",
+ "checksums": {
+  "off": 0.00032187250002380097,
+  "all": 0.0033641429999420325,
+  "overhead": 9.451787585746747,
+  "coverage": {
+   "layer_norm": 1,
+   "gemm+bias": 1,
+   "contraction, not covered": 1,
+   "softmax": 1
+  }
+ }
+}

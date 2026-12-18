@@ -1047,9 +1047,18 @@ class TstarRuntime(Runtime):
         return Residency(self.requested, True, "single executor, no partitioning", artifact.node_count())
 
     def _versions(self):
+        import torch
+
         from .. import __version__
 
-        return {"truestar": __version__}
+        # the compiled executor runs on torch (and Triton for cuda), so their versions are part of
+        # the runtime; the host processor names the chip a cpu run computed on
+        v = {"truestar": __version__, "torch": torch.__version__,
+             "cpu": platform.processor() or platform.machine()}
+        if self.target == "cuda":
+            v["torch.cuda"] = torch.version.cuda
+            v["triton"] = _dist("triton") or _dist("triton-windows")
+        return v
 
 
 def make(name: str, options: Optional[Dict[str, Any]] = None) -> Runtime:

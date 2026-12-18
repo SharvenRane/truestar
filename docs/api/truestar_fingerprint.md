@@ -6,7 +6,7 @@ Index: [API reference](index.md). Bit level hashes of compiled and eager results
 ```text
 Cross chip fingerprint: bit level hashes of compiled and eager results on this GPU.
 
-    truestar fingerprint --json fp.json            run every case here (docs/CROSS_CHIP.md)
+    truestar fingerprint --json-out fp.json        run every case here (docs/CROSS_CHIP.md)
     truestar fingerprint compare a.json b.json     which settings differ, which rows are bitwise equal
 
 Python:
@@ -127,7 +127,7 @@ function: `load(path)`
 Read a fingerprint JSON file; a file of the first cross chip script is converted to the current schema.
 
 Args:
-    path: the JSON file written by ``truestar fingerprint --json``.
+    path: the JSON file written by ``truestar fingerprint --json-out``.
 
 Returns:
     The fingerprint document as a dict.

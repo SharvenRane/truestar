@@ -59,6 +59,13 @@ def _t(c, base: str, data: torch.Tensor, dtype: torch.dtype) -> Value:
     return v
 
 
+def _float32_in_float64(c, x: Value) -> bool:
+    """x is declared float32 in a program imported in float64 (a float64 input): the model's own
+    ``.float()``, which the reference keeps exact (ir.reference.exact_float32_casts) and the float64
+    PyTorch copy computes in float64."""
+    return x.type.dtype == torch.float32 and any(v.type.dtype == torch.float64 for v in getattr(c, "inputs", ()))
+
+
 def _f(c, value: float, like: Value) -> Value:
     """A float scalar with the dtype of ``like`` (a 0 dim operand never widens)."""
     return c.const(float(value), like)
@@ -571,14 +578,26 @@ def _interp(c, x: Value, out_sizes: Sequence[int], factors, mode: str, align: bo
         else:
             build = _cubic_matrix if mode == "cubic" else _linear_matrix
             mat = build(ins[i], out_sizes[i], factors[i], align)
+        tab = mat.transpose(0, 1).contiguous()
+        # a float32 value of a float64 import whose table float32 would round is contracted with the
+        # float64 table between casts (C-RADIOv2's 128 to 4 align_corners resize was 3.5e-8 off with the
+        # weights rounded to float32): both casts are exact in the reference, as the model's .float() is
+        # (exact_float32_casts), and a float32 compile of the float64 import computes every value in
+        # float32, so it reads the table rounded as before. Every other table is stored as before.
+        wide = _float32_in_float64(c, x) and not torch.equal(tab.to(torch.float32).to(torch.float64), tab)
+        tdt = torch.float64 if wide else x.type.dtype
         if dim == r - 1:
-            y = _op(c, "matmul", y, _t(c, "interp_cols", mat.transpose(0, 1).contiguous(), x.type.dtype))
+            yt = _op(c, "cast", y, dtype=torch.float64) if wide else y
+            y = _op(c, "matmul", yt, _t(c, "interp_cols", tab, tdt))
         else:   # move the axis last, contract, move it back
             perm = list(range(r))
             perm[dim], perm[-1] = perm[-1], perm[dim]
             yt = _op(c, "permute", y, dims=perm)
-            yt = _op(c, "matmul", yt, _t(c, "interp_rows", mat.transpose(0, 1).contiguous(), x.type.dtype))
+            yt = _op(c, "cast", yt, dtype=torch.float64) if wide else yt
+            yt = _op(c, "matmul", yt, _t(c, "interp_rows", tab, tdt))
             y = _op(c, "permute", yt, dims=perm)
+        if wide:
+            y = _op(c, "cast", y, dtype=x.type.dtype)
     return y
 
 

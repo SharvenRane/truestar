@@ -4,7 +4,7 @@ the norm's row program (Lowering._row_head_readers), a row sum of a kernel's own
 in that kernel (Lowering._row_sums_in), an RMSNorm's mean of squares computed in the kernel of
 its 16 bit output (Lowering._row_groups, rowcasts), the 16 bit copies of params of one shape
 in one kernel (castbundles), an elementwise reader of a product in its epilogue (epireaders), an RMSNorm backward's row
-sum in the kernel that reads it (rowloads): fewer launches, the same bits."""
+sum in the kernel that reads it (rowloads, 16 bit loads only): fewer launches, the same bits."""
 
 import copy
 import os
@@ -113,7 +113,7 @@ def test_layer_norm_centering_joins_the_norm_row_program_same_bits(dtype, opt, m
     g = torch.Generator().manual_seed(1)
     data = [(torch.randn(4, 16, 64, generator=g), torch.randn(4, 16, 64, generator=g)) for _ in range(3)]
     res = {}
-    monkeypatch.setenv("TRUESTAR_ROW_JOINS", "1")    # on whatever GPU runs the test (sm_86 only by default)
+    monkeypatch.setattr("truestar.compiler.lower.ROW_JOINS", "on")    # on whatever GPU runs the test (sm_86 only by default)
     for skip in ("rowchain", ""):
         monkeypatch.setenv("TRUESTAR_FUSE_SKIP", skip)
         o = T.SGD(1e-3, momentum=0.9) if opt == "sgd" else T.AdamW(1e-3, weight_decay=0.01)
@@ -146,7 +146,7 @@ def test_norm_backward_input_gradient_and_its_copy_join_the_row_sum_kernel_same_
     g = torch.Generator().manual_seed(1)
     data = [(torch.randn(4, 16, 64, generator=g), torch.randn(4, 16, 64, generator=g)) for _ in range(3)]
     res = {}
-    monkeypatch.setenv("TRUESTAR_ROW_JOINS", "1")    # on whatever GPU runs the test (sm_86 only by default)
+    monkeypatch.setattr("truestar.compiler.lower.ROW_JOINS", "on")    # on whatever GPU runs the test (sm_86 only by default)
     for skip in ("rowtail", ""):
         monkeypatch.setenv("TRUESTAR_FUSE_SKIP", skip)
         o = T.SGD(1e-3, momentum=0.9) if opt == "sgd" else T.AdamW(1e-3, weight_decay=0.01)
@@ -243,8 +243,8 @@ def test_rms_norm_mean_joins_the_kernel_of_its_16_bit_output_same_bits(dtype, mo
     g = torch.Generator().manual_seed(1)
     data = [(torch.randn(4, 64, 256, generator=g), torch.randn(4, 64, 256, generator=g)) for _ in range(3)]
     res = {}
-    # rowloads joins the same pair by another rule (16 bit loads the row value's kernel shares), so
-    # rowcasts is measured with rowloads left out on both sides
+    # rowcasts is measured with rowloads left out on both sides (rowloads leaves a norm that
+    # stores 16 bits alone since 2026-12-16, so this pair is rowcasts' only)
     for skip in ("rowcasts,rowloads", "rowloads"):
         monkeypatch.setenv("TRUESTAR_FUSE_SKIP", skip)
         prog = ir.import_module(copy.deepcopy(model), (torch.randn(2, 64, 256),),
@@ -256,6 +256,38 @@ def test_rms_norm_mean_joins_the_kernel_of_its_16_bit_output_same_bits(dtype, mo
         res[skip] = (cs.cp.num_kernels, losses, {n: t.clone() for n, t in cs.carried_state().items()})
     (k0, l0, s0), (k1, l1, s1) = res["rowcasts,rowloads"], res["rowloads"]
     assert k1 == k0 - 1, (k0, k1)
+    assert l0 == l1
+    assert s0.keys() == s1.keys()
+    for n in s0:
+        a, b = s0[n], s1[n]
+        assert a.dtype == b.dtype and torch.equal(a.view(torch.uint8) if a.dim() else a,
+                                                  b.view(torch.uint8) if b.dim() else b), n
+
+
+@gpu
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
+def test_rowloads_leaves_a_norm_that_stores_16_bits_8_wide_alone(dtype, monkeypatch):
+    """Fails before: with rowcasts left out, rowloads joined the RMSNorm forward's mean of squares to
+    the kernel that writes the norm's 16 bit output 8 wide (one kernel fewer); that block sums the
+    row 8 elements per thread where the mean's own kernel, reading float32 rows, sums 4 per thread
+    (on an A10G the losses of _RMSStack's 3 SGD steps below differed in the last bits). After: rowloads takes 16 bit
+    loads only, so the pair stays two kernels and the bits are those of rowloads left out."""
+    torch.manual_seed(0)
+    model = _RMSNet()
+    g = torch.Generator().manual_seed(1)
+    data = [(torch.randn(4, 64, 256, generator=g), torch.randn(4, 64, 256, generator=g)) for _ in range(3)]
+    res = {}
+    for skip in ("rowcasts,rowloads", "rowcasts"):
+        monkeypatch.setenv("TRUESTAR_FUSE_SKIP", skip)
+        prog = ir.import_module(copy.deepcopy(model), (torch.randn(2, 64, 256),),
+                                dynamic_shapes=({0: Dim("B", max=64)},))
+        step = T.build_train_step(prog, T.MSE(), T.SGD(1e-3, momentum=0.9), params=model,
+                                  amp=T.AutocastPolicy(dtype))
+        cs = CompiledTrainStep(step, "cuda", verify="all")
+        losses = [cs(x.cuda(), y.cuda(), lr=1e-3)[0].item() for x, y in data]
+        res[skip] = (cs.cp.num_kernels, losses, {n: t.clone() for n, t in cs.carried_state().items()})
+    (k0, l0, s0), (k1, l1, s1) = res["rowcasts,rowloads"], res["rowcasts"]
+    assert k1 == k0, (k0, k1)
     assert l0 == l1
     assert s0.keys() == s1.keys()
     for n in s0:
@@ -368,12 +400,18 @@ class _RMSStack(nn.Module):
 
 @gpu
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
-def test_rms_norm_backward_row_sum_joins_the_kernel_that_reads_it_same_bits(dtype, monkeypatch):
-    """Fails before: TRUESTAR_FUSE_SKIP=rowloads changes nothing. After: an RMSNorm backward's row
-    sum over its 16 bit incoming gradient is computed in the kernel that reads it (both load that
-    gradient, so the block keeps the layout of the row sum's own kernel), fewer kernels, and 3 SGD
-    steps (every kernel checked against float64 on every call) give the same losses and carried
-    values bit for bit."""
+def test_rms_norm_stack_takes_the_same_bits_with_rowloads_on_or_off(dtype, monkeypatch):
+    """TEST CHANGE 2026-12-16 (was test_rms_norm_backward_row_sum_joins_the_kernel_that_reads_it_same_bits,
+    which asserted fewer kernels with rowloads on). Measured on an A10G and an L40S at fafeb5a4d,
+    each variant in its own process: the two kernels rowloads removed were the two RMSNorm FORWARD
+    pairs (mean of squares joined to the kernel that writes the 16 bit output 8 wide), not a
+    backward row sum, and the losses differed (step 2: 0x1.55db400000000p+0 against
+    0x1.55db4c0000000p+0, bfloat16, on both GPUs). It passed inside some full suite runs (state
+    other tests left in the worker process; not traced further). Now rowloads takes 16 bit loads only
+    (test_rowloads_leaves_a_norm_that_stores_16_bits_8_wide_alone): no rowloads join forms in this
+    step, the kernel count is the same, and 3 SGD steps (every kernel checked against float64 on
+    every call) give the same losses and carried values bit for bit. Fails before: the losses
+    differ (A10G under pytest), or they match there and the kernel count drops (L40S under pytest)."""
     torch.manual_seed(0)
     model = _RMSStack()
     g = torch.Generator().manual_seed(1)
@@ -390,8 +428,8 @@ def test_rms_norm_backward_row_sum_joins_the_kernel_that_reads_it_same_bits(dtyp
         losses = [cs(x.cuda(), y.cuda(), lr=1e-3)[0].item() for x, y in data]
         res[skip] = (cs.cp.num_kernels, losses, {n: t.clone() for n, t in cs.carried_state().items()})
     (k0, l0, s0), (k1, l1, s1) = res["rowcasts,rowloads"], res["rowcasts"]
-    assert k1 < k0, (k0, k1)
     assert l0 == l1
+    assert k1 == k0, (k0, k1)
     assert s0.keys() == s1.keys()
     for n in s0:
         a, b = s0[n], s1[n]

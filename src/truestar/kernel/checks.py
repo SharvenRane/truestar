@@ -118,8 +118,8 @@ def may_be_inf(e: Expr, tainted: Dict[str, FrozenSet[str]], memo: Optional[dict]
             r = frozenset((POS,)) if POS in x else _NONE
         elif e.op == "abs":
             r = frozenset((POS,)) if x else _NONE
-        elif e.op in ("sigmoid", "tanh", "erf", "not", "cos", "sin", "rsqrt"):
-            r = _NONE
+        elif e.op in ("sigmoid", "tanh", "erf", "not", "cos", "sin", "rsqrt", "rnd_float8_e4m3fn"):
+            r = _NONE                         # (float8 E4M3 FN has no infinity: an inf or large x gives NaN)
         elif e.op in ("rnd_bfloat16", "rnd_float16"):
             r = x | frozenset((POS, NEG))     # a finite value past the 16 bit range rounds to inf
         else:

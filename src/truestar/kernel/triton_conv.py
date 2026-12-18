@@ -311,7 +311,7 @@ def _helpers():
 
 
 def _dot_dtype(*exprs) -> str:
-    dts = {n.buffer.dtype for e in exprs for n in ir.walk(e) if isinstance(n, Load)}
+    dts = {n.buffer.dtype for e in exprs for n in ir.walk(e) if isinstance(n, Load) and n.buffer.dtype in ir.DTYPES}
     if len(dts) == 1 and next(iter(dts)) in ("float16", "bfloat16"):
         return next(iter(dts))
     return "float32"

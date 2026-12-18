@@ -94,8 +94,10 @@ of a pass or a fail are in [OWED_GPU.md](../OWED_GPU.md).
   block of 1024 entries: 8 + 8 / 1024, about 8.008 bytes per entry against 4.
 * **A bridge between vendors.** NCCL and RCCL do not join one communicator, so a byte path between
   vendors needs a bridge such as gloo over TCP or host staging. Its cost is not measured.
-* **No throughput is measured.** int64 all reduce throughput on NCCL and RCCL, and the bytes mode
-  against the native mode, are owed measurements (OWED_GPU.md); no number is claimed.
+* **Throughput, NCCL on T4 only.** On 4x T4 (dev record, 2026-12-16, world 2, 2**24 entries, median
+  of 3 runs) an int64 all reduce took 0.0341 s against 0.0168 s for float32 (2.03x), and the int64
+  bytes mode 0.533 s (about 31x float32). RCCL and the mixed vendor bridge are still owed
+  (OWED_GPU.md, "Ran on the wave 07 record boxes").
 * **The gate covers what it sends.** A pass covers the check's payloads at its lengths on that
   transport, library version and topology; a transport that changed bytes in another case would not
   be caught by it.

@@ -15,6 +15,7 @@ import contextlib
 import json
 import os
 import sys
+from ..outflags import add_json_out as _add_json_out
 
 EXIT_OK, EXIT_FINDING, EXIT_USAGE = 0, 1, 2
 
@@ -30,7 +31,7 @@ def add_parser(sub) -> None:
                                           "verifier, checked bit for bit by an independent evaluator")
     r.add_argument("model", help="python file defining get_model() and get_inputs()")
     r.add_argument("-o", "--out", required=True, help="rounding model JSON to write")
-    r.add_argument("--json", dest="json_path", help="also write the agent JSON here")
+    _add_json_out(r, help="also write the agent JSON here")
     r.add_argument("--format", choices=("text", "agent"), default="text",
                    help="agent: one JSON document on stdout (docs/AGENT_INTERFACE.md); text: plain lines")
 

@@ -20,6 +20,17 @@ from test_multirank import _spawn, needs_gloo  # noqa: E402
 SLOW_S, TIMEOUT_S, WORLD = 14.0, 6.0, 3
 
 
+def _owed_device(rank):
+    """The rank's device: the CPU over gloo by default; TRUESTAR_OWED_DEVICE=cuda puts rank r on
+    cuda:r over NCCL (the GPU leg of OWED_GPU.md, roadmap 04-48)."""
+    return f"cuda:{rank}" if os.environ.get("TRUESTAR_OWED_DEVICE") == "cuda" else "cpu"
+
+
+needs_gpus = pytest.mark.skipif(
+    os.environ.get("TRUESTAR_OWED_DEVICE") == "cuda" and torch.cuda.device_count() < WORLD,
+    reason=f"TRUESTAR_OWED_DEVICE=cuda needs {WORLD} GPUs")
+
+
 def _rank(rank, world, d, mode):
     import test_pipeline_step as P
     from truestar.fitting import FitError
@@ -29,8 +40,8 @@ def _rank(rank, world, d, mode):
 
     P._SRC_DIR = os.path.join(d, f"src{rank}")
     os.makedirs(P._SRC_DIR, exist_ok=True)
-    info = join(rank, world, file_init_method(os.path.join(d, "init")), device="cpu", timeout=TIMEOUT_S)
-    comm = DeviceComm(rank, world, "cpu", info.backend, make_pipeline_groups(world))
+    info = join(rank, world, file_init_method(os.path.join(d, "init")), device=_owed_device(rank), timeout=TIMEOUT_S)
+    comm = DeviceComm(rank, world, _owed_device(rank), info.backend, make_pipeline_groups(world))
     truestar, optim, whole, stages, init = P._model(world)
     step = truestar.pipeline_step(whole, stages, optim.AdamW(lr=1e-2), comm, micro_batches=2, clip=0.05)
     ts = step.init(init)
@@ -80,6 +91,7 @@ def _results(d):
 
 
 @needs_gloo
+@needs_gpus
 @pytest.mark.timeout(400)
 @pytest.mark.parametrize("mode", ["forward", "backward", "new_shape"])
 def test_a_slow_first_call_inside_the_schedule_does_not_trip_the_job_timeout(tmp_path, mode):
@@ -97,6 +109,7 @@ def test_a_slow_first_call_inside_the_schedule_does_not_trip_the_job_timeout(tmp
 
 
 @needs_gloo
+@needs_gpus
 @pytest.mark.timeout(400)
 def test_a_stage_whose_first_call_refuses_stops_its_neighbours_with_its_code(tmp_path):
     """Fail before: the middle stage raised and the other two waited for its tensors until the job

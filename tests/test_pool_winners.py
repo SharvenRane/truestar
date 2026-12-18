@@ -1,5 +1,5 @@
 """max_pool2d_grad as two kernels (2026-11-30): each window's winner once, then each cell gathers the
-cotangent of the windows it won. Same bits as the one kernel form (TRUESTAR_POOL_WINNERS=0), on ties,
+cotangent of the windows it won. Same bits as the one kernel form (conv_rules.POOL_WINNERS off), on ties,
 NaN windows and padded windows, and the cell kernel no longer recomputes window maxima."""
 
 import os
@@ -50,14 +50,14 @@ def _data(attrs, seed):
 @pytest.mark.parametrize("device", DEVICES)
 @pytest.mark.parametrize("attrs", POOLS)
 def test_winner_kernel_keeps_the_bits_of_the_one_kernel_form(attrs, device, monkeypatch):
-    """Fails before: one kernel (the winners kernel does not exist, TRUESTAR_POOL_WINNERS is not
+    """Fails before: one kernel (the winners kernel does not exist, conv_rules.POOL_WINNERS is not
     read). After: one kernel more (the winners), the same output bits."""
     x, u = _data(attrs, 0)
     prog = _program(attrs, x.shape[2], x.shape[3], u.shape[2], u.shape[3])
     xs = [x.to(device), u.to(device)]
-    monkeypatch.setenv("TRUESTAR_POOL_WINNERS", "0")
+    monkeypatch.setattr("truestar.compiler.conv_rules.POOL_WINNERS", False)
     one = compile_program(prog, device, "float32")
-    monkeypatch.setenv("TRUESTAR_POOL_WINNERS", "1")
+    monkeypatch.setattr("truestar.compiler.conv_rules.POOL_WINNERS", True)
     two = compile_program(prog, device, "float32")
     assert two.num_kernels == one.num_kernels + 1
     a, b = one(xs)[0], two(xs)[0]

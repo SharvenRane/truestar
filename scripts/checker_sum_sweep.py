@@ -50,6 +50,13 @@ GPU's own and the float32 accumulators of part 2 and the matrix unit models (``_
 planted error below the largest correct error at every element is passed by every bar that passes
 those correct outputs. It also measures a candidate bar for outputs that are their sum (the
 probabilistic sum bound plus half an ulp of the store) on both the correct and the planted outputs.
+
+``--parts gpureplay`` (A3d, DUET-146) runs ``gpuwhy`` with TRUESTAR_LUMEN=1. On a row whose launch ran
+on Lumen with an exact spec (no native approximation), the kernel's order is proven, so the declared
+tree evaluated on the operands (``LumenKernel.spec``) is the expected output: the replay compare
+passes an output only when its stored bits equal that, so a correct output is never refused there
+and a planted error of one ulp or more always is. The summary counts how many of the check's false
+passes fall on such rows.
 """
 
 from __future__ import annotations
@@ -467,7 +474,20 @@ def why_pass(k, inputs, out, sizes):
                 return "magnitude", row
     return "refused", row
 
-def gpu(res, seeds, why=False):
+def _replay_verdict(out, want, out_dt):
+    """"pass" when out, stored in out_dt, has the bits of the replayed declared tree, else "mismatch".
+    NaN equals NaN; a zero's sign counts."""
+    a = rnd_to(np.asarray(out, dtype=np.float64), out_dt).reshape(-1)
+    b = rnd_to(np.asarray(want, dtype=np.float64), out_dt).reshape(-1)
+    if a.shape != b.shape:
+        return "mismatch"
+    na, nb = np.isnan(a), np.isnan(b)
+    same = np.array_equal(na, nb) and np.array_equal(a[~na], b[~nb]) \
+        and np.array_equal(np.signbit(a[~na]), np.signbit(b[~nb]))
+    return "pass" if same else "mismatch"
+
+
+def gpu(res, seeds, why=False, replay=False):
     """Part 4: the real accumulators of a CUDA GPU (``--parts gpu``). Each audit kernel and the 8 x 8
     matmul are compiled by Truestar for CUDA (Triton; the first call check runs on every call here)
     and cuBLAS (torch.matmul, 16 bit out) runs the matmul. Their outputs are correct outputs:
@@ -479,6 +499,8 @@ def gpu(res, seeds, why=False):
     import os
     import torch
     os.environ["TRUESTAR_VERIFY"] = "all"
+    if replay:
+        os.environ["TRUESTAR_LUMEN"] = "1"      # route covered kernels to Lumen; see _replay_verdict
     tdt = {"float16": torch.float16, "bfloat16": torch.bfloat16, "float32": torch.float32}
 
     def cublas(a, b, strict):
@@ -496,7 +518,8 @@ def gpu(res, seeds, why=False):
     def cuda(a, dt):
         return torch.as_tensor(np.asarray(a, dtype=np.float64)).to(tdt[dt]).cuda()
 
-    def one(kind_name, k, inputs, sizes, run, out_dt, exact=None, terms=None, alt=None):
+    def one(kind_name, k, inputs, sizes, run, out_dt, exact=None, terms=None, alt=None, ck=None):
+        n0 = getattr(ck, "lumen_launches", None)
         try:
             got = run()
             got = got[0] if isinstance(got, (tuple, list)) else got
@@ -514,7 +537,24 @@ def gpu(res, seeds, why=False):
         out = got.double().cpu().numpy()
         with np.errstate(all="ignore"):
             row_v = check(k, inputs, out, sizes)
+        want = None
+        if replay and n0 is not None and ck.lumen_launches > n0:
+            # Lumen ran this launch: its order is proven (translation validator, fused multiply add
+            # audit), so the declared tree on these operands is the expected output, bit for bit
+            sp, sp_exact = ck._lk.spec({b.name: np.asarray(inputs[b.name], dtype=np.float32) for b in k.inputs})
+            want = sp[k.outputs[0].name] if sp_exact else None
+            row["lumen"] = "exact" if sp_exact else "inexact"
+        elif replay:
+            row["lumen"] = "no"
         exact_row = dict(row, wrong="exact", verdict=row_v)
+        if want is not None:
+            exact_row["replay"] = _replay_verdict(out, want, out_dt)
+            if exact_row["replay"] != "pass":     # name the first elements that differ, sign of zero shown
+                a = rnd_to(out, out_dt).reshape(-1)
+                b = rnd_to(np.asarray(want, dtype=np.float64), out_dt).reshape(-1)
+                d = [i for i in range(a.size) if not (a[i] == b[i] and np.signbit(a[i]) == np.signbit(b[i]))
+                     and not (np.isnan(a[i]) and np.isnan(b[i]))]
+                exact_row["replay_diff"] = [(repr(float(a[i])), repr(float(b[i]))) for i in d[:4]]
         res.append(exact_row)
         spread = None
         if why and alt is not None:
@@ -535,6 +575,8 @@ def gpu(res, seeds, why=False):
                 v = check(k, inputs, bad, sizes)
             r = dict(row, wrong=name, verdict=v, plain_over=plain_error_over(k, inputs, bad, sizes),
                      plain_over_old=plain_error_over(k, inputs, bad, sizes, stored=False))
+            if want is not None:
+                r["replay"] = _replay_verdict(bad, want, out_dt)
             if why and (r["plain_over"] or r["plain_over_old"]) and v == "pass":
                 with np.errstate(all="ignore"):
                     r["via"], ratios = why_pass(k, inputs, bad, sizes)
@@ -562,7 +604,7 @@ def gpu(res, seeds, why=False):
                         tm = a * y[:, None] if op == "sum*x0" else a      # the terms of the kernel's sum
                         one({"src": "truestar", "dtype": dt, "K": K, "data": kind, "seed": seed, "op": op},
                             k, inputs, sizes, lambda ck=ck, k=k: ck(*args_of(k, inputs, dt)), dt,
-                            alt={"op": op, "terms": tm, "x": a, "y": y})
+                            alt={"op": op, "terms": tm, "x": a, "y": y}, ck=ck)
                     # the same sums stored in float32: the GPU accumulator itself against the grid bound
                     k32 = build("sum", dt, "float32")
                     if "sum32" not in compiled:
@@ -570,7 +612,7 @@ def gpu(res, seeds, why=False):
                     ex = np.array([math.fsum(r) for r in a])
                     one({"src": "truestar", "dtype": dt, "K": K, "data": kind, "seed": seed, "op": "sum->f32"},
                         k32, inputs, sizes, lambda: compiled["sum32"](*args_of(k32, inputs, dt)), "float32", ex, a,
-                        alt={"op": "sum->f32", "terms": a, "x": a, "y": y})
+                        alt={"op": "sum->f32", "terms": a, "x": a, "y": y}, ck=compiled["sum32"])
                     # 8 x 8 matmul, Truestar's Triton dot and cuBLAS
                     b = r16(np.abs(data("random", 8, K, seed + 50)) if kind in ("cancel", "nearcancel")
                             else data("random", 8, K, seed + 50))
@@ -588,7 +630,7 @@ def gpu(res, seeds, why=False):
                              "out": out_dt}, km, {"a": a, "b": bt}, {"M": 8, "K": K, "N": 8},
                             lambda key=key, km=km: compiled[key](*args_of(km, {"a": a, "b": bt}, dt)), out_dt,
                             ex3 if out_dt == "float32" else None, t3.reshape(64, K) if out_dt == "float32" else None,
-                            alt={"op": "matmul", "terms": t3, "a": a, "b": bt, "dtype": dt})
+                            alt={"op": "matmul", "terms": t3, "a": a, "b": bt, "dtype": dt}, ck=compiled[key])
                     km = matmul_kernel(dt, dt)
                     for strict in (False, True):    # cuBLAS with and without its reduced precision split K
                         name = "cublas_strict" if strict else "cublas"
@@ -691,6 +733,22 @@ def summary(res):
                 for r in sorted(refused, key=lambda r: -max(r["sb_out"], r["sb_alt"]))[:12]:
                     lines.append("    correct over the candidate: " + " ".join(
                         f"{k}={r[k]}" for k in ("src", "dtype", "K", "data", "seed", "op", "out", "sb_out", "sb_alt") if k in r))
+        if any("lumen" in r for r in gp4):
+            from collections import Counter
+            tsx = [r for r in ex4 if r["src"] == "truestar"]
+            lines.append("  replay (TRUESTAR_LUMEN=1): Truestar correct outputs by route: "
+                         + ", ".join(f"{k} {v}" for k, v in Counter(r.get("lumen", "?") for r in tsx).most_common()))
+            rx = [r for r in tsx if "replay" in r]
+            lines.append(f"  replay on Lumen rows (declared tree on the operands, exact): correct outputs refused "
+                         f"{sum(r['replay'] != 'pass' for r in rx)} of {len(rx)}")
+            fpt = [r for r in fp4 if r["src"] == "truestar"]
+            cov = [r for r in fpt if "replay" in r]
+            lines.append(f"  Truestar false passes of the check: {len(fpt)}; on Lumen exact rows {len(cov)}, of those "
+                         f"the replay refuses {sum(r['replay'] != 'pass' for r in cov)}; by op on Lumen rows "
+                         + ", ".join(f"{k} {v}" for k, v in Counter(r["op"] for r in cov).most_common()))
+            wrt = [r for r in wr4 if "replay" in r]
+            lines.append(f"  every wrong output over the plain tolerance on Lumen exact rows: replay passes "
+                         f"{sum(r['replay'] == 'pass' for r in wrt)} of {len(wrt)}")
         sp = sum(strict.get((r["dtype"], r["K"], r["data"], r["seed"], r.get("out"))) == "pass" for r in rpr)
         lines.append(f"gpu cuBLAS with reduced precision reduction (torch's default): {len(rpr)} refused; "
                      f"the same product with the flag off passes for {sp} of them")
@@ -722,6 +780,8 @@ def main(argv=None):
         gpu(res, seeds)
     if "gpuwhy" in parts:          # part 4 again, naming the part of the check that passed each false pass
         gpu(res, seeds, why=True)
+    if "gpureplay" in parts:       # part 4 with TRUESTAR_LUMEN=1 and the replay compare on Lumen rows
+        gpu(res, seeds, why=True, replay=True)
     if "gridprobe" in parts:
         gridprobe(res, seeds)
     print(summary(res))

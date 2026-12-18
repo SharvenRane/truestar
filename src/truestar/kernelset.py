@@ -38,9 +38,10 @@ import hashlib
 import json
 import os
 import sys
+import time
 from typing import Any, Dict, List, Mapping, Optional, Tuple
 
-from .switches import SWITCHES
+from .switches import RENAMED, SWITCHES, harness
 
 SCHEMA = "truestar.kernelset/1"
 _DOMAIN = b"truestar.kernelset/1\x00"
@@ -49,10 +50,10 @@ _EFFECTIVE_DOMAIN = b"truestar.kernelset/1 effective\x00"
 #: Paths under ``truestar/`` (a directory ends with ``/``) that cannot change what a program computes:
 #: they report, sign, explain, package or drive other code. Everything else is bit deciding.
 NOT_BITS: Tuple[str, ...] = (
-    "__main__.py", "_commands.py", "_suggest.py", "agent.py", "bits.py", "bugreport.py", "cli.py",
+    "__main__.py", "_commands.py", "_suggest.py", "agent.py", "agentlog.py", "bits.py", "bugreport.py", "cli.py",
     "code_fixes.py", "codes.py", "dayone.py", "edge_cli.py", "evalcert.py", "firstdiff.py",
     "kernelset.py", "manifest.py", "mcp_server.py", "migrate.py", "progress.py", "pytest_plugin.py",
-    "report.py", "stackrepro.py", "switches.py", "track.py",
+    "report.py", "serve/receipt.py", "serve/receipt_scope.py", "stackrepro.py", "switches.py", "track.py",
     "attest/", "changepack/", "decisions/", "diag/", "gpuaudit/", "recdiff/", "referee/",
 )
 
@@ -152,24 +153,57 @@ def is_bit_path(rel: str) -> bool:
     return True
 
 
-_FILE_CACHE: Dict[Tuple[str, int, int], str] = {}
+_FILE_CACHE: Dict[Tuple, str] = {}
+
+#: How old a file's last change must be before its stat may stand for its content. A filesystem
+#: stamps mtime and ctime at its own granularity (FAT 2 s; ext4 at the kernel tick: on E2B two same
+#: size writes in a row kept the same st_mtime_ns 194 times of 200), so a rewrite inside that window
+#: can leave every stat field as it was. A file changed less than this before it was read is hashed
+#: again on every call (git's "racy" rule).
+SETTLE_NS = 2_000_000_000
+
+
+def stat_key(st: os.stat_result) -> Tuple[int, int, int, int, int]:
+    """The stat fields a cached digest is keyed on: size, mtime, ctime, inode, device (in ns where
+    the field has them). ctime catches a rewrite whose mtime was set back (utime moves ctime).
+
+    Args:
+        st: the os.stat result of the file.
+    """
+    return (st.st_size, st.st_mtime_ns, st.st_ctime_ns, st.st_ino, st.st_dev)
+
+
+def stat_settled(st: os.stat_result, read_at_ns: int) -> bool:
+    """True when the file's last change (mtime and ctime) is more than SETTLE_NS before
+    ``read_at_ns`` (a time.time_ns() taken before the file was read): any later write then gives
+    another stat, so the stat may stand for the content read.
+
+    Args:
+        st: the os.stat result of the file.
+        read_at_ns: time.time_ns() taken before the file was read.
+    """
+    return max(st.st_mtime_ns, st.st_ctime_ns) < read_at_ns - SETTLE_NS
 
 
 def _file_digest(path: str, rel: str) -> str:
+    t0 = time.time_ns()
     st = os.stat(path)
-    key = (path, st.st_size, st.st_mtime_ns)
+    key = (path,) + stat_key(st)
     got = _FILE_CACHE.get(key)
-    if got is None:
-        with open(path, "rb") as f:
-            data = f.read()
-        if rel.endswith(".py"):
-            got = "ast:" + source_digest(data.decode("utf-8"), path)
-        else:
-            if b"\0" not in data:
-                # a text data file: CRLF and LF give one digest, so a Windows checkout (git autocrlf) and the
-                # wheel name the same kernel set; a file with a NUL byte is binary and is hashed as it is
-                data = data.replace(b"\r\n", b"\n")
-            got = "raw:" + hashlib.sha256(data).hexdigest()
+    if got is not None:
+        return got
+    with open(path, "rb") as f:
+        data = f.read()
+    if rel.endswith(".py"):
+        got = "ast:" + source_digest(data.decode("utf-8"), path)
+    else:
+        if b"\0" not in data:
+            # a text data file: CRLF and LF give one digest, so a Windows checkout (git autocrlf) and the
+            # wheel name the same kernel set; a file with a NUL byte is binary and is hashed as it is
+            data = data.replace(b"\r\n", b"\n")
+        got = "raw:" + hashlib.sha256(data).hexdigest()
+    # cache only a settled stat that did not move while the file was read; a fresh file is read again
+    if stat_settled(st, t0) and stat_key(os.stat(path)) == key[1:]:
         _FILE_CACHE[key] = got
     return got
 
@@ -230,15 +264,18 @@ def bit_settings(environ: Optional[Mapping[str, str]] = None) -> Dict[str, Any]:
     Returns:
         ``{"settings": {name: value}, "unknown": [names]}``: the set TRUESTAR_ switches whose table row
         says they change the outputs (``other`` or ``unproven``) and whose value is not the default,
-        and the TRUESTAR_ names no table row knows.
+        and the TRUESTAR_ names no table row knows. The benchmark harness's names
+        (switches.harness) are neither: they are its bookkeeping, not switches.
     """
     env = os.environ if environ is None else environ
     settings: Dict[str, str] = {}
     unknown: List[str] = []
     for name in sorted(env):
-        if not name.startswith("TRUESTAR_"):
+        if not name.startswith("TRUESTAR_") or harness(name):
             continue
         sw = SWITCHES.get(name)
+        if sw is None and name in RENAMED:  # an old name read as its new switch (no bits switch is renamed)
+            continue
         if sw is None:
             unknown.append(name)
         elif sw.bits in BIT_CLASSES and not _is_default(env[name], sw.default):

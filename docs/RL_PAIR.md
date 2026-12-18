@@ -15,7 +15,7 @@ differently for the same token position, and which ATen op inside it.
 ```
 truestar rlpair pair.py                          # text report
 truestar rlpair pair.py --format agent           # versioned JSON for agents
-truestar rlpair pair.py --device cuda --batch-sizes 2,7,64 --strict --json out.json
+truestar rlpair pair.py --device cuda --batch-sizes 2,7,64 --strict --json-out out.json
 truestar rlpair pair.py --device cuda --strict --tp 2      # also TP 1 against tp_logits(..., 2)
 ```
 
@@ -190,14 +190,15 @@ trainer gets the sampler's bits on the same kind of device, not promised across 
 vendors. `eager` runs the same model source eagerly through PyTorch, the baseline. The trainer
 always uses the mode written in the file.
 
-**same_bits mode does not yet support RoPE decoders; use policy mode.** `--mode same_bits` would add
-the cross vendor mode of docs/CROSS_VENDOR.md (`same_bits=True`), which compiles every kernel with
-round once math (docs/ROUND_ONCE.md). Round once math has no form of cos and sin, and the rotary
-tables of a RoPE decoder (the built in Qwen3 style policy is one) use both, so same_bits refuses
-such a policy on both sides before anything compiles or is written: TS1092, naming the ops and the
-programs (train, step), exit 2. `rlpair_xvendor.same_bits_blockers(model)` lists them for any
-`DecoderLM`. Round once cos and sin, which would enable same_bits for RoPE decoders and the NVIDIA
-and AMD pair (RTX 5060 Laptop and Radeon 780M), are planned for 0.5.
+**same_bits mode (GPU only).** `--mode same_bits` adds the cross vendor mode of docs/CROSS_VENDOR.md
+(`same_bits=True`), which compiles every kernel with round once math (docs/ROUND_ONCE.md). The rotary
+tables of a RoPE decoder (the built in Qwen3 style policy is one) use cos and sin; since ROADMAP 05-27a
+both have a round once form (an exact reduction by pi/2 in float64 for angles up to 2^24, then a
+series, rounded once), so same_bits compiles the policy. A policy with another op that has no round
+once form is still refused on both sides before anything compiles or is written: TS1092, naming the
+ops and the programs (train, step), exit 2; `rlpair_xvendor.same_bits_blockers(model)` lists them for
+any `DecoderLM`. same_bits runs on GPUs through Triton (NVIDIA, AMD); on the CPU it is refused with
+TS1330. The NVIDIA and AMD pair (RTX 5060 Laptop and Radeon 780M) waits on the 780M (ROADMAP 04-30).
 
 Measured on the CPU (numba, float32, 3 rows of 5 tokens, two separate runs through the file):
 `policy` 15 of 15 logits and logprobs bitwise equal, KL max 0.0, k1 0.0, k3 0.0; `eager`, the same

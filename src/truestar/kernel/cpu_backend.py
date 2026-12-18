@@ -155,9 +155,16 @@ POOL_VERSION = "1." + _shared_digest("cpu_pool.py")
 POOL_NEG_KEY = -0x7F800001   # cpu_pool.NEG_INF_KEY, the key of minus infinity (a test checks they match)
 
 
+# The CPU executor's measurement hooks (environment switches until 0.7; tests set them with
+# monkeypatch.setattr): each False brings back the earlier, slower form with the same bits.
+POOL = True    # a float32 max pool folds integer order keys (emit_pool); False: the plain flat loop
+VEXP = True    # flat loops with vector exp (kernel/cpu_vexp.py); False: the scalar cpu_math calls
+TILE = True    # contractions through the shared tiled kernels (kernel/cpu_shared.py); False: loop nests
+
+
 def pool_enabled() -> bool:
-    """TRUESTAR_CPU_POOL=0 keeps a float32 max pool in the plain flat loop (same bits, slower)."""
-    return os.environ.get("TRUESTAR_CPU_POOL", "1").strip().lower() not in ("0", "off", "false", "no")
+    """POOL: False keeps a float32 max pool in the plain flat loop (same bits, slower)."""
+    return POOL
 
 
 def pool_plan(o: "ir.Output"):
@@ -212,8 +219,8 @@ _VEXP_PLATFORM = _vexp_platform()
 
 def vexp_enabled() -> bool:
     """exp in the generated kernels' flat loops runs vectorized (kernel/cpu_vexp.py, the bits of
-    kernel/cpu_math.exp); TRUESTAR_CPU_VEXP=0 brings back the scalar cpu_math.exp in the loop."""
-    return _VEXP_PLATFORM and os.environ.get("TRUESTAR_CPU_VEXP", "1") != "0"
+    kernel/cpu_math.exp); VEXP False brings back the scalar cpu_math.exp in the loop."""
+    return _VEXP_PLATFORM and VEXP
 
 
 def _digest(name: str) -> str:
@@ -232,8 +239,8 @@ VEXP_MIN = 128        # a flat loop of fewer static elements keeps the scalar cp
 
 
 def tile_enabled() -> bool:
-    """TRUESTAR_CPU_TILE=0 brings back the plain loop nests (same bits, slower)."""
-    return os.environ.get("TRUESTAR_CPU_TILE", "1") != "0"
+    """TILE False brings back the plain loop nests (same bits, slower)."""
+    return TILE
 
 
 # The CPU NaN rules (docs/SEMANTICS.md, SEM-ELEM-12): a NaN that + - * / or sqrt, sin, cos make
@@ -389,6 +396,29 @@ def _os_finish(tot, emax, nan, pinf, ninf):
     else:
         r = f * np.float32(math.ldexp(1.0, L))
     return float(r)
+
+
+'''
+
+
+# a model's cast to float8 E4M3 FN and back (ir.EXACT_ROUND_OPS), in the generated source only where
+# it is used, so no other kernel's source changes: x as float32, nearest even on 3 mantissa bits, a
+# fixed spacing of 2**-9 below 2**-6, a finite value past 448 saturates to +-448, an infinity or NaN
+# gives NaN (the IR's cast rule, ir/reference.py)
+_F8_HEADER = '''
+@numba.njit(inline="always")
+def _rnd_f8e4m3(x):
+    f = float(np.float32(x))
+    a = abs(f)
+    if a != a or a == math.inf:
+        return math.nan
+    if a == 0.0:
+        return f
+    a = min(a, 448.0)
+    m, e = math.frexp(a)
+    q = max(e, -5) - 4
+    r = math.ldexp(np.rint(math.ldexp(a, -q)), q)
+    return math.copysign(r, f)
 
 
 '''
@@ -782,7 +812,8 @@ class _Gen:
                     # the rounding of a float32 store, for a value fused into this kernel (ir.UNARY_OPS)
                     "round32": f"np.float32({x})",
 
-                    "rnd_bfloat16": f"_rnd_bfloat16({x})", "rnd_float16": f"_rnd_float16({x})"}[e.op]
+                    "rnd_bfloat16": f"_rnd_bfloat16({x})", "rnd_float16": f"_rnd_float16({x})",
+                    "rnd_float8_e4m3fn": f"_rnd_f8e4m3({x})"}[e.op]
             if e.op == "sqrt":
                 self.uses_bits = True    # _bsqrt: kernel/cpu_bits.sqrt, the bits of _sqrt
             if self.opts.get("math") == "round_once":
@@ -1186,7 +1217,7 @@ class _Gen:
             v = e.value
             return isinstance(v, float) and (v != v or float(_np32(v)) == v)
         if isinstance(e, Unary):
-            if e.op in ("round32", "rnd_float16", "rnd_bfloat16"):
+            if e.op in ("round32", "rnd_float16", "rnd_bfloat16", "rnd_float8_e4m3fn"):
                 return True
             return e.op in ("neg", "abs") and self._exact32(e.x)
         if isinstance(e, Where):
@@ -2940,7 +2971,7 @@ def _makes_nan_constant(e: Expr) -> bool:
     return False
 
 
-_ROUND_ONCE = ("exp", "log", "tanh", "erf", "rsqrt", "sigmoid", "expm1")
+_ROUND_ONCE = ("exp", "log", "tanh", "erf", "rsqrt", "sigmoid", "expm1", "cos", "sin")
 # the binary operations rounded to float32 in same bits mode (_Gen.f32s)
 _F32_OPS = ("add", "sub", "mul", "div", "maximum", "minimum")
 
@@ -3097,7 +3128,7 @@ def half_tables_source(k: Kernel, opts, g: "_Gen") -> str:
         sub.values[s.leaf] = "x"
         code = sub.ex(s.node)
         names = sorted({n.op for n in ir.walk(s.node) if isinstance(n, Unary) and n.op in _ROUND_ONCE})
-        src = (HEADER + "\n\n" + roundonce.numba_source(names) + "\n\n"
+        src = (HEADER + (_F8_HEADER if "_rnd_f8e4m3(" in code else "") + "\n\n" + roundonce.numba_source(names) + "\n\n"
                + f"@numba.njit(fastmath=False)\ndef _ht_value(x):\n    return {code}\n\n" + halftable.FILL_NUMBA)
         leaf_type = "float32" if isinstance(s.leaf, Load) else "float64"
         text = ir.to_text(s.node)
@@ -3153,6 +3184,8 @@ def generate(k: Kernel, opts) -> str:
         entry += [f"    if {n} > BS_MAX_TERMS:",
                   "        raise ValueError('TS1082: a binned sum takes at most 2**31 - 1 terms per row')"]
     body = "\n".join(entry + g.hoisted_lines() + g.lines)
+    if "_rnd_f8e4m3(" in body:
+        head += _F8_HEADER
     if g.nan_used:
         head += _NAN_HEADER
         if "_ndivc(" in body:

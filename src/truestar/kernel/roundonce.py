@@ -1,4 +1,4 @@
-"""Round once elementwise math: exp, log, tanh, erf, rsqrt, sigmoid and expm1 with portable bits.
+"""Round once elementwise math: exp, log, tanh, erf, rsqrt, sigmoid, expm1, cos and sin with portable bits.
 
 Each function is evaluated in float64 by an algorithm written for Truestar that uses only
 operations IEEE 754 defines as correctly rounded (+ - * /, sqrt, comparisons, selection) plus exact
@@ -40,10 +40,11 @@ from typing import Dict, Iterable, List, Sequence
 
 # expm1 added 2026-12-07 (0.4): AdamW's bias correction 1 - b^t is -expm1(t ln b), so without it no
 # same_bits (cross vendor) training program compiled. It comes last: fast_key hashes FUNCTIONS[:4].
-FUNCTIONS = ("exp", "log", "tanh", "erf", "rsqrt", "sigmoid", "expm1")
+FUNCTIONS = ("exp", "log", "tanh", "erf", "rsqrt", "sigmoid", "expm1", "cos", "sin")
 MODES = ("default", "round_once")
 # ops that are already correctly rounded natively; round once mode only asks for the IEEE form
-NATIVE_EXACT = ("neg", "abs", "not", "sqrt", "round32", "rnd_bfloat16", "rnd_float16")
+NATIVE_EXACT = ("neg", "abs", "not", "sqrt", "round32", "rnd_bfloat16", "rnd_float16",
+                "rnd_float8_e4m3fn")
 DTYPES = ("float32", "float16", "bfloat16")
 
 # precision p (with the hidden bit) and the exponent range of each output format
@@ -118,6 +119,33 @@ TANH_CLAMP = 20.0      # tanh(20) is 1 - 8.5e-18: rounds to 1 in float64 and eve
 TANH_SMALL = 0.5       # below: expm1 series; above: (1 - e^-2a) / (1 + e^-2a)
 ERF_ONE = 4.0          # erfc(4) = 1.5e-8 < half an ulp of 1 in float32 (2.98e-8): erf rounds to 1
 EXPM1_SMALL = 0.5      # below: the expm1 series; above: exp - 1 (no cancellation past 1/2)
+
+
+def _trig_constants() -> Dict[str, object]:
+    """pi/2 in three parts for the reduction of cos and sin, 2/pi, and the series coefficients.
+
+    P1 and P2 have 29 significant bits each, so k * P1 and k * P2 are exact float64 products for
+    every integer |k| < 2^24; P3 is the next 53 bits. P1 + P2 + P3 differs from pi/2 by less than
+    2^-110."""
+    pio2 = _pi_fraction() / 2
+    p1 = Fraction(round(pio2 * 2 ** 28), 2 ** 28)
+    p2 = Fraction(round((pio2 - p1) * 2 ** 57), 2 ** 57)
+    p3 = float(pio2 - p1 - p2)
+    return {"PIO2_1": float(p1), "PIO2_2": float(p2), "PIO2_3": p3, "TWO_OVER_PI": float(1 / pio2),
+            # sin(r) = r + r z S(z), z = r^2: S = sum (-1)^n z^(n-1) / (2n+1)!, n = 1..10
+            "SIN_C": [float(Fraction((-1) ** n, math.factorial(2 * n + 1))) for n in range(1, 11)],
+            # cos(r) = 1 - z/2 + z^2 C(z): C = sum (-1)^n z^(n-2) / (2n)!, n = 2..11
+            "COS_C": [float(Fraction((-1) ** n, math.factorial(2 * n))) for n in range(2, 12)]}
+
+
+TC = _trig_constants()
+PIO2_1, PIO2_2, PIO2_3, TWO_OVER_PI = TC["PIO2_1"], TC["PIO2_2"], TC["PIO2_3"], TC["TWO_OVER_PI"]
+SIN_C, COS_C = TC["SIN_C"], TC["COS_C"]
+# cos and sin take |x| <= TRIG_MAX: there k = round(x 2/pi) stays below 2^24, so the reduction
+# products are exact. A RoPE angle (a position times a frequency of at most 1) stays far below it.
+# Beyond it (and for +-inf, NaN) the result is the canonical NaN: no float64 sequence of this form
+# reduces a larger argument exactly.
+TRIG_MAX = 2.0 ** 24
 
 
 # ============================================================================ the algorithms
@@ -310,6 +338,64 @@ def rsqrt64(F, x):
     return F.div(1.0, F.sqrt(x))
 
 
+def _trig64(F, x, odd: bool):
+    """cos (odd False) or sin (odd True) of x in float64: x = k pi/2 + r, then a series in r.
+
+    k = floor(x 2/pi + 1/2) is an integer of at most 24 bits for |x| <= TRIG_MAX, so k P1 and k P2
+    are exact, x - k P1 is exact (Sterbenz: for k != 0 the two lie within a factor 2), and so is the
+    next subtraction whenever r is small; r carries a relative error near 2^-53 plus an absolute
+    one below 2^-84. The quadrant k mod 4 is computed exactly with floor. On |r| <= pi/4 + a little:
+    sin r = r + (r z) S(z) and cos r = (1 - z/2) + z^2 C(z) with z = r^2, where 1 - z/2 is kept as
+    its rounded value plus its exact rounding error, so cos keeps the digits of z/2.
+    """
+    inside = F.abs(x) <= TRIG_MAX                 # False for +-inf and NaN too
+    xs = F.where(inside, x, 0.0)
+    k = F.floor(xs * TWO_OVER_PI + 0.5)
+    r = ((xs - k * PIO2_1) - k * PIO2_2) - k * PIO2_3
+    q = k - F.floor(k * 0.25) * 4.0               # 0, 1, 2 or 3, exact
+    z = r * r
+    s = r + (r * z) * _horner(SIN_C, z)
+    h = z * 0.5
+    one = 1.0 - h
+    err = (1.0 - one) - h                         # exact: the rounding error of 1 - h (h < 1)
+    c = one + (err + (z * z) * _horner(COS_C, z))
+    if odd:                                       # sin x: q = 0 sin r, 1 cos r, 2 -sin r, 3 -cos r
+        y = F.where(F.eq(q, 0.0), s, F.where(F.eq(q, 1.0), c, F.where(F.eq(q, 2.0), -s, -c)))
+        y = F.where(F.eq(xs, 0.0), xs, y)         # sin(-0) = -0
+    else:                                         # cos x: q = 0 cos r, 1 -sin r, 2 -cos r, 3 sin r
+        y = F.where(F.eq(q, 0.0), c, F.where(F.eq(q, 1.0), -s, F.where(F.eq(q, 2.0), -c, s)))
+    return F.where(inside, y, NAN)
+
+
+def cos64(F, x):
+    """The round once algorithm for cos in float64 (``_trig64``): exact Cody Waite reduction by pi/2
+    for |x| <= TRIG_MAX, Taylor series on the reduced argument; NaN beyond.
+
+    Args:
+        F: the evaluator (torch, Triton source or numba source) supplying where, floor, div and the
+            other operations, so one description gives every backend the same operation sequence.
+        x: the input, holding float16, bfloat16 or float32 values in float64.
+
+    Returns:
+        cos(x) in float64; NaN for |x| > TRIG_MAX, +-inf and NaN.
+    """
+    return _trig64(F, x, False)
+
+
+def sin64(F, x):
+    """The round once algorithm for sin in float64 (``_trig64``), sign of zero kept.
+
+    Args:
+        F: the evaluator (torch, Triton source or numba source) supplying where, floor, div and the
+            other operations, so one description gives every backend the same operation sequence.
+        x: the input, holding float16, bfloat16 or float32 values in float64.
+
+    Returns:
+        sin(x) in float64; NaN for |x| > TRIG_MAX, +-inf and NaN.
+    """
+    return _trig64(F, x, True)
+
+
 # float32 inputs whose float64 value lies closer to a float32 rounding midpoint than the algorithm's
 # error, found by the exhaustive float32 sweep (scripts/roundonce_measure.py sweep) and settled by
 # the mpmath reference: input -> the correctly rounded float32 result (exact in float64). None of
@@ -321,6 +407,10 @@ EXCEPTIONS = {
             (float.fromhex("0x1.b121a6p+76"), float.fromhex("0x1.a9a3f2p+5")),
             (float.fromhex("0x1.6351d8p+95"), float.fromhex("0x1.08b512p+6"))],
     "sigmoid": [(float.fromhex("-0x1.250c02p-10"), float.fromhex("0x1.ffb6bep-2"))],
+    # found by scripts/roundonce_measure.py trig (05-27a): the one float32 input pair of |x| <= 2^24
+    # where sin lies within the algorithm error of a float32 midpoint (cos has none)
+    "sin": [(float.fromhex("0x1.333330p+13"), float.fromhex("-0x1.63f4bap-2")),
+            (float.fromhex("-0x1.333330p+13"), float.fromhex("0x1.63f4bap-2"))],
 }
 
 
@@ -335,7 +425,7 @@ def evaluate(F, name: str, x, patched: bool = True):
 
 
 ALGORITHMS = {"exp": exp64, "log": log64, "tanh": tanh64, "erf": erf64, "rsqrt": rsqrt64,
-              "sigmoid": sigmoid64, "expm1": expm1_64}
+              "sigmoid": sigmoid64, "expm1": expm1_64, "cos": cos64, "sin": sin64}
 
 
 def round64(F, y, fmt: str):
@@ -586,6 +676,39 @@ def expm1(x, dtype=None):
         RoundOnceError: TS1091 for an unsupported output dtype.
     """
     return apply("expm1", x, dtype)
+
+
+def cos(x, dtype=None):
+    """``cos(x)`` rounded once to ``dtype``, with the same bits on every device, for |x| <= TRIG_MAX.
+
+    Args:
+        x: a float16, bfloat16 or float32 tensor (radians).
+        dtype: the output dtype (float32, float16 or bfloat16); None keeps ``x``'s dtype.
+
+    Returns:
+        The rounded tensor; the canonical NaN where |x| > TRIG_MAX (2^24), +-inf or NaN.
+
+    Raises:
+        RoundOnceError: TS1091 for an unsupported output dtype.
+    """
+    return apply("cos", x, dtype)
+
+
+def sin(x, dtype=None):
+    """``sin(x)`` rounded once to ``dtype``, with the same bits on every device, for |x| <= TRIG_MAX.
+
+    Args:
+        x: a float16, bfloat16 or float32 tensor (radians).
+        dtype: the output dtype (float32, float16 or bfloat16); None keeps ``x``'s dtype.
+
+    Returns:
+        The rounded tensor (sign of zero kept); the canonical NaN where |x| > TRIG_MAX (2^24), +-inf
+        or NaN.
+
+    Raises:
+        RoundOnceError: TS1091 for an unsupported output dtype.
+    """
+    return apply("sin", x, dtype)
 
 
 # ============================================================================ source evaluators

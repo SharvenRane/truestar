@@ -221,17 +221,20 @@ REF_BLOCK_ELEMENTS = 1 << 22        # 32 MiB of float64 logits per block of the 
 REVERSE_KEEPS_WHOLE[LINEAR_OP] = lambda n: not n.attrs.get("grads", False)
 
 
+# A training step fuses its linear head and its loss (linear_enabled); False keeps the separate head
+# (other bits; a measurement hook, keyed in the program record as linear_ce).
+LINEAR = True
+
+
 def linear_enabled(logits_dtype: torch.dtype = torch.float32) -> bool:
-    """Whether a training step fuses its linear head and loss. TRUESTAR_LINEAR_CROSS_ENTROPY: ``0``
-    never, anything else (the default) always, 16 bit logits included. From 2026-11-28 15:09 to the
+    """Whether a training step fuses its linear head and loss. LINEAR: False never, True (the
+    default) always, 16 bit logits included. From 2026-11-28 15:09 to the
     stable mixed precision bar (compiler/runtime.py _mixed_bars: random neighbour evaluations and the
     root mean square bar) 16 bit logits kept the separate head by default: the bfloat16 AdamW llama
     step of scripts/bench_train_amp.py failed its end to end check with the fused head, because the
     derived bar of one near quantized output came out 10x tighter than its peers
     (tests/test_train_amp_llama.py). ``logits_dtype`` is kept for callers."""
-    import os
-    mode = os.environ.get("TRUESTAR_LINEAR_CROSS_ENTROPY", "1").strip().lower()
-    return mode not in ("0", "off", "false", "no")
+    return LINEAR
 
 
 @shapes.rule(LINEAR_OP)
@@ -470,7 +473,7 @@ def fuse_linear_heads(prog):
     reshapes and float casts that nothing else reads) turned into one ``linear_cross_entropy`` that
     never holds the [N, C] logits, their log probabilities or their gradient. The loss value keeps its
     name and identity; the head's input is reshaped to [N, D] first when it has more dims. Every other
-    node is kept as it was, in its order. TRUESTAR_LINEAR_CROSS_ENTROPY=0 returns ``prog`` itself.
+    node is kept as it was, in its order. LINEAR False returns ``prog`` itself.
 
     A training step (fitting.train_step) runs this on its forward program before the reverse pass:
     ``nn.cross_entropy`` emits ``fused_cross_entropy``, and ``linear_cross_entropy``'s gradient rule

@@ -68,3 +68,67 @@ def test_the_guard_sees_a_missing_switch(monkeypatch):
     base = compile_cache._flags()
     monkeypatch.setenv("TRUESTAR_PLANTED_ROUTE", "1")
     assert compile_cache._flags() == base          # the key does not see it, so the guard test would fail
+
+
+# Switches folded into module flags in 0.7 (tests/test_switches.py CUT_07) that the key held: the
+# flag still splits the key (a program compiled with the old path is never served to the default),
+# and at its default the key field holds what it held with the switch unset, so a record written by
+# 0.6 under the defaults keeps its key. field -> (module under truestar, flag, a non default value,
+# the field's value at the default).
+FOLDED_KEYED = {
+    "cpu_tile": ("kernel.cpu_backend", "TILE", False, None),
+    "cpu_pool": ("kernel.cpu_backend", "POOL", False, None),
+    "cpu_pad_feed": ("compiler.lower", "CPU_PAD_FEED", False, None),
+    "cpu_ds_blocks": ("compiler.conv_rules", "CPU_DS_BLOCKS", False, None),
+    "row_joins": ("compiler.lower", "ROW_JOINS", "on", None),
+    "fused_attention_grad": ("ir.attention_grad", "ENABLED", False, "on"),
+    "pw_grad16": ("ir.autodiff", "PW_GRAD16", True, "off"),
+    "linear_ce": ("ir.fused_ce", "LINEAR", False, "on"),
+    "frozen_walk": ("kernel.triton_backend", "FROZEN_WALK", False, "on"),
+    "wgrad_fuse_max_k": ("compiler.lower", "WGRAD_FUSE_MAX_K", 64, None),
+    "pdl": ("kernel.compiler", "PDL", True, None),
+    # user switches with the same bits either way
+    "multi_output": ("compiler.lower", "MULTI_OUTPUT", "0", None),
+    "view_fusion": ("compiler.lower", "VIEW_FUSION", "0", None),
+    "row_outputs": ("compiler.lower", "ROW_OUTPUTS", "0", None),
+    "wgrad_update": ("compiler.lower", "WGRAD_UPDATE", "0", None),
+    "conv_tail": ("compiler.lower", "CONV_TAIL", "0", None),
+    "view_store": ("compiler.lower", "VIEW_STORE", False, "1"),
+    "pool_winners": ("compiler.conv_rules", "POOL_WINNERS", False, "1"),
+    "layout_compose": ("compiler.layout_chain", "COMPOSE", False, "1"),
+    "source_order": ("compiler.layout_chain", "SOURCE_ORDER", False, "1"),
+    "cast_order": ("compiler.layout_chain", "CAST_ORDER", False, "1"),
+    "zero_cat_view": ("compiler.layout_chain", "ZERO_CAT_VIEW", False, "1"),
+    "ce_grad_cast": ("compiler.layout_chain", "CE_GRAD_CAST", False, "1"),
+}
+
+
+@pytest.mark.parametrize("field", sorted(FOLDED_KEYED))
+def test_a_folded_flag_splits_the_key_and_keeps_the_default_key(field, monkeypatch):
+    import importlib
+    module, flag, other, default_key = FOLDED_KEYED[field]
+    try:
+        mod = importlib.import_module("truestar." + module)
+    except ImportError as e:            # a module that needs a GPU stack (Triton) to import
+        pytest.skip(f"truestar.{module}: {e}")
+    base = compile_cache._flags()
+    assert base[field] == default_key, (field, base[field])
+    monkeypatch.setattr(mod, flag, other)
+    assert compile_cache._flags() != base, f"{module}.{flag} no longer splits the compile cache key"
+
+
+def test_the_metal_measure_flags_split_the_key(monkeypatch):
+    import importlib
+    try:
+        mb = importlib.import_module("truestar.kernel.metal_backend")
+    except ImportError as e:
+        pytest.skip(f"truestar.kernel.metal_backend: {e}")
+    for k in ("TRUESTAR_METAL_SIMDGROUP", "TRUESTAR_METAL_ATTENTION"):
+        monkeypatch.delenv(k, raising=False)
+    base = compile_cache._flags()
+    assert base["metal"] == [None, None, None, None]
+    monkeypatch.setattr(mb, "ATT_GROUP_PICK", 32)
+    assert compile_cache._flags()["metal"] == [None, None, "32", None]
+    monkeypatch.setattr(mb, "ATT_GROUP_PICK", None)
+    monkeypatch.setattr(mb, "ATT_TILE_PICK", 16)
+    assert compile_cache._flags()["metal"] == [None, None, None, "16"]

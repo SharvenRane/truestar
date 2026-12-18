@@ -933,6 +933,13 @@ the QAIRT range mode hook is `truestar.intref.qairt.attribute` (docs/INTREF.md).
 | TS1168 | error | coreml_bundle_unreadable | the Core ML results directory is missing, unreadable or of another battery version |
 | TS705 | error | spec_rows_variant | the target's logits depend on the query row count: speculative decoding would change its tokens (`truestar.specdec.check_rows`, docs/SPEC_DECODE.md) |
 | TS706 | info | spec_rows_invariant | one row and the verify width give the same bits: speculative greedy decoding gives plain greedy's tokens |
+| TS710 | error | evidence_input_invalid | `truestar evidence`: an input is missing, of an unknown kind or not a .tstar artifact, or no bundle was given (exit 2, docs/EVIDENCE_REPORT.md) |
+| TS711 | error | evidence_artifact_mismatch | a conform bundle was written for another artifact; listed in the integrity manifest, left out of every table (exit 1) |
+| TS712 | error | evidence_inputs_differ | a bundle holds other inputs or outputs than the first, so its bits are not compared (exit 1) |
+| TS713 | error | evidence_bits_differ | the same runtime gave different bits for the same artifact and inputs in two machine runs (exit 1) |
+| TS714 | error | evidence_output_divergent | an output is DIVERGENT from float64 (exit 1) |
+| TS715 | warning | evidence_output_suspect | an output is SUSPECT against float64 (exit 1) |
+| TS716 | info | evidence_one_host | every bundle comes from one host: the same bits table shows run to run repeatability, not cross chip agreement |
 
 ## sim:hexagon fitted to real Snapdragon outputs (added 2026-11-25)
 
@@ -961,6 +968,7 @@ accepted only when it launched the recorded kernel binaries and returned the rec
 | TS1355 | info | compile_cache_rechecked | a compile cache record from another process existed for this first call and TRUESTAR_RECHECK=1 was set; the call was verified against float64 again and the record agreed with it: the same kernel binaries and the same output bits |
 | TS1356 | info | check_receipt_reused | the float64 check of the first ever call with this exact key (program digest, kernel binary digests, GPU model, driver, stack) stands for this first call: its sealed receipt held, and this run launched the same kernel binaries and gave the recorded output bits; the result records the receipt key and date |
 | TS1357 | warning | check_receipt_refused | a check receipt was found for this first call but its seal does not hold (edited, made on another machine, or no readable receipt key); the call was checked against float64 again and a new receipt written |
+| TS1358 | error | program_image_failed | a program image could not be used (a CUDA driver call of its loader failed, or an output would land in a strided input or at a misaligned address); the call ran on the plan path instead |
 
 ## Dynamic shapes (added 2026-11-24)
 
@@ -1084,6 +1092,7 @@ Replica checkpoints of the native step and the stream loader (added 2026-11-29, 
 | TS1831 | error | onpolicy_foreign_sample | a sample's parameter digest is not the trainer's at the step it names: the sampler ran other weights |
 | TS1832 | error | onpolicy_delta_mismatch | after a delta weight sync the sampler's weights do not hash to the trainer's digest |
 | TS1833 | error | onpolicy_cross_device_mismatch | `truestar rlpair --score`: the trainer's logits or logprobs of a rollout sampled on another device are not bitwise the sampler's, so the KL is not 0 |
+| TS1834 | error | onpolicy_gather_mismatch | sharded weights (tensor parallel shards or expert parallel ranks) do not assemble one parameter tree: a replicated tensor differs between ranks, an expert is held by no rank, or the pieces do not fit (truestar.onpolicy gather) |
 | TS1835 | info | cpu_launches_serialized | numba's workqueue threading layer is in use, so compiled CPU kernels called from several threads run one at a time (warning `CpuThreadingNote`); same bits |
 | TS1875 | error | cached_decoder_not_trainer_decode | a policy invariant compile of a cached decoder whose recurrent layers were imported in decode mode 'fast' (they sum from the running state); import with decode='trainer' |
 | TS1890 | error | quant_format_needs_newer_gpu | an FP8 quantized kernel or quantizer on an NVIDIA GPU below sm_89 (Triton has no E4M3 type or FP8 dot there), raised by `quant.kernels`, `quant.mx_kernels` (MXFP8 E4M3) and `quant.fp8train` as `QuantKernelError`, and by `kvquant.decode_attention` for the fp8, int4 and nvfp4 caches as a `KVQuantError`, before any compile; never run in another format |
@@ -1342,6 +1351,8 @@ decode attention stays the default (decided 2026-11-29). A rejected compile rais
 | TS1609 | error | lumen_tree_invalid | An invalid reduction tree was declared to Lumen |
 | TS1610 | warning | lumen_fell_back | Lumen was requested but the kernel (or one call signature) runs on Triton |
 | TS1611 | error | lumen_spec_bits_differ | The device bits of a Lumen kernel differ from the spec emulator (reserved for the runtime spec check) |
+| TS1612 | error | lumen_amd_isa_forbidden | The AMD ISA sieve found an instruction or a kernel descriptor mode in a Kiln code object that the program did not ask for (an approximation, an unrequested fused multiply add, a denormal flush) |
+| TS1613 | error | lumen_amd_toolchain | The pinned ROCm LLVM that Kiln compiles with is missing or a different version, or one of its compile steps failed |
 | TS1650 | error | verify_out_of_memory | The float64 verification (the derived tolerance of a program, truestar.derive) would not fit in memory: its estimate or its growth passed the host memory left free (TRUESTAR_VERIFY_RESERVE_MB, default 1024) or TRUESTAR_VERIFY_MEM_MB, or an allocation failed; raised before the process faults (docs/VERIFY_COST.md) |
 | TS1655 | warning | verifier_fault | A crash inside a derivation, cut verdict, float32 reference or decision replay (a verifier bug, not the program's); the verdict falls back as without that evaluation. TRUESTAR_VERIFY_FAULTS=raise raises it |
 
@@ -1376,7 +1387,7 @@ equivalence.
 
 ## CPU executor tiles (added 2026-11-29)
 
-The CPU backend runs contractions and convolutions through shared tiled kernels with the same bits as the plain loop nests. Environment: `TRUESTAR_CPU_TILE` (default 1); `TRUESTAR_CPU_TILE=0` restores the plain loop nests (docs/SWITCHES.md). From 0.3.1 a contraction keeps one float32 accumulator per output with one fused multiply add per product (docs/SEMANTICS.md); `TRUESTAR_CPU_ACC=float64` gives the 0.3.0 bits (CHANGELOG.md).
+The CPU backend runs contractions and convolutions through shared tiled kernels with the same bits as the plain loop nests. The plain loop nests remain as `truestar.kernel.cpu_backend.TILE = False`, a test hook. From 0.3.1 a contraction keeps one float32 accumulator per output with one fused multiply add per product (docs/SEMANTICS.md); `TRUESTAR_CPU_ACC=float64` gives the 0.3.0 bits (CHANGELOG.md).
 
 ## Traced import (added 2026-12-01, import03)
 
@@ -1652,3 +1663,27 @@ cannot be replayed here.
 |---|---|---|---|
 | TS2600 | error | referee_log_refused | a request log cannot be read: another format or version, a malformed line, a program id that is not its spec's hash, a repeated request id, or a program no earlier line defines |
 | TS2601 | error | referee_program_refused | a program spec is refused: unknown format, version or operation, a constant that is not a canonical hex float, a value read before it is written, or an op that is not one kernel |
+| TS2740 | error | agentlog_refused | an agent log cannot be read, has another format or version, a malformed or out of order line, or the model file has no get_replay_model() (docs/REPLAY.md) |
+| TS2741 | error | agentlog_contract_differs | the log was made under another kernel set ID, bit settings or Truestar version; refused before replay unless --compare-anyway |
+| TS2742 | error | agentlog_model_differs | the replay model's weights, config, executor or dtype differ from the log; refused unless --compare-anyway |
+| TS2743 | error | agentlog_tampered | a step's bytes do not match their sha256 or its chain hash is broken; the step is named (exit 1) |
+| TS2744 | error | agentlog_reply_differs | a rerun model call gave other reply bytes; first divergent step, token index or element (exit 1) |
+| TS2745 | error | agentlog_agent_diverged | on program replay the agent asked for another call than the log holds at that step |
+| TS2746 | info | agentlog_reproduced | the log holds together and every rerun model call gave the logged bytes |
+| TS2750 | info | eval_spread_zero | every eval pass at every batch size gave the same output bits; metric spread 0 |
+| TS2751 | error | eval_spread_nonzero | eval passes differ; first moved sample with run and batch size, metric spread (exit 1) |
+| TS2780 | error | numerics_bound_exceeded | `truestar attest numerics`: an output's relative error against float64 is above the bound, or an output could not be compared; the receipt is signed with verdict FAIL |
+| TS2781 | error | mlbom_not_an_artifact | `truestar attest mlbom` or `spdx --emit` was given a file that is not a readable Truestar artifact |
+| TS2782 | error | numerics_receipt_other_model | the numerics receipt verifies but names a model artifact with another sha256 |
+| TS2783 | error | spdx_not_ai_document | not an SPDX 3.0.1 JSON-LD document nor an ai_AIPackage element, or no ai_AIPackage in it |
+| TS2784 | error | spdx_aipackage_incomplete | an ai_AIPackage lacks a field the AI profile requires or holds a value of the wrong form |
+| TS2760 | error | serve_receipt_unreadable | a serve receipt is not JSON, holds no receipt, names another schema, lacks a field or names an unknown condition |
+| TS2761 | error | serve_receipt_edited | a serve receipt's digest is not the sha256 of its schema, conditions, identity and output |
+| TS2762 | info | serve_receipts_same_bits | two receipts of one request have equal output bits; differing conditions listed with their BITS_SCOPE verdicts |
+| TS2763 | error | serve_receipt_unexplained_difference | output bits differ although every differing condition is KEPT, or none differs |
+| TS2764 | warning | serve_receipt_difference_outside_scope | output bits differ and conditions outside the measured scope are named as the explanation |
+| TS2765 | error | serve_receipts_not_comparable | the receipts name different weights or requests |
+| TS2766 | error | serve_receipt_unfinished | a receipt was asked for a request that has not finished, failed or was never submitted |
+| TS2720 | warning | renamed_spelling | an old spelling was used (`--json PATH`, now `--json-out PATH`, or the old progress switch, now TRUESTAR_LOG); it works in this release and is removed in the next one |
+| TS2721 | error | sandbox_refused | `truestar --sandbox` refused a network connection to another machine, a write outside the working directory or a GPU request |
+| TS2722 | error | sandbox_timeout | the command ran past the `truestar --sandbox` wall clock cap (900 s unless `--sandbox=SECONDS`) and was stopped |

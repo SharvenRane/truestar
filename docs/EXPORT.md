@@ -572,7 +572,7 @@ truestar export model.py --to coreml -o model.mlpackage   # runtime check pendin
 truestar export model.py --to executorch -o model.pte
 truestar export model.py --to c -o model.c                # one C99 file, no Python needed to run it
 truestar export model.py --to c -o model.c --dynamic input:1=T   # a named dim beyond the batch (onnx too)
-truestar export model.py --to onnx -o m.onnx --runtime ort:cuda --force --json report.json
+truestar export model.py --to onnx -o m.onnx --runtime ort:cuda --force --json-out report.json
 ```
 
 | target (`--to`) | extension | default runtime | other runtimes (`--runtime`) |
@@ -584,7 +584,7 @@ truestar export model.py --to onnx -o m.onnx --runtime ort:cuda --force --json r
 | `c` (alias `c99`) | `.c` | `c:cc` (the C compiler here) | none |
 
 The other flags: `--samples` (inputs the file is checked on, default 4, the example first),
-`--force` (write a file whose runtime check failed, TS1415), `--json` (the report as JSON). The
+`--force` (write a file whose runtime check failed, TS1415), `--json-out` (the report as JSON). The
 evidence is written next to the file as `<file>.truestar.json`. The optional packages must be
 installed (`onnx` and `onnxruntime`, `ai-edge-litert`, `executorch`; TS022 otherwise). The `c` target
 needs a C compiler instead (`cc`, `gcc`, `clang`, a versioned `gcc-13`, `TRUESTAR_CC`, or the `ziglang`

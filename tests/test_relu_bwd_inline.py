@@ -98,7 +98,7 @@ def _perm(cp):
 @pytest.mark.parametrize("dt,opt", [(torch.bfloat16, "sgd"), (torch.float16, "sgd"), (torch.bfloat16, "adamw")])
 def test_the_relu_backward_runs_inside_its_batch_norm_backward_with_the_same_bits(dt, opt, monkeypatch):
     torch.backends.cuda.matmul.allow_tf32 = False
-    monkeypatch.setenv("TRUESTAR_WGRAD_STREAM", "0")
+    monkeypatch.setattr("truestar.compiler.runtime.WGRAD_STREAM", False)
     monkeypatch.setenv("TRUESTAR_FUSE_SKIP", "reduce_same16,clrecomp")
     off = CompiledTrainStep(_step(dt, opt), "cuda", "float32")
     monkeypatch.delenv("TRUESTAR_FUSE_SKIP")

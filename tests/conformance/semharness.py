@@ -48,12 +48,23 @@ _DT_NAME = {torch.float64: "f64", torch.float32: "f32", torch.float16: "f16", to
 
 @functools.lru_cache(maxsize=None)
 def executor(name: str):
-    """The executor named ``name``: "ref" (float64 reference), "cpu", "cpu16", "cpubf16"."""
+    """The executor named ``name``: "ref" (float64 reference), "cpu", "cpu16", "cpubf16", "cuda"
+    (the compiled CUDA executor, float32)."""
     if name == "ref":
         return None
     from truestar.compiler import CompiledExecutor
+    if name == "cuda":
+        return CompiledExecutor("cuda", "float32")
     dtype = {"cpu": "float32", "cpu16": "float16", "cpubf16": "bfloat16"}[name]
     return CompiledExecutor("cpu", dtype)
+
+
+def _to_cpu(out):
+    if isinstance(out, torch.Tensor):
+        return out.cpu()
+    if isinstance(out, (tuple, list)):
+        return type(out)(_to_cpu(o) for o in out)
+    return out
 
 
 def native(fn: Callable, *inputs: torch.Tensor, executor: str = "ref"):
@@ -72,7 +83,11 @@ def native(fn: Callable, *inputs: torch.Tensor, executor: str = "ref"):
 
 
 def run(fn: Callable, *inputs: torch.Tensor, executor: str = "ref"):
-    """Run ``fn`` on ``inputs`` through ``executor``; returns what the native function returns."""
+    """Run ``fn`` on ``inputs`` through ``executor``; returns what the native function returns. The
+    "cuda" executor gets its tensor inputs on the GPU and returns its tensors on the CPU."""
+    if executor == "cuda":
+        dev = [x.cuda() if isinstance(x, torch.Tensor) else x for x in inputs]
+        return _to_cpu(native(fn, *dev, executor=executor)(*dev))
     return native(fn, *inputs, executor=executor)(*inputs)
 
 

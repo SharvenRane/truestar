@@ -55,6 +55,7 @@ nav:
       - Serve a model: tutorials/serve.md
       - Distributed training: tutorials/distributed.md
       - Export and deploy: tutorials/export.md
+      - Any shape, any branch: tutorials/any_shape.md
   - API reference:
       - Overview: api/index.md
       - truestar: api/truestar.md
@@ -109,6 +110,7 @@ nav:
       - Numerics bisect and bits gate: BISECT.md
       - Vendor migration audit: MIGRATE_CHECK.md
       - Evaluation certificates: EVAL_CERT.md
+      - Agent run replay and zero spread evals: REPLAY.md
       - Derived tolerances: TOLERANCE.md
       - How speed is measured: BENCHMARKING.md
       - Export and run: EXPORT.md
@@ -131,7 +133,9 @@ nav:
       - Speculative decoding: SPEC_DECODE.md
       - Live checks (exact redundancy): LIVE.md
       - Checksums and tripwires on every call: CHECKSUMS.md
-  - For AI agents: AGENT_INTERFACE.md
+  - For AI agents:
+      - Agent interface: AGENT_INTERFACE.md
+      - MCP server: MCP_SERVER.md
   - Libraries:
       - Native front end: FRONTEND.md
       - Layers (truestar.nn): NN.md
@@ -161,6 +165,7 @@ nav:
       - AMD GPUs (ROCm): ROCM.md
       - Integer reference: INTREF.md
       - Deployed artifacts: CONFORM.md
+      - Evidence report: EVIDENCE_REPORT.md
       - llama.cpp: CONFORM_LLAMACPP.md
       - TPU battery: TPU.md
       - GPU serving engines: CONFORM_SERVING.md

@@ -52,6 +52,11 @@ PINNED = {
     # expm1 (2026-12-07): all 65,536 inputs of each format against mpmath, 0 mismatches
     "bfloat16/expm1": "289ef2f4b124cec97810d4997b1a8aede719ffddbf04507bb4ba30727a7bddeb",
     "float16/expm1": "326c848cd664bc0a76cb6b15874968469eee9ac812501bab9d15c288c8ecf5b1",
+    # cos and sin (05-27a, scripts/roundonce_measure.py trig on box L): 0 mismatches against mpmath
+    "bfloat16/cos": "c03706af8323147b7c1987b0d63a52b3c48132a0c7d8a804ccca3690cc6e46f3",
+    "float16/cos": "04631c5d39cd6ac2e07922ac9783f7bb135613652daaddbb9a95c73519e75c1f",
+    "bfloat16/sin": "05a1a1f07a7434037f826b67588e60439c079189ec7f81fae0ce662fd41c144d",
+    "float16/sin": "64be3022e5c203f44ed9e22270da52971b3022d0efb0f2a86e77a9a90756c2e3",
 }
 
 
@@ -134,6 +139,12 @@ HARD = {
     "sigmoid": [0.0, -0.0, 16.635532, 17.0, -87.33654, -103.27893, -104.0, 88.72283, 1e-8],
     "expm1": [0.0, -0.0, 1e-45, 1e-38, 1e-8, 0.5, 0.49999997, -0.5, 1.0, -17.32868, -38.0, 88.72283,
               88.72284, -0.0010005003],
+    # cos and sin (05-27a): the quadrant switches near pi/4, cancellation near k pi/2, RoPE sized
+    # angles, the domain edge 2^24 (its neighbours above are NaN by definition)
+    "cos": [0.0, -0.0, 1e-45, 2.4414062e-4, 0.7853982, 1.5707964, 3.1415927, 4.712389, 355.0, 511.0,
+            1000.0, 16777216.0],
+    "sin": [0.0, -0.0, 1e-45, 1e-20, 2.4414062e-4, 0.7853982, 1.5707964, 3.1415927, 6.2831855, 355.0,
+            511.0, 16777216.0],
 }
 
 
@@ -203,8 +214,8 @@ def test_dtype_refusals():
     with pytest.raises(R.RoundOnceError) as e:
         R.exp(torch.zeros(3), dtype=torch.float64)
     assert e.value.code == "TS1091"
-    with pytest.raises(R.RoundOnceError) as e:
-        R.apply("cos", torch.zeros(3))
+    with pytest.raises(R.RoundOnceError) as e:      # cos had no form until 0.7 (05-27a); pow has none
+        R.apply("pow", torch.zeros(3))
     assert e.value.code == "TS1092"
 
 
@@ -423,7 +434,7 @@ def test_metal_round_once_kernels_are_verified_and_a_break_is_caught():
         bad(x=xt)
 
 
-def test_float64_buffers_and_ops_without_a_form_are_refused():
+def test_float64_buffers_and_ops_without_a_form_are_refused(monkeypatch):
     with pytest.raises(R.RoundOnceError) as e:
         K.compile(_unary_kernel("exp", "float64"), "cpu", math="round_once")
     assert e.value.code == "TS1091"
@@ -431,9 +442,12 @@ def test_float64_buffers_and_ops_without_a_form_are_refused():
     i = K.axis("i", N)
     xb = K.buffer("x", (N,), "float32")
     k = K.kernel("ro_cos", [K.output("y", (i,), ir.Unary("cos", xb[i]))])
+    # since 0.7 (05-27a) every unary IR op has a round once form, so the refusal is checked with cos
+    # taken out of the covered list (as it was before 05-27a)
+    monkeypatch.setattr(R, "FUNCTIONS", tuple(f for f in R.FUNCTIONS if f != "cos"))
     with pytest.raises(R.RoundOnceError) as e:
         K.compile(k, "cpu", math="round_once")
-    assert e.value.code == "TS1092"
+    assert e.value.code == "TS1092" and "cos" in str(e.value)
 
 
 @needs_cuda

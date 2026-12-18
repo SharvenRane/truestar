@@ -453,7 +453,7 @@ def run_ts_torch_like(out, fw, rows_filter):
 
                 def run(cfg, a=a, b=b, bl=bl, lp=lp, v=v, fused=fused, o_buf=o_buf):
                     return G32.matmul(a, b, b_layout=bl, precision=lp, bias=v, relu=fused, config=cfg, out=o_buf)
-                cfg, _tried, _bits = BLG.lumen_tune32(lk, run, o_buf, M)
+                cfg, _tried, _bits = BLG.lumen_tune32(lk, run, o_buf, M, N, K)
                 sides["lumen"] = (lambda run=run, cfg=cfg: run(cfg),
                                   f"truestar.lumen.gemm_f32.matmul precision {lp} config {cfg} "
                                   f"(bench_lumen_gemm.lumen_tune32)" + ("; mlp epilogue fused" if fused else ""))

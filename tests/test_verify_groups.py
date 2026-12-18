@@ -383,10 +383,17 @@ def test_noise_verdict_replays_in_output_groups_with_the_same_verdicts(monkeypat
     and float32 output held together; the 94M Llama step reached the 8 GB cap there and fell back
     with TS1655). After, with groups forced: no interpreter run of the noise verdict keeps all the
     outputs, and every noise bound row (error, bar, float32 error, level, cuts) is the one of the
-    whole replay; the step passes."""
+    whole replay; the step passes.
+
+    The unforced pass is the whole replay only when the host has room for it (_reference_groups
+    reads the memory the host has left): the host is pinned roomy here, so the test does not depend
+    on what other processes hold (the 0.6 GPU gate, three workers on an 8 vCPU box: about 0.9 GB left,
+    the unforced pass split into groups, `assert 16 in [3, 3, 1, ...]`)."""
     from truestar.compiler import compile_program
     from truestar.compiler import runtime as R
     monkeypatch.setenv("TRUESTAR_COMPILE_CACHE", "0")
+    monkeypatch.delenv("TRUESTAR_VERIFY_RESERVE_MB", raising=False)
+    monkeypatch.setattr(TL, "_host_available", lambda: 64 << 30)
     torch.manual_seed(0)
     m = nn.Sequential(nn.Linear(64, 64), nn.ReLU(), nn.Linear(64, 10)).eval()
     x, y = torch.randn(8, 64), torch.randint(0, 10, (8,))
@@ -420,3 +427,15 @@ def test_noise_verdict_replays_in_output_groups_with_the_same_verdicts(monkeypat
     assert len(whole) == len(parts)
     for a, b in zip(whole, parts):
         _same_row(a, b)
+
+
+def test_the_noise_replay_test_holds_on_a_host_with_less_left_than_the_reserve(monkeypatch):
+    """Fails before: the host as the 0.6 GPU gate's load left it (0.89 to 1.01 GB available against
+    the 1 GB verify reserve; here the reserve is set 16 GB above what this host has, a margin that
+    holds while other processes come and go), the test above saw its unforced pass split into groups
+    (assert 16 in [3, 3, 1, 1, 4, 4, ...], the gate's text)."""
+    avail = TL._host_available()
+    if avail is None:
+        pytest.skip("no host memory reading on this platform")
+    monkeypatch.setenv("TRUESTAR_VERIFY_RESERVE_MB", str(avail // 2**20 + 16384))
+    test_noise_verdict_replays_in_output_groups_with_the_same_verdicts(monkeypatch)

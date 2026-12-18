@@ -1,7 +1,8 @@
 """The bits column of docs/SWITCHES.md, measured: each switch on against off on a representative
 program, compared bit for bit (truestar/switches.py says which result each row records).
 
-* TRUESTAR_ROW_OUTPUTS, TRUESTAR_MULTI_OUTPUT: three steps of a Llama style training step (bfloat16
+* compiler.lower ROW_OUTPUTS and MULTI_OUTPUT (module flags since 0.7): three steps of a Llama style
+  training step (bfloat16
   autocast, AdamW; RMSNorm, grouped query attention with rotary positions, SwiGLU), the heads and the
   carried state after them; on CUDA with the default against 0, on the CPU backend with all
   against 0 (row outputs there with view fusion and several outputs all on both sides).
@@ -42,14 +43,17 @@ def _has_gpu():
 
 CUDA = _has_gpu()
 gpu = pytest.mark.skipif(not CUDA, reason="needs CUDA and Triton")
-SWITCHES = ("TRUESTAR_ROW_OUTPUTS", "TRUESTAR_MULTI_OUTPUT", "TRUESTAR_ATTENTION_LSE", "TRUESTAR_DECODE_FUSION",
-            "TRUESTAR_VIEW_FUSION", "TRUESTAR_ROW_FUSION", "TRUESTAR_FUSE_SKIP")
+SWITCHES = ("TRUESTAR_ATTENTION_LSE", "TRUESTAR_DECODE_FUSION", "TRUESTAR_ROW_FUSION", "TRUESTAR_FUSE_SKIP")
+# module flags of compiler/lower.py, "1" by default (environment switches until 0.7)
+FLAGS = ("ROW_OUTPUTS", "MULTI_OUTPUT", "VIEW_FUSION")
 
 
 @pytest.fixture(autouse=True)
 def _defaults(monkeypatch):
     for k in SWITCHES:
         monkeypatch.delenv(k, raising=False)
+    for k in FLAGS:
+        monkeypatch.setattr("truestar.compiler.lower." + k, "1")
 
 
 def _words(t: torch.Tensor) -> torch.Tensor:
@@ -72,15 +76,22 @@ def _diff(a, b) -> str:
 
 
 def _train(make, data, device, env, monkeypatch):
+    """``env``: TRUESTAR_ switches and FLAGS names (set on compiler.lower) for this build."""
     for k, v in env.items():
-        monkeypatch.setenv(k, v)
+        if k in FLAGS:
+            monkeypatch.setattr("truestar.compiler.lower." + k, v)
+        else:
+            monkeypatch.setenv(k, v)
     cs = CompiledTrainStep(make(), device)
     heads = []
     for x, y in data:
         heads += [h.clone() for h in cs(x.to(device), y.to(device), lr=1e-3)]
     state = [t.clone() for _, t in sorted(cs.carried_state().items())]
     for k in env:
-        monkeypatch.delenv(k)
+        if k in FLAGS:
+            monkeypatch.setattr("truestar.compiler.lower." + k, "1")
+        else:
+            monkeypatch.delenv(k)
     return heads + state, cs
 
 
@@ -104,17 +115,16 @@ def _llama(layers=1):
 def test_row_outputs_keep_the_bits_cuda(monkeypatch):
     make, data = _llama(layers=2)
     on, cs_on = _train(make, data, "cuda", {}, monkeypatch)
-    off, cs_off = _train(make, data, "cuda", {"TRUESTAR_ROW_OUTPUTS": "0"}, monkeypatch)
-    assert _kernels(cs_on) < _kernels(cs_off)            # the switch changed the plan
+    off, cs_off = _train(make, data, "cuda", {"ROW_OUTPUTS": "0"}, monkeypatch)
+    assert _kernels(cs_on) < _kernels(cs_off)            # the flag changed the plan
     assert _diff(on, off) == ""
-    assert sw.SWITCHES["TRUESTAR_ROW_OUTPUTS"].bits == "same"
 
 
 def test_row_outputs_keep_the_bits_on_the_cpu_backend(monkeypatch):
     make, data = _llama(layers=1)
-    views = {"TRUESTAR_VIEW_FUSION": "all", "TRUESTAR_MULTI_OUTPUT": "all"}   # what row outputs need on the CPU
-    on, cs_on = _train(make, data[:2], "cpu", {**views, "TRUESTAR_ROW_OUTPUTS": "all"}, monkeypatch)
-    off, cs_off = _train(make, data[:2], "cpu", {**views, "TRUESTAR_ROW_OUTPUTS": "0"}, monkeypatch)
+    views = {"VIEW_FUSION": "all", "MULTI_OUTPUT": "all"}   # what row outputs need on the CPU
+    on, cs_on = _train(make, data[:2], "cpu", {**views, "ROW_OUTPUTS": "all"}, monkeypatch)
+    off, cs_off = _train(make, data[:2], "cpu", {**views, "ROW_OUTPUTS": "0"}, monkeypatch)
     assert _kernels(cs_on) < _kernels(cs_off)
     assert _diff(on, off) == ""
 
@@ -123,16 +133,15 @@ def test_row_outputs_keep_the_bits_on_the_cpu_backend(monkeypatch):
 def test_several_outputs_keep_the_bits_cuda(monkeypatch):
     make, data = _llama(layers=2)
     on, cs_on = _train(make, data, "cuda", {}, monkeypatch)
-    off, cs_off = _train(make, data, "cuda", {"TRUESTAR_MULTI_OUTPUT": "0"}, monkeypatch)
+    off, cs_off = _train(make, data, "cuda", {"MULTI_OUTPUT": "0"}, monkeypatch)
     assert _multi(cs_on) > _multi(cs_off)
     assert _diff(on, off) == ""
-    assert sw.SWITCHES["TRUESTAR_MULTI_OUTPUT"].bits == "same"
 
 
 def test_several_outputs_keep_the_bits_on_the_cpu_backend(monkeypatch):
     make, data = _llama(layers=1)
-    on, cs_on = _train(make, data[:2], "cpu", {"TRUESTAR_MULTI_OUTPUT": "all"}, monkeypatch)
-    off, cs_off = _train(make, data[:2], "cpu", {"TRUESTAR_MULTI_OUTPUT": "0"}, monkeypatch)
+    on, cs_on = _train(make, data[:2], "cpu", {"MULTI_OUTPUT": "all"}, monkeypatch)
+    off, cs_off = _train(make, data[:2], "cpu", {"MULTI_OUTPUT": "0"}, monkeypatch)
     assert _multi(cs_on) > _multi(cs_off) == 0
     assert _diff(on, off) == ""
 

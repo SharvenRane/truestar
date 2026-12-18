@@ -270,7 +270,9 @@ def main(argv: Optional[List[str]] = None) -> int:
     ap.add_argument("--device", default="cpu", help="where requests are recorded: cpu or cuda[:i]")
     ap.add_argument("--verify-device", default=None, help="where verifies replay, default --device")
     ap.add_argument("--dtype", default="float32", choices=("float32", "float16", "bfloat16"))
-    ap.add_argument("--json", dest="json_path")
+    from ..outflags import add_json_out
+
+    add_json_out(ap, help="also write the cost table as JSON here")
     a = ap.parse_args(argv)
     return run_cost(a.quick, a.repeats, not a.no_memory, a.json_path, a.device, a.verify_device, a.dtype)
 

@@ -295,7 +295,7 @@ run on it.
 ## Run it
 
 ```
-truestar fingerprint --json mine.json --fresh-cache
+truestar fingerprint --json-out mine.json --fresh-cache
 truestar fingerprint compare theirs.json mine.json
 ```
 

@@ -27,7 +27,6 @@ offsets within 32 bits. Anything else keeps the Triton kernel (route_conv).
 from __future__ import annotations
 
 import hashlib
-import os
 import threading
 from dataclasses import dataclass
 from typing import Dict, List, Optional, Tuple
@@ -1007,16 +1006,21 @@ def pick_config(geo: ConvGeom) -> TapConfig:
     return DEFAULT if geo.C % DEFAULT.BK == 0 else TapConfig(128, 64, 32, 2, 2, 4, fragpipe=True)
 
 
+# Which 16 bit tap mode convs run on the tap conv (the same bits either way): "measured" (the layers of
+# LAYER_CONFIGS), "all" (every shape it takes: the tests' setting) or "off" (the Triton kernels, for timing).
+ROUTE = "measured"
+
+
 def enabled() -> bool:
-    """TRUESTAR_LUMEN_CONV (default 1): bf16 / fp16 tap mode convs of the measured layers
-    (LAYER_CONFIGS) run on the tap conv (same bits); "all": every conv the tap conv takes."""
-    return os.environ.get("TRUESTAR_LUMEN_CONV", "1").strip().lower() not in ("0", "off", "no", "false")
+    """ROUTE is not "off": bf16 / fp16 tap mode convs of the measured layers (LAYER_CONFIGS) run on
+    the tap conv (same bits); "all": every conv the tap conv takes."""
+    return ROUTE != "off"
 
 
 def route_all() -> bool:
-    """TRUESTAR_LUMEN_CONV=all: route every shape the tap conv takes, not only the measured layers
-    (the tests' setting: the bits are the same, only the speed of an unmeasured shape is unknown)."""
-    return os.environ.get("TRUESTAR_LUMEN_CONV", "1").strip().lower() == "all"
+    """ROUTE == "all": route every shape the tap conv takes, not only the measured layers (the
+    tests' setting: the bits are the same, only the speed of an unmeasured shape is unknown)."""
+    return ROUTE == "all"
 
 
 class _Prep:
@@ -1174,7 +1178,7 @@ def _subclass(cls: type) -> type:
 
 
 def route_conv(tk, opts: Dict):
-    """Hook of kernel.compile (TRUESTAR_LUMEN_CONV, default on): a compiled Triton conv kernel whose
+    """Hook of kernel.compile (ROUTE, default on): a compiled Triton conv kernel whose
     plan conv_form accepts runs its launches on the tap conv, per signature (one the layout rules
     refuse stays on Triton). The tap conv sums every output in the Triton kernel's order, so the bits
     are the same either way (tests/test_lumen_conv.py); the first call float64 check runs as for

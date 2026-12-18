@@ -25,7 +25,6 @@ See docs/AUTODIFF.md and ``grad_rules.py``.
 
 from __future__ import annotations
 
-import os
 from typing import Any, Callable, Dict, List, Optional, Sequence, Set, Union
 
 import torch
@@ -378,19 +377,22 @@ def grad(program: Program, wrt: Sequence[Union[str, Value]], of: Optional[Sequen
     return out
 
 
-# Pointwise ops whose float32 cotangent TRUESTAR_PW_GRAD16=1 rounds to the 16 bit dtype of an operand.
+# Pointwise ops whose float32 cotangent PW_GRAD16 rounds to the 16 bit dtype of an operand.
 PW_GRAD16_OPS = frozenset({"mul", "add", "sub", "neg", "cat", "silu", "gelu", "relu", "sigmoid", "tanh"})
+# The 16 bit pointwise backward policy (PLAN_06 M9 fix b): off by default, an owner decision because
+# it changes bits and the verified numbers; True turns it on (keyed in the program record as pw_grad16).
+PW_GRAD16 = False
 
 
 def pw_grad16_on() -> bool:
-    """TRUESTAR_PW_GRAD16=1 (default 0): the 16 bit pointwise backward policy (PLAN_06 M9 fix b, an
+    """PW_GRAD16 (default False): the 16 bit pointwise backward policy (PLAN_06 M9 fix b, an
     owner decision because it changes bits and the verified numbers)."""
-    return os.environ.get("TRUESTAR_PW_GRAD16", "0").strip().lower() in ("1", "on", "true", "yes")
+    return bool(PW_GRAD16)
 
 
 def _pw_grad16(n, g):
     """The 16 bit dtype the cotangent ``g`` of a pointwise node is rounded to before its rule runs, or
-    None. Only with TRUESTAR_PW_GRAD16=1: a float32 cotangent of a pointwise op (PW_GRAD16_OPS) that
+    None. Only with PW_GRAD16 on: a float32 cotangent of a pointwise op (PW_GRAD16_OPS) that
     reads a float16 or bfloat16 operand of the output's rank (a mixed precision step's rotary
     embedding, a 16 bit product times a float32 table) is held in that dtype, so the backward's
     pointwise kernels move 16 bit gradients, as a step whose forward ran those ops in 16 bit would.

@@ -25,8 +25,8 @@ outputs and every reduction runs inside one iteration in a fixed order (kernel/c
 the layer only decides which thread runs an iteration. tests/test_cpu_threads.py runs the same
 programs under every layer that loads (workqueue, omp, tbb) and compares the output bytes.
 
-``TRUESTAR_CPU_LAUNCH_LOCK=1`` takes the lock on any layer (to compare); ``0`` never takes it, which
-is only safe when a single thread calls compiled CPU programs.
+``LAUNCH_LOCK = True`` takes the lock on any layer (to compare); ``False`` never takes it, which is
+only safe when a single thread calls compiled CPU programs. Set it before the first compiled CPU call.
 """
 
 from __future__ import annotations
@@ -36,6 +36,7 @@ import threading
 import warnings
 
 LOCK = threading.RLock()
+LAUNCH_LOCK = None    # None: the lock on numba's workqueue layer only; True or False forces it (measurements)
 # None: not decided yet (call ensure()); True: every parallel launch takes LOCK; False: no lock
 SERIAL = [None]
 _INIT = threading.Lock()
@@ -79,8 +80,7 @@ def ensure() -> bool:
         if SERIAL[0] is not None:
             return SERIAL[0]
         _launch()
-        force = os.environ.get("TRUESTAR_CPU_LAUNCH_LOCK", "").strip()
-        serial = LAYER[0] == "workqueue" if force not in ("0", "1") else force == "1"
+        serial = LAYER[0] == "workqueue" if LAUNCH_LOCK is None else bool(LAUNCH_LOCK)
         if serial and LAYER[0] == "workqueue":
             warnings.warn(
                 "[TS1835] numba runs on its workqueue threading layer (TBB and OpenMP did not load"

@@ -2,7 +2,7 @@
 layer that no per layer table names takes a tile chosen by its shape class (kernel size, stride,
 channel and pixel bands) instead of the one class default tile. Speed only: every tile the rules give
 keeps the bits of the residue kernels (input gradient) and of the class default (weight gradient), on
-the layers of resnet50 and on shapes in no table. TRUESTAR_CONV_TILE_RULE=0 keeps the class default."""
+the layers of resnet50 and on shapes in no table. conv_bwd.TILE_RULE off keeps the class default."""
 
 import pytest
 import torch
@@ -31,7 +31,7 @@ def _key(C, O, k, s, H):
 
 
 def test_the_rules_fill_only_layers_no_table_names(monkeypatch):
-    monkeypatch.setenv("TRUESTAR_CONV_TILE_RULE", "1")
+    monkeypatch.setattr("truestar.compiler.conv_bwd.TILE_RULE", True)
     for C, O, k, s, H in SHAPES:
         t = CB.dgrad_rule("b16", _key(C, O, k, s, H))
         assert t is None or len(t) == 8
@@ -48,9 +48,9 @@ def test_the_rules_fill_only_layers_no_table_names(monkeypatch):
 
 def test_the_switch_off_keeps_the_class_default(monkeypatch):
     key = _key(256, 64, 1, 1, 56)
-    monkeypatch.setenv("TRUESTAR_CONV_TILE_RULE", "1")
+    monkeypatch.setattr("truestar.compiler.conv_bwd.TILE_RULE", True)
     on = CB.fwd_dgrad_config(torch.bfloat16, False, key, 1, 1)
-    monkeypatch.setenv("TRUESTAR_CONV_TILE_RULE", "0")
+    monkeypatch.setattr("truestar.compiler.conv_bwd.TILE_RULE", False)
     off = CB.fwd_dgrad_config(torch.bfloat16, False, key, 1, 1)
     assert off == tuple(CB._TILES["b16"]) + (False, False, False)
     assert on == (CB.dgrad_rule("b16", key) or off)
@@ -69,9 +69,9 @@ def test_rule_tiles_keep_the_bits(shape, monkeypatch):
     g = torch.randn(4, O, OH, OH, device="cuda", generator=gen).to(torch.bfloat16)
     w = (torch.randn(O, C, k, k, device="cuda", generator=gen) / (C * k * k) ** 0.5).to(torch.bfloat16)
     ref = CB.conv_input_grad(g, w, (H, H), s, p, 1, impl="residue")
-    monkeypatch.setenv("TRUESTAR_CONV_TILE_RULE", "0")
+    monkeypatch.setattr("truestar.compiler.conv_bwd.TILE_RULE", False)
     wref = CB.conv_weight_grad(x, g, (k, k), s, p, 1)
-    monkeypatch.setenv("TRUESTAR_CONV_TILE_RULE", "1")
+    monkeypatch.setattr("truestar.compiler.conv_bwd.TILE_RULE", True)
     for gl in (g, g.contiguous(memory_format=torch.channels_last)):
         assert torch.equal(CB.conv_input_grad(gl, w, (H, H), s, p, 1), ref)
     assert torch.equal(CB.conv_weight_grad(x, g, (k, k), s, p, 1), wref)

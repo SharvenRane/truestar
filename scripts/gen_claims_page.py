@@ -59,9 +59,19 @@ def demo_rows() -> List[List[str]]:
             f"{runs}; torch {d['torch']}; {d['processor']}",
             f"[{p.name}]({'../' + _rel(p)})",
         ])
-    rows.append(["same demo on a GPU: hash equal to the CPU hash, check refuses on cuda", PENDING,
-                 "CUDA or ROCm device", PENDING])
+    gpu = any(str(r.get("device", "")).startswith("cuda") for p in DEMO.glob("*.json") for r in _load(p)["runs"])
+    if not gpu:      # the GPU row stays PENDING until a measured file holds a cuda run (OWEDREC 05-28)
+        rows.append(["same demo on a GPU: hash equal to the CPU hash, check refuses on cuda", PENDING,
+                     "CUDA or ROCm device", PENDING])
     return rows
+
+
+def _sentinel_kind(d: dict) -> str:
+    """cuda, rocm, xla or cpu: the library family a sentinel file measured."""
+    dev = str(d.get("device", ""))
+    if dev.startswith("cuda"):
+        return "rocm" if d.get("libraries", {}).get("hip") else "cuda"
+    return "xla" if dev.startswith("xla") else "cpu"
 
 
 # ----------------------------------------------------------------------------- sentinel (0.5 row 05-22)
@@ -94,8 +104,11 @@ def sentinel_rows() -> List[List[str]]:
                 f"{d['device']}; torch {lib.get('torch')}; {lib.get('processor')}",
                 f"[{p.name}]({'../' + _rel(p)})",
             ])
-    for dev in ("cuda (cuBLAS, cuDNN, flash attention)", "ROCm (hipBLASLt, MIOpen, AOTriton)", "xla (JAX)"):
-        rows.append([f"installed library within the float64 bound; planted bugs refused", PENDING, dev, PENDING])
+    measured = {_sentinel_kind(_load(p)) for p in SENT.glob("*.json")}
+    for kind, dev in (("cuda", "cuda (cuBLAS, cuDNN, flash attention)"), ("rocm", "ROCm (hipBLASLt, MIOpen, AOTriton)"),
+                      ("xla", "xla (JAX)")):
+        if kind not in measured:     # PENDING until a measured file of that family exists
+            rows.append([f"installed library within the float64 bound; planted bugs refused", PENDING, dev, PENDING])
     return rows
 
 

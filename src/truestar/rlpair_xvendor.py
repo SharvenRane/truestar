@@ -13,8 +13,10 @@ over the kept vocabulary, the k1 and k3 estimates over the drawn tokens, and the
 on the same kind of device. ``--mode eager`` runs the same model source eagerly through PyTorch, the
 baseline. ``--mode same_bits`` adds the cross vendor mode (``same_bits=True``, docs/CROSS_VENDOR.md),
 which compiles every kernel with round once math; the built in policy is a RoPE decoder whose rotary
-tables use cos and sin, which have no round once form, so same_bits refuses it before anything
-compiles (TS1092, ``same_bits_blockers``). Round once cos and sin are planned for 0.5.
+tables use cos and sin, evaluated round once since 0.7 (ROADMAP 05-27a, kernel/roundonce.py, for angles
+up to 2^24). same_bits runs on GPUs (NVIDIA, AMD) through Triton; on the CPU it is refused (TS1330).
+A policy with another op without a round once form is refused before anything compiles (TS1092,
+``same_bits_blockers``).
 
 Exit codes of ``--score``: 0 every logit and logprob bitwise equal (KL exactly 0), 1 a difference
 (TS1833), 2 a refused or unreadable file.
@@ -43,7 +45,7 @@ class RolloutFileError(ValueError):
 
     Args:
         code: the TS code (TS023 bad file or arguments, TS1831 the weights differ, TS1092 same_bits
-            asked for a policy with an op that has no round once form).
+            asked for a policy with an op that has no round once form, TS1330 same_bits on the CPU).
         message: what was refused.
     """
 
@@ -58,7 +60,7 @@ class Setup:
 
     Args:
         dtype: "float32", "bfloat16" or "float16".
-        mode: "policy" (default), "eager" or "same_bits" (refused for a policy with RoPE, TS1092).
+        mode: "policy" (default), "eager" or "same_bits" (GPU only, TS1330 on the CPU).
         rows: prompts in the batch.
         steps: tokens generated after each prompt.
         seed: weights, prompts and draws all derive from it.
@@ -169,7 +171,8 @@ def round_once_blockers(program) -> List[Dict[str, str]]:
     """The nodes of an IR program whose op has no round once form (same_bits mode cannot compile them).
 
     An op counts when it is a kernel unary op that round once math neither certifies
-    (``kernel.roundonce.FUNCTIONS``) nor computes exactly natively (``NATIVE_EXACT``): today cos and sin.
+    (``kernel.roundonce.FUNCTIONS``) nor computes exactly natively (``NATIVE_EXACT``). Since round once
+    cos and sin exist (05-27a) a RoPE decoder has none.
     Nested programs in a node's attributes (control flow bodies) are searched too.
 
     Args:
@@ -199,7 +202,7 @@ def same_bits_blockers(model) -> Dict[str, List[Dict[str, str]]]:
     """Per onpolicy program of ``model`` (train, step), the ops ``--mode same_bits`` cannot compile.
 
     Builds the IR of the trainer's and the sampler's programs (no kernel is compiled) and runs
-    ``round_once_blockers`` on each. A RoPE decoder lists the cos and sin of its rotary table.
+    ``round_once_blockers`` on each. A RoPE decoder lists none (round once cos and sin).
 
     Args:
         model: a ``truestar.models.DecoderLM``.
@@ -231,16 +234,17 @@ def refuse_same_bits(model) -> None:
     ops = sorted({b["op"] for bl in found.values() for b in bl})
     where = "; ".join(f"{name} program: {', '.join(sorted({b['op'] for b in bl}))}, first at %{bl[0]['value']}"
                       for name, bl in found.items())
-    rope = " (the rotary position tables of a RoPE decoder)" if set(ops) <= {"cos", "sin"} else ""
     raise RolloutFileError(
-        "TS1092", f"--mode same_bits cannot compile this policy: it uses {', '.join(ops)}{rope}, which have "
-                  f"no round once form ({where}). same_bits mode does not yet support RoPE decoders "
-                  f"(round once cos and sin are planned for 0.5); use --mode policy (docs/RL_PAIR.md)")
+        "TS1092", f"--mode same_bits cannot compile this policy: it uses {', '.join(ops)}, which have "
+                  f"no round once form ({where}); use --mode policy (docs/RL_PAIR.md)")
 
 
 def _executor(setup: Setup, device: str):
     if setup.mode == "eager":
         return "torch"
+    if setup.mode == "same_bits" and device == "cpu":
+        raise RolloutFileError("TS1330", "--mode same_bits runs on GPUs (NVIDIA, AMD) through Triton, not on "
+                                         "the CPU; use --device cuda, or --mode policy (docs/RL_PAIR.md)")
     from .compiler import CompiledExecutor
     return CompiledExecutor(device, setup.dtype, policy_invariant=True, same_bits=setup.mode == "same_bits")
 
@@ -555,8 +559,8 @@ def to_agent(rep: Optional[ScoreReport], *, rollout_meta: Optional[Dict[str, Any
         doc["next_actions"] = [] if rep.exit_code == 0 else [{
             "kind": "use_policy_mode", "command": None,
             "description": "Sample and score with --mode policy on both sides, on the same kind of device "
-                           "(CompiledExecutor(policy_invariant=True), docs/ONPOLICY.md). --mode same_bits "
-                           "(across vendors) does not yet support RoPE decoders (TS1092, planned for 0.5)."}]
+                           "(CompiledExecutor(policy_invariant=True), docs/ONPOLICY.md), or --mode same_bits "
+                           "on both sides for a pair across GPU vendors (docs/RL_PAIR.md)."}]
     else:
         doc.update({"role": "rollout", "status": "written", "exit_code": 0, "codes": [],
                     "digest": rollout_meta["digest"], "setup": rollout_meta["setup"],

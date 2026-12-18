@@ -236,7 +236,8 @@ class PolicyModel:
 
     def generate(self, params, prompts: Sequence, steps: int, temperature: float = 1.0, top_k: int = 0,
                  top_p: float = 1.0, seed: int = 0, chunk: int = 0, eos: Optional[int] = None,
-                 version: Optional[PolicyVersion] = None, logits_out: Optional[dict] = None) -> List[Rollout]:
+                 version: Optional[PolicyVersion] = None, logits_out: Optional[dict] = None,
+                 row_ids: Optional[Sequence[int]] = None) -> List[Rollout]:
         """Sample ``steps`` tokens after each prompt, rows in lockstep.
 
         Args:
@@ -252,39 +253,33 @@ class PolicyModel:
             version: the PolicyVersion of ``params``, tagged on every rollout.
             logits_out: optional dict; entry b becomes the list of the logits [V] row b's tokens were
                 drawn from, on the host (``truestar rlpair --rollout`` checks them on another machine).
+            row_ids: optional int per prompt, the row each draw is keyed by (default 0, 1, ...): a pool
+                that splits one batch over several samplers passes each prompt's index in the whole
+                batch, so a prompt draws the same tokens whichever sampler runs it.
         Returns:
             one Rollout per prompt.
         """
         prompts = [torch.as_tensor(np.asarray(p), dtype=torch.long) for p in prompts]
+        keys = list(range(len(prompts))) if row_ids is None else [int(i) for i in row_ids]
+        if len(keys) != len(prompts):
+            raise ValueError(f"[TS023] {len(keys)} row_ids for {len(prompts)} prompts")
         info = {}
 
         def pick(b, j, lg):
-            x = lg.double().numpy()
-            m = SP.sampling_mask(x, temperature, top_k, top_p) if temperature > 0 else _greedy_mask(x)
-            t = SP.draw(x, m, temperature, seed, b, j)
-            lp = SP.policy_logprobs(x[None, :], [t], temperature if temperature > 0 else 1.0,
-                                    None if m is None else m[None, :])[0]
-            info.setdefault(b, []).append((t, lp, m))
+            got = draw_token(lg, temperature, top_k, top_p, seed, keys[b], j)
+            info.setdefault(b, []).append(got)
             if logits_out is not None:
                 logits_out.setdefault(b, []).append(lg)
-            return t
+            return got[0]
 
         res = self._run(params, prompts, [steps] * len(prompts), pick, chunk, eos=eos)
         out = []
         for b, p in enumerate(prompts):
-            got = info.get(b, [])
-            toks = np.array([t for t, _, _ in got], dtype=np.int64)
-            lps = np.array([lp for _, lp, _ in got], dtype=np.float64)
-            ms = [m for _, _, m in got]
-            masks = None
-            if any(m is not None for m in ms):
-                V = self.model.vocab
-                masks = SP.pack_mask(np.stack([np.ones(V, bool) if m is None else m for m in ms]))
             rt = res["routes"][b] if res["routes"] is not None else None
+            n = len(info.get(b, []))
             if rt is not None:
-                rt = rt[:, :len(p) + len(toks) - 1].numpy()
-            out.append(Rollout(p.numpy().astype(np.int64), toks, lps, masks, rt, version,
-                               temperature if temperature > 0 else 1.0))
+                rt = rt[:, :len(p) + n - 1].numpy()
+            out.append(make_rollout(p, info.get(b, []), self.model.vocab, temperature, version, rt))
         return out
 
     def _run(self, params, prompts, steps: Sequence[int], feed: Callable, chunk: int, eos=None,
@@ -373,6 +368,31 @@ def with_fields(model, **changes):
     """A copy of a ``truestar.nn`` layer (for example a DecoderLM) with some fields changed; the
     parameter tree is unchanged when the changed fields add no parameters."""
     return model.__class__(**{**{f: getattr(model, f) for f in model.__dataclass_fields__}, **changes})
+
+
+def draw_token(lg: torch.Tensor, temperature: float, top_k: int, top_p: float, seed: int, row: int, step: int):
+    """One keyed draw from a row's logits [V]: (token, its logprob under the mask, the mask or None).
+    Shared by every sampler (``PolicyModel.generate``, ``tp.tp_generate``), so equal logits draw equal
+    tokens with equal logprobs."""
+    x = lg.double().numpy()
+    m = SP.sampling_mask(x, temperature, top_k, top_p) if temperature > 0 else _greedy_mask(x)
+    t = SP.draw(x, m, temperature, seed, row, step)
+    lp = SP.policy_logprobs(x[None, :], [t], temperature if temperature > 0 else 1.0,
+                            None if m is None else m[None, :])[0]
+    return t, lp, m
+
+
+def make_rollout(prompt, got, vocab: int, temperature: float, version, routes=None) -> "Rollout":
+    """A Rollout from a prompt and its draws (``draw_token`` results in order)."""
+    p = torch.as_tensor(np.asarray(prompt), dtype=torch.long)
+    toks = np.array([t for t, _, _ in got], dtype=np.int64)
+    lps = np.array([lp for _, lp, _ in got], dtype=np.float64)
+    ms = [m for _, _, m in got]
+    masks = None
+    if any(m is not None for m in ms):
+        masks = SP.pack_mask(np.stack([np.ones(vocab, bool) if m is None else m for m in ms]))
+    return Rollout(p.numpy().astype(np.int64), toks, lps, masks, routes, version,
+                   temperature if temperature > 0 else 1.0)
 
 
 def _greedy_mask(x: np.ndarray) -> np.ndarray:

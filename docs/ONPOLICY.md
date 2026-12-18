@@ -42,7 +42,70 @@ the vocabulary: bits that depend only on the row) over `x / temperature` with ma
 * TS1830: a sample lags the trainer's policy by more than `max_lag` steps, or carries no version.
 * TS1831: a sample's digest is not the trainer's digest at the step it names (the sampler ran other
   weights).
-* TS1832: after a delta sync the sampler's weights do not hash to the trainer's.
+* TS1832: a weight sync made from other weights than the sampler holds, or malformed (refused before
+  anything is written), or one after which the sampler's weights do not hash to the trainer's.
+* TS1834: sharded or expert parallel weights do not assemble one tree (a replica differs between
+  ranks, an expert is held by no rank).
+
+## Rollout servers (`truestar serve --rollout`)
+
+Added 2026-12-15 (ROADMAP 06-02, NVIDIA phase). The sampler can run as a server process, on the same
+`PolicyModel` programs the trainer scores with, so the trainer and its rollouts stay one model
+definition while sampling moves to other processes or machines:
+
+```bash
+truestar serve --rollout --model HuggingFaceTB/SmolLM2-135M --dtype bf16 --device cuda --port 8001 --wait-sync
+```
+
+```python
+from truestar import onpolicy as OP
+
+pool = OP.RolloutPool(["http://gpu0:8001", "http://gpu1:8001"])
+clock = OP.PolicyClock(weights)                      # the trainer's weights in the sampler dtype
+pool.sync(OP.full_delta(weights, clock.current))     # once (or pool.adopt() when the servers loaded them)
+sender = OP.DeltaSender(weights)
+rolls = pool.rollouts(prompts, 32, temperature=1.0, top_k=50, top_p=0.95, seed=step)
+lps = pm.score(weights, rolls, clock=clock)          # bitwise equal to [r.logprobs for r in rolls]
+# ... optimizer step, new weights ...
+pool.sync(sender.encode(new_weights, clock.advance(new_weights)))   # only the changed words
+```
+
+| route | what |
+|---|---|
+| `GET /v1/policy` | the version the server holds: step, digest, synced, model, dtype, device, vocab |
+| `POST /v1/weights` | a sync message (`onpolicy.pack_delta`): magic `TSWSYNC1`, a JSON header (digests, version, per leaf form and arrays), the raw arrays |
+| `POST /v1/rollouts` | prompts (token ids), steps, temperature, top_k, top_p, seed, chunk, eos, row_ids, expect_digest |
+
+Each rollout comes back with its float64 logprobs, packed masks and routes as raw little endian
+bytes (base64 in the JSON), so the bits survive the wire, and with the server's policy version. The
+pool pushes each sync to every server and checks each ends on the trainer's digest; it splits a
+batch over the servers and keys each draw by the prompt's row in the whole batch, so the pool's
+rollouts equal one server's and the in process sampler's, bit for bit. Every request names the
+digest the pool last pushed: a server that missed a sync refuses it (TS1831) instead of sampling
+from other weights. A delta names the digest it was made from; a server holding other weights
+refuses it before writing (TS1832), and `full_delta` resyncs it.
+
+Sharded trainers gather first: `gather_tp(TPPolicy, shards)` is the inverse of `TPPolicy.shard`,
+and `gather_experts(ranks)` the union of expert parallel ranks (`shard_experts` makes them); both
+copy, so the result is bitwise the unsharded tree, and every replicated tensor (norms, rotary table,
+embedding, head, router, key and value heads replicated across TP ranks) must be bitwise equal on
+every rank (TS1834).
+
+`scripts/rl_pool_e2e.py` runs the whole loop: server processes, a full sync, GRPO style updates
+(group normalized rewards, the PPO clipped surrogate with the importance weight exp(trainer minus
+sampler), AdamW on float32 masters), delta syncs and the bitwise comparison every step. The pitch is
+exactness: no throughput claim is made for the servers.
+
+Measured 2026-12-15 on an NVIDIA A10G (torch 2.15, CUDA 13.2), SmolLM2-135M, two server processes,
+4 prompts times a group of 4, 32 new tokens, top k 50, top p 0.95, 3 optimizer steps (4 policies):
+
+| sampler dtype | tokens compared | differ | importance ratio | k3 KL | delta sync per step | same tokens scored by eager PyTorch |
+|---|---|---|---|---|---|---|
+| bfloat16 | 2048 | 0 | exactly 1.0 | 0.0 | 3.2% to 4.9% of a full sync | 1639 of 2048 differ (max 0.35) |
+| float32 | 2048 | 0 | exactly 1.0 | 0.0 | 100.0% (AdamW moves every float32 word) | 1824 of 2048 differ (max 4.5e-05) |
+
+A request that expected the new policy before its sync was refused with TS1831 at every step.
+tests/test_rlpool.py repeats this with 2 steps (and a tiny checkpoint on CPU and CUDA) and prints ROW lines.
 
 ## Tensor parallel (`onpolicy.tp`)
 
@@ -54,6 +117,19 @@ roots and finish the same tree fused with the residual add (`tree_residual`, one
 CUDA). The trainer and the sampler run the segmented model too, so TP 2 and TP 4 trainer logits are
 bitwise the TP 1 trainer's and the sampler's. `tp_train_logits(..., ranks="process")` runs one
 process per rank with a gloo all gather.
+
+Sampling at TP n (added 2026-12-16): `tp_generate(model, params, prompts, steps, tp, ranks=...,
+backend="gloo" or "nccl")` decodes through the same rank programs, all gather and tree, and
+`tp_score(model, params, rollouts, tp)` is the trainer side. The decode recomputes one fixed right
+padded buffer (longest prompt plus the new tokens) every step: a slot's logits depend only on the
+slots up to it and the buffer's shape never changes, so each token is drawn from the bits the
+trainer's forward of the finished rows gives that slot. Every rank draws the same keyed tokens (the
+head is replicated); with NCCL rank r runs on cuda:r. There is no KV cache, so this is an exactness
+reference, not a fast sampler. On the CPU (f32 and bf16) rollouts sampled at TP 2 and TP 4 draw the
+same tokens as TP 1 and equal the trainer at TP 1 bitwise; a model whose row projections are plain
+halves (what a TP split of an unsegmented model computes) differs on 18 of 18 tokens.
+`scripts/rl_tp_e2e.py` runs a checkpoint with an untied head (TP needs one) at TP 2 over NCCL against
+the trainer at TP 1 on one GPU, with GRPO style updates between policies.
 
 ## The policy invariant mode
 

@@ -92,9 +92,13 @@ truestar referee demo good.jsonl                         # two CPU requests of t
 truestar referee verify good.jsonl                       # exit 0: both agree
 truestar referee demo bad.jsonl --requests 3 --tamper 1  # request 1 changed by one ulp at op 2
 truestar referee verify bad.jsonl --format agent         # exit 1: diverges at op 2 (mul), culprit log
-truestar referee record spec.json inputs.npz --log requests.jsonl --device cuda:0
-truestar referee cost --json cost.json                   # the table below, on this machine
+truestar referee record spec.json inputs.npz --log requests.jsonl --device auto   # your spec, on the GPU if any
+truestar referee verify requests.jsonl --device cpu      # an auditor's CPU: exit 0, 1 agree
+truestar referee cost --quick --json-out cost.json       # one cell; without --quick, the table below
 ```
+
+`--device auto` (every referee command takes it) is `cuda:0` when torch sees a GPU, NVIDIA or AMD on a
+ROCm build, else `cpu`.
 
 In Python, a worker logs and an auditor verifies:
 
@@ -152,8 +156,8 @@ dtype or a size that is an expression is refused with TS2601 naming the node; fl
 `tf32=True` (`--tf32`).
 
 ```bash
-truestar referee record model.tstar inputs.npz --log requests.jsonl --device cuda
-truestar referee verify requests.jsonl --device cpu
+truestar referee record model.tstar model_in.npz --log model.jsonl --device auto
+truestar referee verify model.jsonl --device cpu
 ```
 
 In Python: `spec, inputs = R.ir_inputs(program, {"x": x})`, then `R.RequestLog(path).record(spec,
@@ -192,7 +196,7 @@ next to one that only imports Truestar.
 
 Measured 2026-12-09 on a shared Intel Xeon Platinum 8488C (64 logical cores) running other
 test jobs (load 13 before, 36 after), torch 2.15.0+cpu with 1 torch thread and 1 numba thread,
-Truestar 0.4.0 (dev branch), Python 3.12.3. Raw rows: `truestar referee cost --json`.
+Truestar 0.4.0 (dev branch), Python 3.12.3. Raw rows: `truestar referee cost --json-out`.
 
 | ops | rows x width | input MB | log line MB | first record s | record s | verify fresh s | verify cold s | verify agree s | verify diverge s | rounds | hashes | one op rerun s | peak MB (import only) |
 |---|---|---|---|---|---|---|---|---|---|---|---|---|---|
@@ -253,6 +257,27 @@ of a GPU log agrees for every spec operation and every chain. Measured again aft
 CPU auditor of a GPU log reported such ops as divergent with culprit log, a true statement about the
 bits of that version.
 
+L40S and A10G rows, measured 2026-12-16 with the same command on the same versions (worker and
+auditor on the same GPU; L40S g6e.xlarge, clock locked at 1500 MHz; A10G g5.xlarge at its 1710 MHz
+default; both with 4 vCPU AMD EPYC 7R13 hosts):
+
+| record on, replay on, dtype | ops | rows x width | record s | verify fresh s | verify agree s | verify diverge s | one op CPU rerun s | peak MB (import only) | GPU MB |
+|---|---|---|---|---|---|---|---|---|---|
+| L40S, L40S, float32 | 4 | 64 x 1000 | 0.0026 | 0.42 | 0.0054 | 0.0071 | 0.0001 | 806 (518) | 0.98 |
+| L40S, L40S, float32 | 16 | 64 x 1000 | 0.010 | 0.48 | 0.013 | 0.015 | 0.0008 | 812 (518) | 0.98 |
+| L40S, L40S, float32 | 64 | 64 x 1000 | 0.041 | 0.67 | 0.045 | 0.047 | 0.0001 | 825 (518) | 0.98 |
+| L40S, L40S, float32 | 16 | 1024 x 1000 | 0.144 | 1.09 | 0.180 | 0.202 | 0.0095 | 946 (518) | 15.6 |
+| L40S, L40S, float32 | 16 | 4096 x 4096 | 4.16 | 6.27 | 5.11 | 5.60 | 0.15 | 2377 (518) | 960 |
+| L40S, L40S, float16 | 16 | 4096 x 4096 | 2.03 | 3.71 | 2.57 | 2.96 | 0.22 | 1767 (518) | 864 |
+| A10G, A10G, float32 | 16 | 1024 x 1000 | 0.161 | 1.21 | 0.203 | 0.227 | 0.012 | 959 (518) | 15.6 |
+| A10G, A10G, float32 | 16 | 4096 x 4096 | 4.41 | 7.43 | 5.56 | 6.10 | 0.19 | 2376 (518) | 960 |
+| A10G, A10G, float16 | 16 | 4096 x 4096 | 2.23 | 4.66 | 2.81 | 3.25 | 0.26 | 1766 (518) | 864 |
+
+Every row's honest replay agrees. The L40S, L4 and A10G rows are within 15 percent of each other:
+on these 4 vCPU hosts the record and the verify are bound by the host (copying every op's output back
+and hashing it, decoding the logged inputs), not by the GPU, so a faster GPU does not make the audit
+faster here. Hashing on the device is the lever if audits of large requests ever need to be cheaper.
+
 ### Across GPU generations (measured)
 
 On 2026-12-09 the same 13 logs (31 requests: the demo, float32 chains of 16 and 64 ops including a
@@ -269,9 +294,68 @@ norm or a fused float32 op of that gap. After the same bits fix (above) the CPU 
 verifies both GPUs' logs, unchanged, with 31 of 31 as expected: every honest request agrees and
 every changed request is named at its op with culprit `log`.
 
+### The audit suite (`truestar referee suite`, added 2026-12-16)
+
+The cross generation run above is now a command. `truestar referee suite record DIR` writes a fixed
+set of request logs on this device into DIR, one log per program, plus `suite.json`, a manifest of
+where they were recorded (device, device name, vendor, versions) and, per request, the op where the
+recorder planted a one ulp change (null for an honest request). `truestar referee suite verify DIR`
+replays every request wherever it runs and checks each verdict against the manifest: an honest
+request must agree bit for bit, a planted one must be named at its planted op with culprit `log`.
+Any other verdict is printed with the first op whose bits differ, which between two vendors is the
+answer to "where do they first disagree" (ROADMAP 06-09). Exit 0 when every verdict is the planted
+one, 1 when one is not, 2 for an unreadable suite.
+
+The programs: the demo; float32 chains of 16 and 64 ops (and 16 ops at 1024 x 4096); every spec
+operation in float32, float16 and bfloat16; two layer MLPs with exact products in float16, bfloat16
+and TF32, at 33 x 200 @ 200 x 136 and 33 x 1024 @ 1024 x 4096; a small IR model (linear with bias,
+silu, a constant scale, a product, layer norm, softmax, row sums, row max) logged node by node in
+float16 and bfloat16; and with `--model M.tstar --inputs I.npz` the reader's own model. `--quick`
+shrinks every shape so the whole suite records and verifies on a CPU in about a minute.
+
+`--plant-replay K` plants the fault on the other side: the verifier's own replay changes one ulp of
+op K (another element than the recorder's change). The referee must then blame the verifier: an
+honest request diverges at op K with culprit `replay`, a request the recorder planted before K still
+names the log, one planted at K names `both` (the one op CPU rerun differs from each side), one
+planted after K names the replay at K. One run shows the bisection settles a dispute in either
+direction.
+
+```
+truestar referee suite record mine --quick                # this device (auto: the GPU when torch sees one)
+truestar referee suite verify mine --device cpu           # exit 0: every verdict is the planted one
+truestar referee suite verify mine --device cpu --plant-replay 3 --log demo --log ir_mlp_float16
+truestar referee suite cross mine --out second --quick    # the one command a second device runs
+```
+
+`suite cross PEER --out DIR` is what a new device runs: it records its own suite into DIR, verifies
+the peer's suite on itself, and verifies its own suite on the CPU. Both results go to `--json-out`.
+
+Measured 2026-12-16 (torch 2.15.0+cu132, Triton 3.9.0, driver 620.70.06 on both GPUs): the full
+suite (15 logs, 37 requests, 11 of them planted) recorded on an NVIDIA L40S (g6e.xlarge, Ada sm_89)
+and on an A10G (g5.xlarge, Ampere sm_86), each verified by the other GPU and by a CPU on another
+machine (Intel Xeon Platinum 8488C, 4 threads, shared), each a fresh verify of the folder alone.
+
+| recorded on | verified on | as planted | planted ones named at their op | wall s | with `--plant-replay 3` | wall s |
+|---|---|---|---|---|---|---|
+| L40S | A10G | 37 of 37 | 11 of 11, culprit log | 142.7 | 37 of 37 (replay 31, log 4, both 2) | 31.3 |
+| L40S | Xeon CPU | 37 of 37 | 11 of 11, culprit log | 99.4 | 37 of 37 (replay 31, log 4, both 2) | 6.2 |
+| A10G | L40S | 37 of 37 | 11 of 11, culprit log | 20.2 | 37 of 37 (replay 31, log 4, both 2) | 26.0 |
+| A10G | Xeon CPU | 37 of 37 | 11 of 11, culprit log | 93.3 | 37 of 37 (replay 31, log 4, both 2) | 7.2 |
+
+Every honest request agrees bit for bit across the two GPU generations and the CPU, including the
+16 op float32 chain at 1024 x 4096 and the 33 x 1024 @ 1024 x 4096 exact products. The wall times
+are dominated by the first call of each kernel at each shape (compile plus the float64 first call
+check): the A10G verify of the L40S suite ran on a fresh box (every kernel compiled in it), while the
+L40S had compiled the same kernels for its own record just before. The replay of the 16 op 1024 x
+4096 float32 request, first calls included, took 1.27 s on the L40S, 8.0 s on the fresh A10G and 10.1
+to 11.7 s on the shared CPU; the CPU verify peaks at 876 MB resident. Dev numbers, not a benchmark.
+
 ### Across vendors
 
 Nothing in the log is NVIDIA specific: `env.vendor` records `nvidia`, `amd` or `cpu`, and verify
 replays on any device torch calls `cuda` or on the CPU. Equal bits across vendors rest on the same
 bits mode (docs/CROSS_VENDOR.md). AMD runs of this verifier wait for the AMD cloud cost check
 (ROADMAP 06-01); a log written on one vendor and verified on another needs no change to the format.
+On an AMD GPU with a ROCm build of torch the whole run is one command against an NVIDIA suite (for
+example the L40S suite measured above): `truestar referee suite cross l40s --out mi300x`. Its JSON
+lists, per program, the first op whose bits differ, if any.

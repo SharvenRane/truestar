@@ -9,7 +9,7 @@ the reader behind ``truestar.models.from_pretrained``.
     ck.names()                                      # every tensor name across every shard
     t = ck["model.layers.0.self_attn.q_proj.weight"]
     t.dtype, t.shape                                # "BF16", (4096, 4096): from the header only
-    t.raw()                                         # the stored bits, a read only view of the map
+    t.raw()                                         # the stored bits, a view of the map (private copy on write)
     t.numpy()                                       # values; BF16 and FP8 widened to float32 exactly
 
 Header checks are those of ``safetensors.read_header``: duplicate names, unknown dtypes, byte
@@ -261,7 +261,10 @@ class RawTensor:
         return self._file.path
 
     def raw(self) -> np.ndarray:
-        """The stored bits as a read only NumPy view of the memory map (a copy when unaligned)."""
+        """The stored bits as a NumPy view of the private memory map (a copy when unaligned).
+
+        A write into the view stays in this open of the file; the file on disk never changes.
+        """
         e = self._entry
         size, bits, _ = DTYPES[e.dtype]
         if e.end == e.begin:
@@ -276,13 +279,16 @@ class RawTensor:
         return widen(self.raw(), self.dtype)
 
     def torch(self):
-        """A torch tensor of the stored dtype, sharing the map's memory (read only: never write it)."""
+        """A torch tensor of the stored dtype, sharing the map's memory.
+
+        In place writes go to this process's private pages, never to the file.
+        """
         import torch
         import warnings
 
         dt = getattr(torch, TORCH_NAMES[self.dtype])
         r = self.raw()
-        with warnings.catch_warnings():   # torch warns that the map is read only; nothing writes it
+        with warnings.catch_warnings():   # torch warns on views of NumPy arrays it does not own
             warnings.simplefilter("ignore", UserWarning)
             if self.dtype == "BOOL":
                 return torch.from_numpy(r).view(torch.bool)
@@ -295,7 +301,7 @@ class RawTensor:
 
 
 class SafetensorsFile(Mapping[str, RawTensor]):
-    """One validated file. The data buffer is memory mapped read only, on first touch."""
+    """One validated file. The data buffer is memory mapped copy on write (private), on first touch."""
 
     def __init__(self, path: str):
         self.path = str(path)
@@ -303,14 +309,16 @@ class SafetensorsFile(Mapping[str, RawTensor]):
         self._buf: Optional[np.ndarray] = None
 
     def buffer(self) -> np.ndarray:
-        """The file's data part as a read only uint8 memory map, opened on first use.
+        """The file's data part as a private copy on write uint8 memory map, opened on first use.
 
         Returns:
             a NumPy uint8 array (empty for a file with no tensor data).
         """
         if self._buf is None:
+            # mode "c" (MAP_PRIVATE), as interop.load_file maps: a read only map ("r") handed to torch, which
+            # ignores NumPy's writeable flag, turned the first in place write into a leaf into SIGSEGV
             self._buf = (np.empty(0, np.uint8) if self._len == 0 else
-                         np.memmap(self.path, dtype=np.uint8, mode="r", offset=self._start, shape=(self._len,)))
+                         np.memmap(self.path, dtype=np.uint8, mode="c", offset=self._start, shape=(self._len,)))
         return self._buf
 
     def __getitem__(self, k: str) -> RawTensor:

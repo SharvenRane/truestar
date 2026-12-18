@@ -555,6 +555,28 @@ def _model_file_action(message: str, model_file: Optional[str]) -> Dict[str, Any
                            "get_inputs() returning a tensor or tuple (examples/check_model.py)."}
 
 
+def add_timing(doc: Dict[str, Any], t0: float, stages: Optional[Dict[str, float]] = None) -> Dict[str, Any]:
+    """Add the wall clock facts to an agent document under ``timing`` (elapsed_s since ``t0``, a
+    time.perf_counter value, and optional seconds per stage), so an agent can budget its next call.
+    ``timing`` is the one key that changes from run to run: anything that hashes or compares documents
+    leaves it out (the PR receipt holds it outside its sha256).
+
+    Args:
+        doc: the document (changed in place).
+        t0: time.perf_counter() when the command started.
+        stages: seconds per stage, or None.
+
+    Returns:
+        ``doc``.
+    """
+    import time
+
+    doc["timing"] = {"elapsed_s": round(time.perf_counter() - t0, 3)}
+    if stages:
+        doc["timing"]["stages"] = {k: round(float(v), 3) for k, v in stages.items()}
+    return doc
+
+
 def dumps(doc: Dict[str, Any]) -> str:
     """Strict JSON (raises on NaN or Infinity so a broken document is never emitted)."""
     return json.dumps(doc, indent=2, allow_nan=False, sort_keys=False)

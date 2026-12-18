@@ -3231,6 +3231,12 @@ def _index_put(c, a):
         ti = _reshape_if(c, ti, [1] * d + [t.type.shape[0]] + [1] * (x.type.rank - d - 1))
         ti = c.emit("expand", [ti], shape=want)
         return c.emit("scatter_add", [x, ti, _cast_if(c, vals, x.type.dtype)], dim=d)
+    if len(real) > 1:
+        out = _index_put_adjacent(c, x, real, vals)
+        if out is None:
+            _unsupported(c, f"index_put with {len(real)} index tensors is supported on neighbouring dims of fixed "
+                            "sizes with rank 1 integer indices of one length; use one index tensor")
+        return out
     if len(real) != 1:
         _unsupported(c, f"index_put with {len(real)} index tensors is not supported; use one index tensor")
     d, t = real[0]
@@ -3258,6 +3264,40 @@ def _index_put(c, a):
 
 
 _plain_index = _index
+
+
+def _index_put_adjacent(c, x: Value, real, vals: Value) -> Optional[Value]:
+    """``x[..., i0, i1, ..., ik] = values`` with k + 1 rank 1 integer indices of one length N on
+    neighbouring dims of fixed sizes (Longformer's global attention rows): the indexed dims are
+    flattened into one, the row is ``i0 * s1 * ... + i1 * ... + ik`` (a negative index counts from
+    the end, as torch reads it) and one ``index_copy`` writes the N rows. None when the form differs."""
+    dims = [d for d, _ in real]
+    if dims != list(range(dims[0], dims[0] + len(dims))):
+        return None
+    sizes = [x.type.shape[d] for d in dims]
+    if not all(isinstance(s, int) for s in sizes):
+        return None
+    lens = {t.type.shape[0] for _, t in real if t.type.rank == 1}
+    if any(t.type.rank != 1 or t.type.dtype not in (torch.int64, torch.int32) for _, t in real) or len(lens) != 1:
+        return None
+    n = lens.pop()
+    if not isinstance(n, int):
+        return None
+    d0 = dims[0]
+    row = None
+    for (_, t), size, stride in zip(real, sizes, [math.prod(sizes[i + 1:]) for i in range(len(sizes))]):
+        ti = _cast_if(c, t, torch.int64)
+        ti = c.emit("where", [c.emit("lt", [ti, c.const(0, ti)]), c.emit("add", [ti, c.const(size, ti)]), ti])
+        if stride != 1:
+            ti = c.emit("mul", [ti, c.const(stride, ti)])
+        row = ti if row is None else c.emit("add", [row, ti])
+    lead, rest = list(x.type.shape[:d0]), list(x.type.shape[dims[-1] + 1:])
+    want = lead + [n] + rest
+    if vals.type.rank != len(want) or not all(dims_equal(p, q) for p, q in zip(vals.type.shape, want)):
+        vals = c.emit("expand", [vals], shape=want)
+    flat = _reshape_if(c, x, lead + [math.prod(sizes)] + rest)
+    out = c.emit("index_copy", [flat, row, _cast_if(c, vals, x.type.dtype)], dim=d0)
+    return _reshape_if(c, out, list(x.type.shape))
 
 
 def _masked_rows_put(c, x: Value, t: Value, d: int, vals: Value) -> Optional[Value]:

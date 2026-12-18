@@ -293,16 +293,23 @@ ATT_GROUPS = (32, 64, 128, 256)
 ATT_MODES = ("auto", "simd", "rows", "loops")
 
 
+# Measurement hooks of the attention shapes (None: the shape's own choice): ATT_GROUP_PICK the threads of
+# the rows shape (other bits: the group size sets each row's sum order), ATT_TILE_PICK the query rows of
+# the simd shape (8, 16 or 32). Part of attention_option(), so of every Metal kernel's cache key.
+ATT_GROUP_PICK: Optional[int] = None
+ATT_TILE_PICK: Optional[int] = None
+
+
 def attention_option() -> str:
     """The attention choice of this process, a part of every Metal kernel's cache key. Modes
     (TRUESTAR_METAL_ATTENTION): "auto" (default: SIMD group matrices where the kernel and device
     allow and the query axis is not a handful of rows, else one query row per group), "simd",
     "rows" (one query row per group) and "loops" (the serial loops shape). Each falls back to rows,
-    then loops, where it does not apply. TRUESTAR_METAL_ATT_GROUP picks the threads of rows and
-    TRUESTAR_METAL_ATT_TILE the query rows of simd (8, 16 or 32), for measurements."""
+    then loops, where it does not apply. ATT_GROUP_PICK picks the threads of rows and ATT_TILE_PICK the query
+    rows of simd (8, 16 or 32), for measurements."""
     mode = os.environ.get("TRUESTAR_METAL_ATTENTION", "").strip().lower()
-    g = os.environ.get("TRUESTAR_METAL_ATT_GROUP", "").strip()
-    bq = os.environ.get("TRUESTAR_METAL_ATT_TILE", "").strip()
+    g = "" if ATT_GROUP_PICK is None else str(ATT_GROUP_PICK)
+    bq = "" if ATT_TILE_PICK is None else str(ATT_TILE_PICK)
     if mode not in ATT_MODES:
         mode = "auto"
     if mode != "loops" and g.isdigit() and int(g) in ATT_GROUPS:
@@ -513,7 +520,7 @@ static inline float ts_os_finish(long acc, int emax, int flags) {
 }
 """
 
-RO_OPS = ("exp", "log", "tanh", "erf", "rsqrt", "sigmoid", "expm1", "sqrt")   # roundonce.FUNCTIONS and sqrt
+RO_OPS = ("exp", "log", "tanh", "erf", "rsqrt", "sigmoid", "expm1", "cos", "sin", "sqrt")   # roundonce.FUNCTIONS and sqrt
 
 _UNARY = {
     "neg": "(-{0})", "exp": "precise::exp({0})", "log": "ts_log({0})", "sqrt": "ts_sqrt({0})",

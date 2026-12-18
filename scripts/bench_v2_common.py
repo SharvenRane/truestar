@@ -232,6 +232,77 @@ class Out:
             return self.row(set_, row, cls, side, error=f"{type(e).__name__}: {e}", unit=unit, **extra)
 
 
+# ------------------------------------------------------------------- memory and process isolation
+# JAX preallocates 75% of the card by default (docs.jax.dev gpu_memory_allocation); a JAX user whose row
+# needs more raises the pool with XLA_PYTHON_CLIENT_MEM_FRACTION (newer jax also reads XLA_CLIENT_MEM_FRACTION;
+# jax 0.12.1 refuses the two together and then falls back to the CPU, so only one is ever set). The bench gives
+# the JAX child 0.95 (on the L40S a 43.4 GB pool, where the default 0.75 gives 35.8 GB): JAX is alone on the GPU
+# in its own process, and the rest is left to the CUDA libraries' own workspaces. A caller's value wins.
+JAX_MEM_FRACTION = "0.95"
+JAX_MEM_NAMES = ("XLA_PYTHON_CLIENT_MEM_FRACTION", "XLA_CLIENT_MEM_FRACTION")
+JAX_ALLOCATOR_NAMES = JAX_MEM_NAMES + ("XLA_PYTHON_CLIENT_PREALLOCATE", "XLA_PYTHON_CLIENT_ALLOCATOR")
+
+
+def jax_memory_env(default=JAX_MEM_FRACTION):
+    """The JAX pool fraction, set before jax is imported: the caller's value under either name, else
+    ``default`` under XLA_PYTHON_CLIENT_MEM_FRACTION alone. Returns the value in force."""
+    for n in JAX_MEM_NAMES:
+        if os.environ.get(n):
+            return os.environ[n]
+    os.environ[JAX_MEM_NAMES[0]] = default
+    return default
+
+
+def jax_on_gpu(jax):
+    """A GPU group's JAX child stops when JAX is not on the GPU (jax 0.12.1 falls back to the CPU with only a
+    warning, for example when the GPU backend cannot take its pool): CPU times are not this row's."""
+    d = jax.devices()[0]
+    if d.platform != "gpu":
+        raise SystemExit(f"JAX is on {d.platform}, not the GPU (allocator settings {jax_memory_flags()}): "
+                         "this JAX child writes no row")
+    return d
+
+
+def jax_memory_flags():
+    """The JAX allocator settings in force, for a side's flags."""
+    return {n: os.environ[n] for n in JAX_ALLOCATOR_NAMES if os.environ.get(n)}
+
+
+SPANS = ("all", "short")
+LONG_ROW_NOTE = "own process (long row)"
+SHORT_ROWS_NOTE = "one process for the short rows"
+
+
+def row_process_commands(base, long_keys, short=True):
+    """One framework child split for isolation, the same for every framework: one process for the short
+    rows (``--span short``), then one process per long row (``--row-key``), so a long row starts on a
+    fresh allocator with nothing of an earlier row alive."""
+    cmds = [list(base) + ["--span", "short"]] if short else []
+    return cmds + [list(base) + ["--row-key", k] for k in long_keys]
+
+
+def run_row_processes(cmds, run=subprocess.call):
+    """Runs the row processes one after the other; a refused one refuses the run (benchspec.check_child).
+    Returns the first nonzero exit status, else 0."""
+    if os.environ.get(benchspec.GATE_ENV) == "1":
+        benchspec.register_gate_process()
+    rc = 0
+    for cmd in cmds:
+        r = run(cmd)
+        benchspec.check_child(r, " ".join([os.path.basename(cmd[1])] + list(cmd[2:])))
+        rc = rc or r
+    return rc
+
+
+def row_wanted(span, row_key, key, long):
+    """Whether a row process takes the row ``key`` (``long``: it is a long row)."""
+    if row_key:
+        return key == row_key
+    if span == "short":
+        return not long
+    return True
+
+
 def orchestrating(argv) -> bool:
     """True when a v2 group script was started without ``--framework``: the gate pass of all three."""
     return not any(a == "--framework" or a.startswith("--framework=") for a in argv[1:])

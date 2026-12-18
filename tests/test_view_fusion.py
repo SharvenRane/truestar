@@ -54,10 +54,39 @@ def _has_gpu():
 
 CUDA = _has_gpu()
 gpu = pytest.mark.skipif(not CUDA, reason="needs CUDA and Triton")
-OFF = {"TRUESTAR_VIEW_FUSION": "0", "TRUESTAR_ROW_OUTPUTS": "0",
-       "TRUESTAR_WGRAD_UPDATE": "0"}   # the update inside the weight gradient kernel (compiler/lower.py)
+OFF = {"VIEW_FUSION": "0", "ROW_OUTPUTS": "0",
+       "WGRAD_UPDATE": "0"}   # the update inside the weight gradient kernel (compiler/lower.py)
 ROWS = {"TRUESTAR_ROW_FUSION": "1"}     # the parts that reorder a row reduction (Lowering.REORDERING), opt in
-_KEYS = list(OFF) + list(ROWS) + ["TRUESTAR_FUSE_SKIP"]
+_KEYS = list(ROWS) + ["TRUESTAR_FUSE_SKIP"]
+# module flags of compiler/lower.py ("1" by default; environment switches until 0.7): an ``env`` of
+# _specs and _run may name them next to TRUESTAR_ switches
+FLAGS = ("VIEW_FUSION", "ROW_OUTPUTS", "WGRAD_UPDATE", "MULTI_OUTPUT")
+
+
+def _set(env):
+    """Every key of _KEYS unset and every flag at its default, then ``env``; what to restore."""
+    saved = ({k: os.environ.get(k) for k in _KEYS}, {k: getattr(LW, k) for k in FLAGS})
+    for k in _KEYS:
+        os.environ.pop(k, None)
+    for k in FLAGS:
+        setattr(LW, k, "1")
+    for k, v in env.items():
+        if k in FLAGS:
+            setattr(LW, k, v)
+        else:
+            os.environ[k] = v
+    return saved
+
+
+def _restore(saved):
+    env, flags = saved
+    for k, v in env.items():
+        if v is None:
+            os.environ.pop(k, None)
+        else:
+            os.environ[k] = v
+    for k, v in flags.items():
+        setattr(LW, k, v)
 
 
 def _bits(t: torch.Tensor) -> bytes:
@@ -456,10 +485,7 @@ def _data(n=3, batch=2):
 def _specs(step, env=None, device="cuda", **opt_kw):
     """The fused kernels and the other steps of the step program, lowered for ``device`` without
     running anything (the GPU plan needs no GPU)."""
-    saved = {k: os.environ.get(k) for k in _KEYS}
-    for k in _KEYS:
-        os.environ.pop(k, None)
-    os.environ.update(env or {})
+    saved = _set(env or {})
     try:
         p = lower_composites(step.program)
         opts = LW.Options(device=device, dtype=str(step.amp.dtype).replace("torch.", ""), allow_tf32=False,
@@ -471,11 +497,7 @@ def _specs(step, env=None, device="cuda", **opt_kw):
         L.lower_nodes(B)
         return L.fuse(), [s for _, s in B.steps]
     finally:
-        for k, v in saved.items():
-            if v is None:
-                os.environ.pop(k, None)
-            else:
-                os.environ[k] = v
+        _restore(saved)
 
 
 def _ops(spec):
@@ -503,11 +525,14 @@ def test_fused_plan_of_a_llama_step():
     # (rowcasts, the layout of the mean's own kernel), every other fusion as with them
     exact, _ = _specs(step)
     assert all(_rms_forward(s) for s in exact if s.rows) and sum(1 for s in exact if s.rows) == 5
-    # rowcasts off alone: the five forwards still join through rowloads (the mean of squares and the
-    # 16 bit output load the same rows, so the block keeps the row value's layout); with both off
-    # no row output is left: the five forwards and the three rowloads joins come apart
+    # rowcasts off alone: the five forwards come apart. TEST CHANGE 2026-12-16: they used to join
+    # through rowloads, but their 16 bit output is then stored 8 wide, which lays the block out for 8
+    # element vectors where the mean's own kernel (float32 rows) sums 4 wide: other bits on an A10G
+    # and an L40S (tests/test_update_bundles.py); rowloads now takes 16 bit loads only. The three
+    # rowloads joins (row sums computed in the kernel that reads them, no row output) stay. With
+    # both off no row output is left and those three come apart as well
     only_casts, _ = _specs(step, {"TRUESTAR_FUSE_SKIP": "rowcasts"})
-    assert sum(1 for s in only_casts if s.rows) == 5 and all(_rms_forward(s) for s in only_casts if s.rows)
+    assert not any(s.rows for s in only_casts) and len(only_casts) == len(exact) + 5
     no_casts, _ = _specs(step, {"TRUESTAR_FUSE_SKIP": "rowcasts,rowloads"})
     assert not any(s.rows for s in no_casts) and len(no_casts) == len(exact) + 8
     assert len(new) < len(exact) <= len(old) - 40, (len(old), len(exact), len(new))
@@ -563,8 +588,8 @@ def test_fused_plan_of_a_llama_step():
     assert all(not s.rows and (len(s.roots) % 3 == 0 or (len(s.roots) == 4 and getattr(s.kernel, "wgrad_update", False)
                                                      and s.roots[0].contract))
                for s in new if "expm1" in _ops(s))
-    # TRUESTAR_ROW_OUTPUTS=update: the row values as outputs of the update kernel instead
-    upd, _ = _specs(step, {"TRUESTAR_ROW_OUTPUTS": "update", **ROWS})
+    # lower.ROW_OUTPUTS "update": the row values as outputs of the update kernel instead
+    upd, _ = _specs(step, {"ROW_OUTPUTS": "update", **ROWS})
     assert sum(1 for s in upd if "expm1" in _ops(s) and s.rows and len(s.rows) == 2) == 15
     # the step runs at its last member's position: every reader of a member comes later
     for s in rows:
@@ -626,15 +651,15 @@ def test_fusion_switches():
     full, _ = _specs(step, ROWS)
     exact, _ = _specs(step)
     off, _ = _specs(step, OFF)
-    views_only, _ = _specs(step, {"TRUESTAR_ROW_OUTPUTS": "0"})
+    views_only, _ = _specs(step, {"ROW_OUTPUTS": "0"})
     assert len(off) > len(views_only) > len(exact) > len(full)
     assert not any(s.rows for s in views_only) and any(s.rows for s in full)
     assert any(s.rows for s in exact) and all(_rms_forward(s) for s in exact if s.rows)     # rowcasts only
     # compiled in checks sit on the 16 bit stores inline rounding would remove
     # (the fused optimizer update is not view fusion: with it off in both, checks leave the off plan)
-    checked, _ = _specs(step, {"TRUESTAR_WGRAD_UPDATE": "0"}, checks=frozenset({"overflow"}))
+    checked, _ = _specs(step, {"WGRAD_UPDATE": "0"}, checks=frozenset({"overflow"}))
     assert len(checked) == len(off)
-    # Options.row_outputs=False is TRUESTAR_ROW_OUTPUTS=0, whatever TRUESTAR_ROW_FUSION says: the two
+    # Options.row_outputs=False is lower.ROW_OUTPUTS "0", whatever TRUESTAR_ROW_FUSION says: the two
     # are compared under the same row fusion, kernel by kernel. With row fusion on there are fewer
     # kernels than in ``views_only`` (row fusion off), since ``reduce_inline`` belongs to view fusion
     # and not to the row outputs: leaving that one part out gives ``views_only`` back.
@@ -642,7 +667,7 @@ def test_fusion_switches():
         return [_ops(s) for s in specs]
     for rows in ({}, ROWS):
         by_option, _ = _specs(step, rows, row_outputs=False)
-        by_env, _ = _specs(step, {**rows, "TRUESTAR_ROW_OUTPUTS": "0"})
+        by_env, _ = _specs(step, {**rows, "ROW_OUTPUTS": "0"})
         assert shape(by_option) == shape(by_env) and not any(s.rows for s in by_option)
         assert (len(by_option) < len(views_only)) if rows else (shape(by_option) == shape(views_only))
     no_inline, _ = _specs(step, {**ROWS, "TRUESTAR_FUSE_SKIP": "reduce_inline"}, row_outputs=False)
@@ -651,7 +676,7 @@ def test_fusion_switches():
     cpu, _ = _specs(step, device="cpu")
     cpu_off, _ = _specs(step, OFF, device="cpu")
     assert len(cpu) == len(cpu_off)
-    cpu_all, _ = _specs(step, {"TRUESTAR_VIEW_FUSION": "all"}, device="cpu")
+    cpu_all, _ = _specs(step, {"VIEW_FUSION": "all"}, device="cpu")
     assert len(cpu_all) < len(cpu)
 
 
@@ -692,7 +717,7 @@ class _Views(nn.Module):
 
 @pytest.mark.parametrize("fusion", ["all", "0"])
 def test_index_maps_compute_what_the_layout_steps_did_cpu(fusion, monkeypatch):
-    monkeypatch.setenv("TRUESTAR_VIEW_FUSION", fusion)
+    monkeypatch.setattr("truestar.compiler.lower.VIEW_FUSION", fusion)
     g = torch.Generator().manual_seed(5)
     x, y = torch.randn(3, 6, 8, generator=g), torch.randn(3, 6, 8, generator=g)
     m = _Views().eval()
@@ -721,9 +746,9 @@ def test_fused_step_runs_and_verifies_on_the_cpu_backend(dtype, opt, monkeypatch
     call, and three steps give the unfused step's loss, norm and flag."""
     heads, kernels, outs = {}, {}, {}
     for tag, v in (("on", "all"), ("off", "0")):
-        monkeypatch.setenv("TRUESTAR_VIEW_FUSION", v)
-        monkeypatch.setenv("TRUESTAR_ROW_OUTPUTS", v)
-        monkeypatch.setenv("TRUESTAR_MULTI_OUTPUT", "all")
+        monkeypatch.setattr("truestar.compiler.lower.VIEW_FUSION", v)
+        monkeypatch.setattr("truestar.compiler.lower.ROW_OUTPUTS", v)
+        monkeypatch.setattr("truestar.compiler.lower.MULTI_OUTPUT", "all")
         monkeypatch.setenv("TRUESTAR_ROW_FUSION", "1" if tag == "on" else "0")
         cs = CompiledTrainStep(_llama_step(dtype, opt, layers=1), "cpu")
         heads[tag] = [[float(h) for h in cs(x, y, lr=1e-3)] for x, y in _data(3)]
@@ -743,10 +768,11 @@ def test_fused_step_runs_and_verifies_on_the_cpu_backend(dtype, opt, monkeypatch
 
 
 def _fp16_adamw_on_cpu(monkeypatch):
-    for k, v in (("TRUESTAR_VIEW_FUSION", "all"), ("TRUESTAR_ROW_OUTPUTS", "all"), ("TRUESTAR_MULTI_OUTPUT", "all"),
-                 ("TRUESTAR_ROW_FUSION", "1"), ("TRUESTAR_COMPILE_CACHE", "0")):
+    for k in ("VIEW_FUSION", "ROW_OUTPUTS", "MULTI_OUTPUT"):
+        monkeypatch.setattr(LW, k, "all")
+    for k, v in (("TRUESTAR_ROW_FUSION", "1"), ("TRUESTAR_COMPILE_CACHE", "0")):
         monkeypatch.setenv(k, v)
-    monkeypatch.delenv("TRUESTAR_LINEAR_CROSS_ENTROPY", raising=False)     # the default: the fused head
+    monkeypatch.setattr("truestar.ir.fused_ce.LINEAR", True)     # the default: the fused head
     cs = CompiledTrainStep(_llama_step(torch.float16, "adamw", layers=1), "cpu")
     assert any(n.op == "linear_cross_entropy" for n in cs.cp.program.nodes)
     return cs
@@ -794,10 +820,7 @@ def test_the_cut_verdict_still_refuses_an_error_planted_on_the_kept_weight(monke
 
 
 def _run(step_fn, env, steps=3, graph=False, device="cuda"):
-    saved = {k: os.environ.get(k) for k in _KEYS}
-    for k in _KEYS:
-        os.environ.pop(k, None)
-    os.environ.update(env)
+    saved = _set(env)
     try:
         cs = CompiledTrainStep(step_fn(), device, graph=graph)
         heads = []
@@ -807,11 +830,7 @@ def _run(step_fn, env, steps=3, graph=False, device="cuda"):
         kernels = sum(1 for _, s in cs.cp.plan.all_steps() if s.kind == "kernel")
         return heads, state, kernels, cs
     finally:
-        for k, v in saved.items():
-            if v is None:
-                os.environ.pop(k, None)
-            else:
-                os.environ[k] = v
+        _restore(saved)
 
 
 @gpu
@@ -866,7 +885,7 @@ def test_memory_plan_is_exact_with_row_outputs_cuda(monkeypatch):
     prog = ir.import_module(copy.deepcopy(model), (torch.randn(2, 32),), dynamic_shapes=({0: Dim("B", max=128)},))
     step = T.build_train_step(prog, T.CrossEntropy(), T.AdamW(1e-2, weight_decay=0.01), params=model)
     for k in OFF:
-        monkeypatch.delenv(k, raising=False)
+        monkeypatch.setattr(LW, k, "1")
     cp = compile_program(step.program, "cuda", "float32", graphs="off")
     multi = [s for _, s in cp.plan.all_steps() if type(s).__name__ == "MultiKernelStep"]
     outs = sorted(len(s.outs) for s in multi)
@@ -875,7 +894,8 @@ def test_memory_plan_is_exact_with_row_outputs_cuda(monkeypatch):
     # 2 with the linear cross entropy on (its kernel computes the last weight's gradient itself)
     fused = sum(1 for s in multi if getattr(s.ck.kernel, "wgrad_update", False))
     from truestar import fpstrict
-    lce = os.environ.get("TRUESTAR_LINEAR_CROSS_ENTROPY", "1").strip().lower() not in ("0", "off", "false", "no")
+    from truestar.ir import fused_ce
+    lce = fused_ce.LINEAR
     assert fused == ((2 if lce else 3) if fpstrict.installed() else 0)
     assert all(len(s.outs) == 4 for s in multi if getattr(s.ck.kernel, "wgrad_update", False))
     bundled = outs.count(6)     # the two [64] bias updates in one kernel (Lowering._update_bundles)
@@ -913,7 +933,7 @@ def test_memory_plan_is_exact_with_row_outputs_cuda(monkeypatch):
     assert sum(1 for c in calls if c.endswith("_new")) == 6 - bundled    # each fused update (or bundle), once
     assert [_bits(a) for a in out] == [_bits(b) for b in ref]
     # the same values as the step without row outputs
-    monkeypatch.setenv("TRUESTAR_ROW_OUTPUTS", "0")
+    monkeypatch.setattr("truestar.compiler.lower.ROW_OUTPUTS", "0")
     off = compile_program(step.program, "cuda", "float32", graphs="off")
     assert cp.num_kernels <= off.num_kernels - 3
     assert [_bits(a) for a in off([t.clone() for t in base])] == [_bits(b) for b in ref]

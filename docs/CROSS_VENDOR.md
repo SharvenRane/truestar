@@ -99,5 +99,8 @@ the fastest run.
 * The same Triton version on both sides (3.7.1 here). Another Triton may change code generation.
 * Metal and the CPU backends have round once math and order free sums, but no portable tensor
   cores and no round once attention.
+* RoPE decoders compile in this mode since round once cos and sin exist (0.7, ROADMAP 05-27a,
+  docs/ROUND_ONCE.md "cos and sin"); their angles must stay within |x| <= 2^24 (the result is the
+  canonical NaN beyond). No RoPE program has run on the 780M yet (ROADMAP 04-30 and 05-27).
 * The CPU definition (`scripts/xvendor_sim.py`) covers the tile, window and half precision linear
   cases, not attention or convolution.

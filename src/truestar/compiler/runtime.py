@@ -50,6 +50,9 @@ from .lower import DimTable, KernelSpec, Lowering, NotLowerable, Options, kind_o
 STATS = {"programs": 0, "kernels": 0, "regions": 0}
 STALL_CHECK_FROM = 256     # while loops: first iteration at which a stalled loop is looked for
 STALL_CHECK_EVERY = 256
+# Convolution weight gradients and their updates on a second CUDA stream (Plan._side_ops): the same
+# launches on the same operands; False keeps them in the plain order (a measurement hook).
+WGRAD_STREAM = True
 
 
 class NearTieWarning(UserWarning):
@@ -1376,7 +1379,8 @@ class WaitStep(Step):
 
 
 class AdapterStep(Step):
-    """Casts a bool or integer tensor to the float form kernels load."""
+    """Casts a bool or integer tensor to the float form kernels load; a bool tensor CUDA kernels read
+    as bytes (dtype torch.uint8, Lowering.bool_bytes) is a uint8 view, no copy."""
 
     kind = "adapter"
 
@@ -1391,7 +1395,44 @@ class AdapterStep(Step):
             env: the slot list of the running plan.
             rt: the bound runtime of the call.
         """
-        env[self.dst] = env[self.src].to(device=self.device, dtype=self.dtype)
+        x = env[self.src]
+        if self.dtype is torch.uint8 and x.dtype is torch.bool:
+            x = x.to(device=self.device)
+            if x.data_ptr() % 4:     # kernels read the bytes as aligned 32 bit words (triton_backend load)
+                x = x.clone()
+            env[self.dst] = x.view(torch.uint8)
+        else:
+            env[self.dst] = x.to(device=self.device, dtype=self.dtype)
+
+
+class MaskScanStep(Step):
+    """The live ranges of a boolean attention mask (attention_bwd.mask_scan): eight int32 arrays from
+    one read of the mask, the row ones read by the attention forward kernel, all eight by its
+    backward (IndexStep.ranges_slots). compiler/lower.py _shared_mask_scan plans it."""
+
+    kind = "adapter"
+
+    def __init__(self, name, src, outs, causal, device):
+        super().__init__(name)
+        self.src, self.outs, self.causal, self.device = src, list(outs), bool(causal), device
+        self.in_slots = [src]
+
+    def run(self, env, rt):
+        """Scan the mask in the source slot and write the eight arrays to the output slots.
+
+        Args:
+            env: the slot list of the running plan.
+            rt: the bound runtime of the call.
+        """
+        from .attention_bwd import mask_scan
+        for s, r in zip(self.outs, mask_scan(env[self.src].to(device=self.device), self.causal)):
+            env[s] = r
+
+    def dry(self, env):
+        """The dry run's arrays: zeros of the outputs' shape (no launch)."""
+        m = env[self.src]
+        for s in self.outs:
+            env[s] = torch.zeros(tuple(m.shape[:-1]), dtype=torch.int32, device=self.device)
 
 
 class ImplStep(Step):
@@ -2340,7 +2381,7 @@ def _index_causal_conv_state_jvp(rt, a, args):
     return [ty.to(x.dtype), tS.to(x.dtype)]
 
 
-def _index_attention_grad(rt, a, args, lse=None):
+def _index_attention_grad(rt, a, args, lse=None, ranges=None):
     """attention_grad (ir/attention_grad.py) through compiler/attention_bwd.py: Truestar's Triton
     kernels on CUDA (fixed order sums, no atomics), float32 torch blocks on the CPU. ``lse``: the
     forward kernel's log sum exp per query row, when it stored one (Lowering.request_lse)."""
@@ -2352,6 +2393,8 @@ def _index_attention_grad(rt, a, args, lse=None):
     order = a.get("out_order")      # the storage order its layout readers want (layout_chain.choose_source_orders)
     pz = bool(a.get("pos_zero", False))  # +0.0 for -0.0: read as a zero padded sum's view (layout_chain.merge_zero_cats)
     mk = {"mask": args[5]} if len(args) > 5 and args[5] is not None else {}    # a boolean mask (6th operand)
+    if mk and ranges is not None:      # its ranges, scanned once for the forward (MaskScanStep)
+        mk["ranges"] = ranges
     if lse is not None:
         return [attention_grad(*args[:5], float(a["scale"]), bool(a["is_causal"]), tf32=tf32, lse=lse,
                                portable=portable, out_order=order, pos_zero=pz, **mk)]
@@ -2415,7 +2458,7 @@ INDEX_IMPLS = {"linear_cross_entropy": _index_linear_cross_entropy, "attention_g
 # recording then copies up to FLAG_ARENA of them to the host in one copy instead of one each. A decode
 # block's two KV cache writes had two copies of about 1.2 us each plus a launch gap (L40S, 2026-12-09).
 # 0 gives every verdict its own byte (one copy each).
-FLAG_ARENA = 16
+FLAG_ARENA = 64
 
 
 def _flag_slot(rt, device) -> torch.Tensor:
@@ -2436,6 +2479,7 @@ class IndexStep(Step):
 
     kind = "library"
     lse_slot = None      # attention_grad: the slot of the forward's log sum exp, when its kernel stores it
+    ranges_slots = None  # attention_grad: the slots of its mask's ranges, when the forward scanned them
 
     def __init__(self, name, node, in_slots, outs, device: str = ""):
         super().__init__(name, [node])
@@ -2510,7 +2554,12 @@ class IndexStep(Step):
                 if "form" in info:
                     self.forms.add(info["form"])
             else:
-                got = GN.gather(self.node.op, self.attrs, args, self.native)
+                # the verdict goes into this call's flag arena beside the index_copy verdicts (a decode
+                # step's embedding, rotary and mask rows): a CUDA graph recording copies them all to
+                # the host in one copy, with no stack kernel and no memset per read
+                arena = (_flag_slot(rt, args[0].device) if FLAG_ARENA and self.native == "triton"
+                         and isinstance(args[0], torch.Tensor) and args[0].is_cuda else None)
+                got = GN.gather(self.node.op, self.attrs, args, self.native, flag=arena)
             if got is not None:
                 out, flag, src = got
                 if self.node.op == "gather":
@@ -2520,10 +2569,11 @@ class IndexStep(Step):
                 env[self.outs[0]] = out
                 return
             self.torch_runs += 1
+        kw = {} if self.ranges_slots is None else {"ranges": [env[s] for s in self.ranges_slots]}
         if self.lse_slot is not None:       # attention_grad reading the forward's log sum exp
-            res = self.fn(rt, self.attrs, args, lse=env[self.lse_slot])
+            res = self.fn(rt, self.attrs, args, lse=env[self.lse_slot], **kw)
         else:
-            res = self.fn(rt, self.attrs, args)
+            res = self.fn(rt, self.attrs, args, **kw)
         for s, r in zip(self.outs, res):
             env[s] = r
 
@@ -2790,8 +2840,11 @@ class GroupCheck:
         keep = {id(v) for v, _, _ in outs}
         # a compared causal_conv_state family value is judged on its own node's inputs
         # (_conv_state_compare reads them after the whole reference ran): they stay too
+        # and so does a compared quant_linear's (_quant_bound reads its x and packed leaves after the
+        # reference ran; with drop=True on a GPU check device they were freed: TS1655 KeyError on every
+        # q, k, v projection of a GPTQ Qwen2.5 decode on the L40S, 12-16)
         for n in nodes:
-            if n.op in _CONV_STATE_OPS and id(n.outputs[0]) in keep:
+            if (n.op in _CONV_STATE_OPS or n.op == "quant_linear") and id(n.outputs[0]) in keep:
                 keep.update(id(x) for x in n.inputs if x is not None)
         last: Dict[int, int] = {}
         for i, node in enumerate(nodes):
@@ -3866,7 +3919,11 @@ class Plan:
             else:
                 after = rt.after_step
                 rt.tails = after is None
-                for cur, frees, ip, ipd, dfirst in self._ops:
+                warm = self._warm
+                if warm is None:
+                    warm = self._warm = _mod(".weight_warm").warm_plan(self) or False
+                side = None
+                for k, (cur, frees, ip, ipd, dfirst) in enumerate(self._ops):
                     # no in place candidate (ip and ipd both -1): _inplace_input would return -1
                     if ip.__class__ is int and ip < 0 and ipd < 0:
                         cur.run(env, rt)
@@ -3878,8 +3935,14 @@ class Plan:
                             cur.run(env, rt)
                     for s in frees:
                         env[s] = None
+                    if warm and k in warm:
+                        # the next large product's weights read into L2 on a second stream
+                        # (compiler/weight_warm.py): reads only, the same launches, the same bits
+                        side = _mod(".weight_warm").launch(warm[k])
                     if after is not None:
                         after(cur)
+                if side is not None:
+                    _mod(".weight_warm").join(side)
                 rt.tails = False
         except KernelMismatchError as e:
             raise self.kernel_mismatch(cur, e, env, rt) from e
@@ -3889,10 +3952,11 @@ class Plan:
         self._outputs_at_end(outs, hook)
         return outs
 
+    _warm: Any = None           # the weight read ahead plan (compiler/weight_warm.warm_plan); False: none
     _side: Any = None           # the side stream schedule (_side_ops); False: none
 
     def _side_ops(self):
-        """The weight gradient side stream schedule of this plan, or None (TRUESTAR_WGRAD_STREAM=0,
+        """The weight gradient side stream schedule of this plan, or None (WGRAD_STREAM False,
         not CUDA, or no weight gradient to move). A convolution's weight gradient and the optimizer
         update that reads it (ConvTailStep, or the MultiKernelStep update of AdamW) feed nothing
         else in the backward pass, so they run on a second stream, overlapping the input gradient
@@ -3914,7 +3978,7 @@ class Plan:
         if side is not None:
             return side or None
         self._side = False
-        if os.environ.get("TRUESTAR_WGRAD_STREAM", "1") == "0" or self.opts.torch_device.type != "cuda" \
+        if not WGRAD_STREAM or self.opts.torch_device.type != "cuda" \
                 or not self._ops:
             return None
         if any(getattr(st, "armed", None) for st in self.steps):
@@ -4036,7 +4100,7 @@ class Plan:
         tapes = self._tapes
         if tapes is None:
             CT = _cpu_tape()
-            why = CT.plan_reason(self) if CT.enabled() else "TRUESTAR_CPU_TAPE=0"
+            why = CT.plan_reason(self) if CT.enabled() else "cpu_tape.ENABLED is False"
             self.tape_refusals = {}
             if why is not None:
                 self.tape_refusals[()] = why
@@ -4188,6 +4252,8 @@ class Plan:
                     n += 1
                 elif type(cur).__name__ in self._DRY:
                     cur.run(env, rt)
+                elif type(cur).__name__ == "MaskScanStep":
+                    cur.dry(env)
                 elif not self._dry_index_copy(cur, env) or not self._dry_zeros(cur, env):
                     break
                 for s in frees:
@@ -4812,6 +4878,7 @@ class _Builder:
             # the forward attention kernel of the same q, k, v may store the rows' log sum exp for
             # this step (None, or dropped in build_plan, when it does not)
             step.lse_slot = L.request_lse(node)
+            step.ranges_slots = L.mask_scan_slots(node)
         if node.op == "linear_cross_entropy":   # sums over the rows, the classes and the width
             from .fused_ce import linear_tolerance_length
             tol = tol * max(1.0, math.log2(linear_tolerance_length(node.inputs[0].type.shape,
@@ -4897,8 +4964,12 @@ def _build_plan(prog: Program, opts: Options, table: DimTable, path: str, count:
     for spec in specs:
         steps.append((spec.root.pos if spec.pos is None else spec.pos, _kernel_step(plan, L, spec, carried_tol, count)))
     for lv in L.adapters:
-        dtype = torch.float32 if lv.kind == "i" else opts.torch_dtype
+        dtype = torch.float32 if lv.kind == "i" else torch.uint8 if lv.kind == "b" and L.bool_bytes() \
+            else opts.torch_dtype
         steps.append((lv.pos + 0.5, AdapterStep(f"%{lv.name}", lv.slot, lv.kslot, dtype, opts.torch_device)))
+    for mask, causal, lvs in L.mask_scans.values():
+        steps.append((lvs[0].pos, MaskScanStep(f"%{mask.name}.ranges", mask.slot, [x.slot for x in lvs], causal,
+                                               opts.torch_device)))
     steps.sort(key=lambda t: t[0])
     plan.steps = [s for _, s in steps]
     plan.template = [None] * L.nslots
@@ -5168,6 +5239,36 @@ def verify_mode(override: Optional[str] = None) -> str:
     return kverify.verify_mode()
 
 
+# A program call read TRUESTAR_VERIFY (twice), TRUESTAR_LUMEN, TRUESTAR_VERIFY_SAMPLE and TRUESTAR_CHECKSUMS
+# through os.environ.get, which encodes the name and decodes the value on every read, plus an import
+# statement per call in kernel.compiler._call_env: about 15 us of a 0.7 ms CPU decode step on the S7
+# host (2026-12-16). On POSIX CPython os.environ keeps its bytes mapping in _data, the mapping get()
+# reads, so the raw values of the four names looked up there (the names encoded once) are a key that
+# changes with every change made through os.environ; what the call derives from them is memoized by
+# that key. Off POSIX the values are read with os.environ.get, the same key.
+_ENV_DATA = os.environ._data if (os.name == "posix" and isinstance(getattr(os.environ, "_data", None), dict)) else None
+_ENV_NAMES = ("TRUESTAR_VERIFY", "TRUESTAR_LUMEN", "TRUESTAR_VERIFY_SAMPLE", "TRUESTAR_CHECKSUMS")
+_ENV_KEYS = tuple(os.environ.encodekey(n) for n in _ENV_NAMES) if _ENV_DATA is not None else _ENV_NAMES
+_ENV_MEMO: Dict[tuple, tuple] = {}
+
+
+def _call_env_state() -> tuple:
+    """(the projection mode requested, the verify mode, kernel.compiler._call_env(mode)) for the
+    environment as it is now; the same values as reading each variable on this call."""
+    d = _ENV_DATA if _ENV_DATA is not None else os.environ
+    sig = tuple([d.get(k) for k in _ENV_KEYS])
+    hit = _ENV_MEMO.get(sig)
+    if hit is None:
+        v = os.environ.get("TRUESTAR_VERIFY")
+        mode = verify_mode()
+        # computed before it is stored: an invalid value raises on every call, as before
+        hit = (v is not None and "project" in v and _project_mod().requested(None), mode, K.compiler._call_env(mode))
+        if len(_ENV_MEMO) >= 64:
+            _ENV_MEMO.clear()
+        _ENV_MEMO[sig] = hit
+    return hit
+
+
 def torch_allows_tf32() -> bool:
     """True when PyTorch would run a float32 matmul on CUDA with TF32 right now.
 
@@ -5304,7 +5405,67 @@ class CompiledProgram:
         opts = replace(opts, cublas=self.follows_tf32, **self._wanted(opts))
         self._variants: Dict[Tuple[bool, bool], Dict[str, Any]] = {}
         self.compile_cache: Dict[str, Any] = {"verify": "not run"}   # what the first call took from truestar.compile_cache
-        self._build(opts)
+        # a program image of this program may answer the first call (compiler/image.py): the plan is
+        # then built only if something needs it (another signature, a refused receipt, .plan read)
+        self._image = None
+        self._image_rec = None
+        if not self._defer_build(opts):
+            self._build(opts)
+
+    _LAZY = frozenset(("plan", "report", "_clone"))
+
+    def __getattr__(self, name):
+        # only reached for attributes not set: the plan of a deferred build (_defer_build)
+        if name in CompiledProgram._LAZY and self.__dict__.get("_deferred"):
+            self._finish_build()
+            return self.__dict__[name]
+        raise AttributeError(f"{type(self).__name__!r} object has no attribute {name!r}")
+
+    def _defer_build(self, opts: Options) -> bool:
+        """True (the plan build waits) when this program, its options and the stack have a program image
+        directory (compiler/image.py); the first call then tries the image before building."""
+        if opts.device != "cuda" or self.memory_budget is not None or self.recompute or opts.checks:
+            return False
+        from . import image as IM
+        if not IM.enabled():
+            return False
+        try:
+            pk = IM.program_key(self, opts)
+        except Exception:  # noqa: BLE001 (a program the serializer refuses has no image)
+            return False
+        if pk is None or not (IM.images_dir() / pk).is_dir():
+            return False
+        self.opts = opts
+        self._image_pkey = pk
+        self._deferred = True
+        self._bound = {}
+        self.verified = False
+        self.max_error = 0.0
+        self.mixed_bounds = []
+        self.max_region_error = 0.0
+        self.end_to_end_device = None
+        self.conditioning = []
+        self.compile_seconds = 0.0
+        self.kernel_cache = {"memory_hits": 0, "disk_hits": 0, "misses": 0}
+        self.checks = None
+        self.recompute_report = []
+        self.memory_plan_at_compile = None
+        STATS["programs"] += 1
+        return True
+
+    def _finish_build(self) -> None:
+        """Build the plan of a deferred compile, keeping what the calls so far established."""
+        keep = {f: self.__dict__[f] for f in ("verified", "max_error", "max_region_error", "end_to_end_device",
+                                              "conditioning", "mixed_bounds")}
+        self._deferred = False
+        self._image = None
+        STATS["programs"] -= 1        # _build counts it
+        self._build(self.opts)
+        self.__dict__.update(keep)
+        if self.verified:
+            self.plan.checked = True
+            if self._image_rec is not None:
+                self._restore_step_errors(self._image_rec.get("step_errors"))
 
     def _build(self, opts: Options) -> None:
         t0 = time.perf_counter()
@@ -5630,8 +5791,17 @@ class CompiledProgram:
         nothing reads input ``i`` afterwards) it does, else output ``j`` is copied into it at the end;
         ``last_update_inplace`` says which. Input ``i`` must be a contiguous tensor on the executor's
         device in its precision. The first call's checks compare against the input as it was."""
+        if self.__dict__.get("_deferred") or self.__dict__.get("_image") is not None:
+            outs = self._image_call(inputs, donate, update)
+            if outs is not None:
+                return outs
         hook = getattr(self, "_hook", None)
-        project = _project_mod().requested(self.verify) if self._project_env() else False
+        # a CPU program without its own verify setting reads the environment once (_call_env_state)
+        envs = _call_env_state() if self.verify is None and self.opts.device == "cpu" else None
+        if envs is not None:
+            project = envs[0]
+        else:
+            project = _project_mod().requested(self.verify) if self._project_env() else False
         if (self.auto_graphs and not self._in_auto and not donate and hook is None
                 and self.opts.device == "cuda" and not project):
             outs = self._auto_call(inputs, update)
@@ -5658,11 +5828,13 @@ class CompiledProgram:
             args = [t if (t.__class__ is torch.Tensor and t.dtype is idt and t.device == dev) else
                     (t.to(dev, idt) if t.device.type != "mps" and idt is not None else kverify.to_device(t, dev, idt))
                     if k == "f"
-                    else t.to(dev) for t, k, idt in zip(inputs, self._kinds, self._in_dtypes)]
+                    # an integer input already on the device: Tensor.to(dev) would return it (2 to 3 us)
+                    else (t if (t.__class__ is torch.Tensor and t.device == dev) else t.to(dev))
+                    for t, k, idt in zip(inputs, self._kinds, self._in_dtypes)]
         else:
             args = [kverify.to_device(t, dev, idt) if k == "f" else t.to(dev)
                     for t, k, idt in zip(inputs, self._kinds, self._in_dtypes)]
-        mode = verify_mode(self.verify)
+        mode = verify_mode(self.verify) if envs is None else envs[1]
         rt.mode = mode
         rt.project = project and mode == "first"
         rt.tight = self._writes_state
@@ -5709,7 +5881,7 @@ class CompiledProgram:
             anchor.__enter__()
         # the kernel layer's verify mode is the environment's (the program's only without an
         # override); set here, so the finally below always clears it
-        rt.kenv = K.compiler._call_env(mode if self.verify is None else None)
+        rt.kenv = K.compiler._call_env(mode if self.verify is None else None) if envs is None else envs[2]
         try:
             if not verifying:
                 if chk is not None and self.opts.sentinel_read == "deferred":
@@ -5915,6 +6087,8 @@ class CompiledProgram:
                             self.compile_cache.update(verify="reused", code="TS1356",
                                                       receipt={"key": key, "date": r.get("date"),
                                                                "binaries": len(r.get("binaries") or ())})
+                            # a process that reused a receipt writes the image a later one maps
+                            self._record_image(key, args, upd, rt, keyed, rec.get("kernels"), r.get("binaries") or ())
                         return outs
                     if keyed == "inputs":  # rerun from the inputs as they were before the replay wrote any
                         opts = self.opts
@@ -5977,7 +6151,176 @@ class CompiledProgram:
                 import warnings
                 warnings.warn(f"[TS1353] truestar compile cache: could not write the program record ({e})",
                               CC.CompileCacheWarning, stacklevel=4)
+                return outs
+            self._record_image(key, args, upd, rt, keyed, body["kernels"], bins)
         return outs
+
+    def _record_image(self, key, args, upd, rt, keyed, kernels, bins) -> None:
+        """Write this call's program image (compiler/image.py) unless one exists; the reason it was
+        not written, if any, goes into ``compile_cache["image"]``. Never fails the call."""
+        from . import image as IM
+        if (not IM.enabled() or self.opts.device != "cuda" or self.memory_budget is not None or rt.chk is not None
+                or rt.project):
+            return
+        try:
+            pk = IM.program_key(self, self.opts)
+            if pk is None:
+                return
+            if IM.path_for(pk, key).exists():
+                self.compile_cache["image"] = "exists"
+                return
+            if IM.record_at_exit():
+                # off the caller's clock: the recording (one more run of the plan and two checked
+                # replays) waits for the process to end, on copies of this call's inputs
+                IM.defer_record(self, [a.detach().clone() if isinstance(a, torch.Tensor) else a for a in args],
+                                dict(upd), rt, key, list(kernels or ()), list(bins), keyed)
+                self.compile_cache["image"] = "at exit"
+                return
+            why = IM.record(self, args, upd, rt, key, kernels, bins, keyed)
+        except Exception as e:  # noqa: BLE001
+            why = f"{type(e).__name__}: {e}"
+            if isinstance(e, torch.cuda.OutOfMemoryError):
+                torch.cuda.empty_cache()
+        self.compile_cache["image"] = "stored" if why is None else f"not stored: {why}"
+
+    def _image_off(self):
+        """Leave the image path: build the plan if the build was deferred; the call goes on as usual."""
+        self._image = None
+        if self.__dict__.get("_deferred"):
+            self._finish_build()
+        return None
+
+    def _image_call(self, inputs, donate, update) -> Optional[List[torch.Tensor]]:
+        """The call answered by this program's image (compiler/image.py), or None for the ordinary path.
+
+        A first call: the program record's check receipt must stand (as for a plan replay of it), the
+        image must hold exactly the receipt's binaries (by sha256 of its bytes) and the record's kernels,
+        and its replay must give the recorded bits (the canary's for a signature keyed record, then the
+        call itself runs). The image answers the first call only; the next one builds the plan."""
+        from .. import compile_cache as CC
+        from . import image as IM
+        if donate or getattr(self, "_hook", None) is not None or self.opts.device != "cuda" or self.checks is not None:
+            return self._image_off()
+        mode = verify_mode(self.verify)
+        if mode != "first" or (self._project_env() and _project_mod().requested(self.verify)):
+            return self._image_off()
+        if self.follows_tf32 or self.follows_deterministic:
+            want = self._wanted(self.opts)
+            if any(getattr(self.opts, k) != v for k, v in want.items()):
+                return self._image_off()
+        dev = self.opts.torch_device
+        args = [t if (t.__class__ is torch.Tensor and t.dtype is idt and t.device == dev) else
+                (t.to(dev, idt) if idt is not None else kverify.to_device(t, dev, idt)) if k == "f"
+                else t.to(dev) for t, k, idt in zip(inputs, self._kinds, self._in_dtypes)]
+        upd = self._update_spec(inputs, update, donate)
+        img = self._image
+        if img is not None:
+            # a second call builds the plan: from here on the calls run as they always did, the
+            # automatic CUDA graph from the next one (an image replay is one launch per kernel)
+            return self._image_off()
+        else:
+            keyed = "inputs"
+            try:
+                if CC.keying() == "signature" and CC.canary_ok(self.program, args, self._kinds):
+                    keyed = "signature"
+                key = CC.verify_key(self, inputs, upd, mode, keyed)
+            except Exception:  # noqa: BLE001
+                key = None
+            if key is None:
+                return self._image_off()
+            img = IM.Image.load(IM.path_for(self._image_pkey, key))
+            if img is None or img.h.get("key") != key or img.h.get("keyed") != keyed or not img.fits(args) \
+                    or img.h["update"] != sorted([i, j] for i, j in upd.items()):
+                return self._image_off()
+            got = CC.load_sealed(key)
+            if got is None:
+                return self._image_off()
+            rec, sealed = got
+            if rec.get("keyed", "inputs") != keyed:
+                return self._image_off()
+            here = CC.checked_here(key)
+            if not here and CC.receipt_refusal(rec, sealed, CC.environment(self.opts.device),
+                                               CC.program_hash(self.program)) is not None:
+                return self._image_off()       # the ordinary path warns (TS1357) or checks again
+            r = rec.get("receipt") or {}
+            cov = img.h.get("covered")
+            if img.h.get("kernels") != rec.get("kernels") or not isinstance(cov, list) \
+                    or sorted(cov) != sorted(r.get("binaries") or ()) or not set(cov) <= set(img.binaries) \
+                    or not img.digests_hold():
+                return self._image_off()
+            try:       # the caller's state as it was, put back if the image's answer is refused
+                saved = {i: args[i].clone() for i in upd}
+            except torch.cuda.OutOfMemoryError:
+                torch.cuda.empty_cache()
+                return self._image_off()
+            try:
+                if keyed == "signature":
+                    cargs = CC.canary_inputs(args, self._kinds, rec.get("ints") or {})
+                    if not img.fits(cargs) or CC.fingerprint(img.run(cargs, dev)) != rec.get("canary"):
+                        CC.stats.mismatched += 1
+                        return self._image_off()
+                    outs = img.run(args, dev)
+                else:
+                    outs = img.run(args, dev)
+                    if CC.tensor_digest(outs) != rec.get("outputs"):
+                        CC.stats.mismatched += 1
+                        for i, t in saved.items():
+                            args[i].copy_(t)
+                        return self._image_off()
+            except (RuntimeError, ValueError, KeyError) as e:
+                if isinstance(e, torch.cuda.OutOfMemoryError):
+                    torch.cuda.empty_cache()
+                for i, t in saved.items():
+                    args[i].copy_(t)
+                return self._image_off()
+            self._accept_image(rec, key, keyed, here)
+            self._image = img
+        if any(img.h["alias_out"]):
+            outs = [o if (a and j in upd.values()) else (o.clone() if a else o)
+                    for j, (o, a) in enumerate(zip(outs, img.h["alias_out"]))]
+        if upd:
+            inplace = True
+            for i, j in upd.items():
+                t, o = inputs[i], outs[j]
+                if tuple(o.shape) != tuple(t.shape):
+                    raise ValueError(f"[TS1827] update: output {j} has shape {tuple(o.shape)}, input {i} {tuple(t.shape)}")
+                if o.data_ptr() != t.data_ptr():
+                    t.copy_(o)
+                    inplace = False
+                outs[j] = t
+            self.last_update_inplace = inplace
+        self.calls += 1
+        return outs
+
+    def _accept_image(self, rec, key, keyed, here) -> None:
+        """_accept_record for a call the image answered (no plan to mark)."""
+        from .. import compile_cache as CC
+        self._image_rec = rec
+        self.verified = True
+        self.max_error = max(self.max_error, float(rec.get("max_error", 0.0)))
+        self.max_region_error = max(self.max_region_error, float(rec.get("max_region_error", 0.0)))
+        self.end_to_end_device = "record"
+        cond = list(rec.get("conditioning") or [])
+        if cond:
+            self.conditioning.extend(cond)
+            import warnings
+            warnings.warn(IllConditionedWarning(
+                f"[TS782] compiled program {self.program.name!r}: {len(cond)} output(s) over the float64 bar "
+                f"accepted as ill conditioned (accept_ill_conditioned=True, from the compile cache record): "
+                + "; ".join(f"%{a['output']} error {a['error']:.3g}, bar {a['tolerance']:.3g}" for a in cond)),
+                stacklevel=5)
+        self.near_ties = list(rec.get("near_ties") or [])
+        self.noise_bounds = [dict(r) for r in rec.get("noise_bounds") or ()]
+        self._warn_near_ties(self.near_ties, stacklevel=6)
+        self.compile_cache = {"verify": "hit", "key": key, "keyed": keyed, "code": "TS1350", "image": "used"}
+        if here:
+            CC.stats.hits += 1
+        else:
+            CC.mark_checked(key)
+            CC.stats.reused += 1
+            r = rec["receipt"]
+            self.compile_cache.update(verify="reused", code="TS1356",
+                                      receipt={"key": key, "date": r.get("date"), "binaries": len(r.get("binaries") or ())})
 
     def _record_agrees(self, rec, outs, args, rt, kernels) -> bool:
         """After a verified call: does a record of another process say what this call did? The same
@@ -6553,6 +6896,8 @@ class CompiledProgram:
     @property
     def kernel_verify_seconds(self) -> float:
         """Time the kernel layer spent checking each kernel against its own float64 reference."""
+        if self.__dict__.get("_deferred"):
+            return 0.0      # no plan was built: no kernel ran a check
         return sum(s.ck.verify_seconds for _, s in self.plan.all_steps() if s.kind == "kernel")
 
     def _cut_verdict(self, i: int, inputs, outs, derived, v, error: float, replayed=None) -> bool:

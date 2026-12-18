@@ -1,8 +1,8 @@
 """`truestar fingerprint`: run the cross chip fingerprint, or compare two (docs/CROSS_CHIP.md).
 
-    truestar fingerprint --json fp.json [--cases mlp,transformer] [--dtypes float32,float16]
+    truestar fingerprint --json-out fp.json [--cases mlp,transformer] [--dtypes float32,float16]
                          [--batches 1,7] [--arms truestar_det,eager] [--data-dir D] [--fresh-cache]
-    truestar fingerprint compare a.json b.json [--json diff.json]
+    truestar fingerprint compare a.json b.json [--json-out diff.json]
 
 Exit codes. Run: 0 every claimed (deterministic) row was equal run to run, 1 one was not (TS741),
 2 usage error or no CUDA GPU. Compare: 0 every deterministic row present in both files is bitwise
@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import json
 import sys
+from ..outflags import add_json_out as _add_json_out
 
 EXIT_OK, EXIT_FINDING, EXIT_USAGE = 0, 1, 2
 
@@ -29,7 +30,7 @@ def add_parser(sub) -> None:
     p.add_argument("action", nargs="?", default="run", choices=("run", "compare"),
                    help="run: fingerprint this GPU; compare: diff two fingerprint files")
     p.add_argument("files", nargs="*", help="compare: the two fingerprint JSON files")
-    p.add_argument("--json", dest="json_path", help="write the fingerprint (or the comparison) here")
+    _add_json_out(p, help="write the fingerprint (or the comparison) here")
     p.add_argument("--cases", help="comma list (default: every case)")
     p.add_argument("--dtypes", help="comma list of float32, tf32, float16, bfloat16 (default: all)")
     p.add_argument("--batches", help="comma list of batch sizes (default: 1,7,64,256)")

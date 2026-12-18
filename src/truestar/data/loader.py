@@ -57,6 +57,36 @@ def _scale_spec(device_scale: Any) -> Optional[Dict[Any, np.float32]]:
     return out
 
 
+def _permute_spec(device_permute: Any) -> Optional[Dict[Any, tuple]]:
+    """``device_permute`` checked: {field: axes}, axes a permutation of 0..n-1 of the batched array."""
+    if device_permute is None:
+        return None
+    if not isinstance(device_permute, dict) or not device_permute:
+        raise_("TS1380", f"device_permute must be a non empty dict of field to axes, got {device_permute!r:.120}")
+    out: Dict[Any, tuple] = {}
+    for k, p in device_permute.items():
+        if isinstance(k, bool) or not (k is None or isinstance(k, (int, str))):
+            raise_("TS1380", f"device_permute field {k!r} must be a tuple position (int), a dict key (str) or "
+                             "None for a batch that is one array")
+        try:
+            axes = tuple(p)
+        except TypeError:
+            axes = None
+        if axes is None or any(isinstance(a, bool) or not isinstance(a, (int, np.integer)) for a in axes) \
+                or sorted(int(a) for a in axes) != list(range(len(axes))) or len(axes) < 2:
+            raise_("TS1380", f"device_permute[{k!r}] must be a permutation of 0..n-1 (n >= 2) of the batched "
+                             f"array's axes, got {p!r:.60}")
+        out[k] = tuple(int(a) for a in axes)
+    if None in out and len(out) > 1:
+        raise_("TS1380", "device_permute field None (the whole batch) cannot be combined with other fields")
+    return out
+
+
+def _check_axes(ndim: int, axes: tuple, k: Any) -> None:
+    if ndim != len(axes):
+        raise_("TS1385", f"device_permute[{k!r}] has {len(axes)} axes but the batched field has {ndim} dimensions")
+
+
 def _scaled_numpy(a: np.ndarray, s: np.float32, where: str) -> np.ndarray:
     if not isinstance(a, np.ndarray) or a.dtype.name not in SCALE_DTYPES:
         raise_("TS1385", f"device_scale field {where} must be an array of one of {SCALE_DTYPES}, got "
@@ -140,8 +170,11 @@ class Loader:
     that copy has finished. ``device_scale={field: s}`` ships an integer field (uint8, int8, int16) as it is
     and turns it into float32 ``field * float32(s)`` where the batch lands (on ``device``, else on the
     CPU): the same bits as ``np.multiply(field, np.float32(s), dtype=np.float32)`` in the worker, with
-    a quarter of the bytes on the way for uint8 images. Process workers start the next epoch's first
-    batches while the current epoch drains.
+    a quarter of the bytes on the way for uint8 images. ``device_permute={field: axes}`` reorders a
+    field's batched axes where the batch lands, as one contiguous copy (``(0, 3, 1, 2)`` turns the
+    workers' [N, H, W, C] images into [N, C, H, W], so the workers skip the transpose); with a
+    ``device_scale`` on the same field both run as one pass, with the same bits as the scale and then
+    the transpose. Process workers start the next epoch's first batches while the current epoch drains.
 
     One ``for batch in loader`` serves the rest of the current epoch, then moves to the next epoch.
 
@@ -166,6 +199,9 @@ class Loader:
         device_scale: None (default), or {field: scale} with field a tuple position (int), a dict key
             (str), or None when a batch is one array; each such field (uint8, int8 or int16)
             becomes float32 ``field * float32(scale)`` after the move to ``device``.
+        device_permute: None (default), or {field: axes} with field as for ``device_scale`` and axes a
+            permutation of the batched field's axes; the field becomes the contiguous permuted array
+            after the move to ``device``.
     Returns:
         The loader. Iterating it yields batches in the structure of a sample (a tensor, a tuple or a
         dict of tensors). ``len(loader)`` is the batches per epoch on this rank, ``epoch`` and
@@ -174,12 +210,13 @@ class Loader:
         (or ``with``) stops the workers.
     Raises:
         TS1380 (DataError): for a bad setting (``batch_size``, ``world``, ``rank``, ``mode``,
-            ``workers``, ``prefetch`` or ``device_scale``).
+            ``workers``, ``prefetch``, ``device_scale`` or ``device_permute``).
         TS1381 (DataError): when the source is invalid, for example an array source read out of range.
         TS1384 (DataError): while iterating, when loading a batch raised or a worker process died;
             the message names the epoch, batch and samples.
         TS1385 (DataError): while iterating, when the default collate cannot stack the samples, or a
-            ``device_scale`` field is missing or not a uint8, int8 or int16 array.
+            ``device_scale`` field is missing or not a uint8, int8 or int16 array, or a
+            ``device_permute`` field is missing or has another number of dimensions.
         TS1382 (DataError): from ``load_state_dict``, when the saved position has other settings.
         TS1383 (DataError): from ``load_state_dict``, when the dataset changed.
     Example:
@@ -216,7 +253,8 @@ class Loader:
                  transform: Optional[Callable[[Any, int], Any]] = None,
                  collate: Optional[Callable[[list], Any]] = None, workers: int = 0, mode: str = "thread",
                  prefetch: int = 2, pin_memory: bool = False, device: Any = None, as_torch: bool = True,
-                 shared_memory: bool = True, device_scale: Optional[Dict[Any, float]] = None):
+                 shared_memory: bool = True, device_scale: Optional[Dict[Any, float]] = None,
+                 device_permute: Optional[Dict[Any, tuple]] = None):
         if not isinstance(batch_size, int) or batch_size < 1:
             raise_("TS1380", f"batch_size must be an int of at least 1, got {batch_size!r}")
         if not isinstance(world, int) or world < 1:
@@ -231,6 +269,14 @@ class Loader:
         self.scale = _scale_spec(device_scale)
         if self.scale is not None and device is not None and not as_torch:
             raise_("TS1380", "device_scale with a device needs as_torch=True (numpy arrays stay on the CPU)")
+        self.permute = _permute_spec(device_permute)
+        if self.permute is not None and device is not None and not as_torch:
+            raise_("TS1380", "device_permute with a device needs as_torch=True (numpy arrays stay on the CPU)")
+        fields = set(self.scale or ()) | set(self.permute or ())
+        if None in fields and len(fields) > 1:
+            raise_("TS1380", "device_scale and device_permute must both name the whole batch (field None) or "
+                             "both name fields")
+        self._convert = sorted(fields, key=repr) if fields else None     # the fields converted where the batch lands
         if not (hasattr(source, "__len__") and hasattr(source, "__getitem__")) or _is_array(source):
             source = ArraySource(source)
         self.source, self.batch_size, self.seed = source, batch_size, int(seed)
@@ -312,43 +358,58 @@ class Loader:
 
     def _finish(self, batch, locked: bool = False):
         if not self.as_torch:
-            return self._scale_host(batch) if self.scale is not None else batch
+            return self._convert_host(batch) if self._convert is not None else batch
         if self.device is None:
-            if self.scale is not None:
-                batch = self._scale_host(batch)
+            if self._convert is not None:
+                batch = self._convert_host(batch)
             return to_torch(batch, self.pinned, None)
         if locked:
             out = self._move_from_slot(batch)
         else:
             out = to_torch(batch, self.pinned, self.device)
-        return self._scale_on_device(out) if self.scale is not None else out
+        return self._convert_on_device(out) if self._convert is not None else out
 
     def _fields(self, batch, fn):
-        """``batch`` with ``fn(value, field)`` applied to every ``device_scale`` field."""
-        if None in self.scale:
+        """``batch`` with ``fn(value, field)`` applied to every ``device_scale`` / ``device_permute`` field."""
+        if None in self._convert:
             return fn(batch, None)
         if isinstance(batch, tuple):
             out = list(batch)
         elif isinstance(batch, dict):
             out = dict(batch)
         else:
-            raise_("TS1385", f"device_scale names fields {sorted(map(repr, self.scale))} but a batch is a "
+            raise_("TS1385", f"device_scale / device_permute name fields {self._convert} but a batch is a "
                              f"{type(batch).__name__}, not a tuple or dict")
-        for k in self.scale:
+        for k in self._convert:
             try:
                 v = out[k]
             except (IndexError, KeyError, TypeError):
-                raise_("TS1385", f"device_scale field {k!r} is not in the batch")
+                raise_("TS1385", f"device_scale / device_permute field {k!r} is not in the batch")
             out[k] = fn(v, k)
         return tuple(out) if isinstance(batch, tuple) else out
 
-    def _scale_host(self, batch):
-        return self._fields(batch, lambda v, k: _scaled_numpy(v, self.scale[k], repr(k)))
+    def _convert_host(self, batch):
+        def one(v, k):
+            if self.scale is not None and k in self.scale:
+                v = _scaled_numpy(v, self.scale[k], repr(k))
+            if self.permute is not None and k in self.permute:
+                v = np.asarray(v)
+                _check_axes(v.ndim, self.permute[k], k)
+                v = np.ascontiguousarray(v.transpose(self.permute[k]))
+            return v
+        return self._fields(batch, one)
 
-    def _scale_on_device(self, batch):
+    def _convert_on_device(self, batch):
         import torch
 
         def one(t, k):
+            axes = self.permute.get(k) if self.permute is not None else None
+            if axes is not None:
+                if not isinstance(t, torch.Tensor):
+                    raise_("TS1385", f"device_permute field {k!r} must be an array, got {type(t).__name__}")
+                _check_axes(t.dim(), axes, k)
+            if self.scale is None or k not in self.scale:
+                return t.permute(axes).contiguous()          # a pure copy: the same values in the new order
             if not isinstance(t, torch.Tensor) or str(t.dtype).replace("torch.", "") not in SCALE_DTYPES:
                 raise_("TS1385", f"device_scale field {k!r} must be an array of one of {SCALE_DTYPES}, got "
                                  f"{getattr(t, 'dtype', type(t).__name__)}")
@@ -358,7 +419,13 @@ class Loader:
                 s = self._scale_dev[key] = torch.tensor(float(self.scale[k]), dtype=torch.float32, device=t.device)
             # uint8 x float32 tensor -> float32: each value converted exactly, one float32 product
             # rounded to nearest; the same bits as numpy's float32 multiply (tests/test_dataio_device.py)
-            return torch.mul(t, s)
+            if axes is None:
+                return torch.mul(t, s)
+            # with a permutation: one elementwise pass that reads the permuted view and writes the
+            # contiguous float32 result (the same product per element, only the order of the output changes)
+            v = t.permute(axes)
+            out = torch.empty(v.shape, dtype=torch.float32, device=t.device)
+            return torch.mul(v, s, out=out)
         return self._fields(batch, one)
 
     def _move_from_slot(self, batch):

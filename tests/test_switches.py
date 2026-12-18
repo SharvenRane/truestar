@@ -106,8 +106,9 @@ def test_cli_switches_reports_what_is_set(extra):
 
 # The benchmark harness (scripts/benchspec.py, scripts/bench_run.py) exports TRUESTAR_BENCH_ bookkeeping
 # into every process of a bench run: GATE and GATE_PIDS from register_gate_process, and the rest from
-# bench_run.py. Fails before: no row named them, so `truestar switches --id --strict` inside a bench run
-# (and in tests/test_doc_shell_blocks.py after a test leaked GATE_PIDS) refused with TS2402.
+# bench_run.py. Fails before (0.5): no row named them, so `truestar switches --id --strict` inside a bench
+# run (and in tests/test_doc_shell_blocks.py after a test leaked GATE_PIDS) refused with TS2402. Since 0.7
+# they are no rows at all: the prefix (switches.BENCH_PREFIX) marks them as the harness's.
 _BENCH_RUN_ENV = {"TRUESTAR_BENCH_GATE": "1", "TRUESTAR_BENCH_GATE_PIDS": os.pathsep.join(["101", "202"]),
                   "TRUESTAR_BENCH_SCRIPT": "bench_toy.py", "TRUESTAR_BENCH_PINNED_PID": "202",
                   "TRUESTAR_BENCH_RUN_NONCE": "0" * 32, "TRUESTAR_BENCH_SETTLE_S": "0"}
@@ -127,7 +128,35 @@ def test_cli_switches_strict_exits_0_inside_a_bench_run():
     assert p.returncode == 0, p.stdout[-2000:] + p.stderr[-2000:]
     doc = json.loads(p.stdout)
     assert doc["unknown"] == []
-    assert {r["name"] for r in doc["set"]} == set(_BENCH_RUN_ENV)
+    assert not {r["name"] for r in doc["set"]} & set(_BENCH_RUN_ENV)
+
+
+def test_bench_names_are_not_switches_and_not_counted():
+    """Fails before (base07: 11 rows of kind bench, counted in the 162): the harness's names are no
+    rows of the table, the doc's count leaves them out, and they are listed in a section of their own."""
+    assert not [n for n in sw.SWITCHES if sw.harness(n)]
+    assert "bench" not in sw.KINDS
+    assert sw.active(dict(_BENCH_RUN_ENV, TRUESTAR_TUNE="off")) == {"TRUESTAR_TUNE": ("off", sw.SWITCHES["TRUESTAR_TUNE"])}
+    doc = open(os.path.join(ROOT, "docs", "SWITCHES.md"), encoding="utf-8").read()
+    head = [x for x in doc.splitlines() if x.endswith(" by kind.")]
+    assert head == [x for x in head if x.startswith(f"{len(sw.SWITCHES)} switches: ")] and len(head) == 1
+    section = doc.split("## Benchmark harness names", 1)[1]
+    for n in _BENCH_RUN_ENV:
+        assert f"| `{n}` |" in section, n
+    assert "| `TRUESTAR_TUNE` |" not in section
+
+
+def test_a_script_that_reads_a_name_that_is_no_switch_is_caught(tmp_path):
+    """A script under scripts/ that still sets a removed (or misspelled) switch outside the harness's
+    prefix sets nothing the package reads: the check names it."""
+    src, doc = _tree(tmp_path)
+    scripts = tmp_path / "scripts"
+    shutil.copytree(os.path.join(ROOT, "scripts"), scripts, ignore=shutil.ignore_patterns("__pycache__"))
+    with open(scripts / "bench_cpu.py", "a", encoding="utf-8") as f:
+        f.write('\n\nos.environ["TRUESTAR_PLANTED_GONE"] = "0"\n')
+    bad = _gen().problems(src, doc, str(scripts))
+    assert any(b.startswith("TRUESTAR_PLANTED_GONE is read in scripts (scripts/bench_cpu.py:") for b in bad), bad
+    assert len(bad) == 1, bad
 
 
 def test_a_bench_name_in_scripts_without_a_row_is_caught(tmp_path):
@@ -139,3 +168,41 @@ def test_a_bench_name_in_scripts_without_a_row_is_caught(tmp_path):
     bad = _gen().problems(src, doc, str(scripts))
     assert any(b.startswith("TRUESTAR_BENCH_PLANTED is in the source (scripts/benchspec.py:") for b in bad), bad
     assert not any("TRUESTAR_BENCH_GATE" in b for b in bad), bad
+    assert not any("is read in scripts" in b for b in bad), bad      # the prefix, not the table, covers it
+
+
+# Switches folded into behavior in 0.7 (A10f: a small configuration surface). Each default was the
+# only sane choice; the old path stays where a test or a bench compares it, as a module flag
+# (monkeypatch.setattr), or is gone. Fails before (base07): every one is a row. After: none is, and
+# a process that still sets one sees it under `unknown`, the documented meaning of a removed switch.
+CUT_07 = (
+    # kind measure
+    "TRUESTAR_CONV_ROWS_LAST", "TRUESTAR_CPU_DS_BLOCKS", "TRUESTAR_CPU_LAUNCH_LOCK", "TRUESTAR_CPU_PAD_FEED",
+    "TRUESTAR_CPU_POOL", "TRUESTAR_CPU_TAPE", "TRUESTAR_CPU_TILE", "TRUESTAR_CPU_VEXP", "TRUESTAR_FROZEN_WALK",
+    "TRUESTAR_FUSED_ATTENTION_GRAD", "TRUESTAR_INDEX_COPY_FUSED", "TRUESTAR_LINEAR_CROSS_ENTROPY", "TRUESTAR_PDL",
+    "TRUESTAR_PREFETCH", "TRUESTAR_PW_GRAD16", "TRUESTAR_ROW_JOINS", "TRUESTAR_WGRAD_FUSE_MAX_K",
+    "TRUESTAR_WGRAD_STREAM", "TRUESTAR_LUMEN_CONV", "TRUESTAR_METAL_ATT_GROUP", "TRUESTAR_METAL_ATT_TILE",
+    "TRUESTAR_METAL_LA_BV",
+    # kind user, bits same
+    "TRUESTAR_CAST_ORDER", "TRUESTAR_CE_GRAD_CAST", "TRUESTAR_CE_SCALARS", "TRUESTAR_CONV_TAIL",
+    "TRUESTAR_CONV_TILE_RULE", "TRUESTAR_KBLOCK", "TRUESTAR_LAYOUT_COMPOSE", "TRUESTAR_MULTI_OUTPUT",
+    "TRUESTAR_NATIVE_INDEX_COPY", "TRUESTAR_POOL_WINNERS", "TRUESTAR_RECOMPUTE_CHEAP", "TRUESTAR_ROW_OUTPUTS",
+    "TRUESTAR_SOURCE_ORDER", "TRUESTAR_VIEW_STORE", "TRUESTAR_WGRAD_SERIAL", "TRUESTAR_WGRAD_UPDATE",
+    "TRUESTAR_ZERO_CAT_VIEW", "TRUESTAR_LOGPROB_KERNEL", "TRUESTAR_LUMEN_TUNE_AHEAD", "TRUESTAR_VIEW_FUSION",
+)
+
+
+@pytest.mark.parametrize("name", CUT_07)
+def test_a_folded_switch_is_no_row_and_reads_as_unknown(name):
+    from truestar import kernelset
+    assert name not in sw.SWITCHES
+    assert sw.active({name: "0"}) == {name: ("0", None)}
+    assert kernelset.bit_settings({name: "0"})["unknown"] == [name]
+
+
+def test_the_folded_switches_are_read_nowhere():
+    """No module of the package and no script names a folded switch any more."""
+    mentioned, _ = sw.scan(os.path.join(SRC, "truestar"))
+    s_mentioned, _ = sw.scan(os.path.join(ROOT, "scripts"), skip=())
+    assert not set(CUT_07) & set(mentioned), sorted(set(CUT_07) & set(mentioned))
+    assert not set(CUT_07) & set(s_mentioned), sorted(set(CUT_07) & set(s_mentioned))

@@ -357,7 +357,8 @@ def test_mcp_lists_every_tool(client):
                                           "record", "diff", "export_model", "verify_kernel",
                                           "verify_foreign_kernel", "first_divergence",
                                           "bits_check", "migrate_check", "evalcert_check",
-                                          "explain_code"]
+                                          "explain_code", "environment", "compile_native",
+                                          "run_artifact", "certify", "bisect"]
     for t in tools:
         assert t["inputSchema"]["type"] == "object" and t["description"]
         assert set(t["inputSchema"].get("required", [])) <= set(t["inputSchema"]["properties"])
@@ -455,7 +456,8 @@ def _fake_mcp(monkeypatch, server_cls):
 def test_mcp_sdk_api_detection(monkeypatch, capsys):
     """The sdk transport serves both official SDK shapes: 1.x registers handlers with the
     list_tools()/call_tool() decorators, 2.x takes them as on_list_tools=/on_call_tool= constructor
-    arguments. A Server with neither falls back to builtin under auto, and --impl sdk names the cause."""
+    arguments. auto is the builtin server (it speaks MCP 2026-07-28); --impl sdk takes either SDK shape,
+    and with neither it exits 2 naming the cause."""
     from truestar import mcp_server
 
     class ServerOther:  # neither shape
@@ -487,7 +489,7 @@ def test_mcp_sdk_api_detection(monkeypatch, capsys):
         _fake_mcp(monkeypatch, cls)
         assert mcp_server._sdk_api(cls) == api
         assert mcp_server.sdk_available() and mcp_server.sdk_problem() is None
-        assert mcp_server.serve("auto") == "sdk"
+        assert mcp_server.serve("sdk") == "sdk" and mcp_server.serve("auto") == "builtin"
 
 
 def test_tool_schemas_match_handlers():

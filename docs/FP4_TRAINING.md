@@ -245,6 +245,12 @@ int8 path.
 
 Engines: `torch._int_mm` (int8 times int8 into int32) on the CPU, a Triton `tl.dot` int8 kernel with
 int32 accumulation on CUDA. Both are integer arithmetic. The CUDA tests are owed (OWED_GPU.md).
+CUDA timing on the L40S (dev record, 2026-12-16, 1500 MHz lock, M = N = 512, K = 4096,
+`scripts/mxfp4_int8_rows.py --device cuda --timing-only --reps 20`,
+[data/owed07/int8rows_cuda_l40s.json](data/owed07/int8rows_cuda_l40s.json)): on normal operands every
+output took the int8 path and the GEMM ran 2.39x faster than the float64 block path (2.1 ms against
+5.1 ms); on Student t (2 degrees of freedom) operands 0.12% of outputs qualified and it ran 0.43x (12.0
+ms against 5.1 ms). Bits equal to the float64 block path in both.
 
 Tests (`tests/test_mxint8.py`, bit for bit against `fp4train.gemm`): every pair of E2M1 codes in a
 two block row with the second block 0 to 5 binades above the first, at base exponents -127, -7 and

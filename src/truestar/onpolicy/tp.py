@@ -18,7 +18,8 @@ every rank in its own process with a real torch.distributed gloo all gather; ``r
 the ranks one after another in this process with the gather as a list (the same arithmetic).
 
 Scope: dense blocks with pre norms, full attention, no biases on the row projections, no final
-softcap; the teacher forced trainer forward (the sampler runs at TP 1 on the same model).
+softcap. ``tp_generate`` samples at TP n through the same rank programs (a fixed right padded buffer
+recomputed every step, no KV cache) and ``tp_score`` is the trainer side: equal at TP 1, 2 and 4.
 """
 
 # no "from __future__ import annotations": the rank programs' annotations are evaluated specs
@@ -26,6 +27,7 @@ softcap; the teacher forced trainer forward (the sampler runs at TP 1 on the sam
 import os
 from typing import List, Sequence
 
+import numpy as np
 import torch
 
 _KERN = {}
@@ -339,6 +341,169 @@ def _rank_main(r: int, tp: int, init: str, model, params, ids, device: str, out:
         lg = pol.forward(shard, ids, gather)
         if r == 0:
             torch.save(lg.detach().cpu(), out)
+        dist.barrier()
+    finally:
+        dist.destroy_process_group()
+
+
+# --------------------------------------------------------------------------- the sampler at TP n
+
+
+def _tree_to(t, dev):
+    if isinstance(t, dict):
+        return {k: _tree_to(v, dev) for k, v in t.items()}
+    if isinstance(t, (list, tuple)):
+        return type(t)(_tree_to(v, dev) for v in t)
+    if isinstance(t, torch.Tensor):
+        return t.to(dev)
+    return t
+
+
+def _sample(fwd, prompts, steps: int, temperature: float, top_k: int, top_p: float, seed: int, keys, vocab: int):
+    """Decode ``steps`` tokens per row by teacher forced forwards of one fixed right padded buffer
+    [B, max prompt + steps]: the logits of a slot depend on the slots up to it only (causal), and the
+    buffer's shape never changes, so a token is drawn from the bits the trainer's own forward of the
+    finished rows gives that slot. Returns the draws of each row (``draw_token`` results)."""
+    from .programs import draw_token
+    plen = [len(p) for p in prompts]
+    L = max(plen) + steps
+    ids = torch.zeros(len(prompts), L, dtype=torch.long)
+    for b, p in enumerate(prompts):
+        ids[b, :plen[b]] = torch.as_tensor(p, dtype=torch.long)
+    got = [[] for _ in prompts]
+    for j in range(steps):
+        lg = fwd(ids).detach().cpu()
+        for b in range(len(prompts)):
+            d = draw_token(lg[b, plen[b] + j - 1], temperature, top_k, top_p, seed, keys[b], j)
+            got[b].append(d)
+            ids[b, plen[b] + j] = int(d[0])
+    return got
+
+
+def tp_generate(model, params, prompts, steps: int, tp: int, device: str = "cpu", ranks: str = "inline",
+                temperature: float = 1.0, top_k: int = 0, top_p: float = 1.0, seed: int = 0, row_ids=None,
+                version=None, backend: str = "gloo"):
+    """Sample with the model split over ``tp`` ranks: every forward is ``TPPolicy.forward`` (the rank
+    programs, the all gather of segment results and the fixed tree), so the rollouts' logprobs equal
+    ``tp_score`` at TP 1, 2 or 4 bitwise. Draws are keyed like ``PolicyModel.generate`` (seed, row,
+    step). The decode recomputes the whole fixed buffer every step (no KV cache): an exactness
+    reference, not a fast sampler.
+
+    Args:
+        model: a DecoderLM built with row_segments 4 (or 2).
+        params: its full parameter tree.
+        prompts: int64 prompt sequences (>= 1 token each).
+        steps: tokens to generate per row.
+        tp: 1, 2 or 4.
+        device: "cpu" or "cuda" (ranks="process" with backend "nccl" puts rank r on cuda:r).
+        ranks: "inline" (ranks in turn, gather as a list) or "process" (one process per rank).
+        temperature, top_k, top_p, seed: as ``PolicyModel.generate``.
+        row_ids: optional draw key per prompt, default 0, 1, ...
+        version: the PolicyVersion tagged on every rollout.
+        backend: for ranks="process": "gloo" (gather through the host) or "nccl" (on the GPUs).
+    Returns:
+        one ``Rollout`` per prompt.
+    """
+    from .programs import make_rollout
+    prompts = [np.asarray(p, dtype=np.int64) for p in prompts]
+    keys = list(range(len(prompts))) if row_ids is None else [int(i) for i in row_ids]
+    if len(keys) != len(prompts):
+        raise ValueError(f"[TS023] {len(keys)} row_ids for {len(prompts)} prompts")
+    if any(len(p) < 1 for p in prompts):
+        raise ValueError("[TS023] tp_generate needs at least one prompt token per row")
+    args = (steps, temperature, top_k, top_p, seed, keys, model.vocab)
+    if ranks == "inline":
+        pol = TPPolicy(model, tp, None, device)
+        shards = [pol.shard(params, r) for r in range(tp)]
+        got = _sample(lambda ids: _inline(pol, shards, ids), prompts, *args)
+    elif ranks == "process":
+        got = _spawn(_gen_rank_main, model, params, tp, device, backend, (prompts,) + args)
+    else:
+        raise ValueError("[TS023] ranks must be 'inline' or 'process'")
+    return [make_rollout(p, g, model.vocab, temperature, version) for p, g in zip(prompts, got)]
+
+
+def tp_score(model, params, rollouts, tp: int = 1, device: str = "cpu", ranks: str = "inline", clock=None):
+    """The trainer's logprob of every generated token at TP ``tp`` over the sampler's masks and
+    temperature: the rows are right padded to the sampler's buffer (longest prompt plus tokens), as
+    ``tp_generate`` sampled them.
+
+    Args:
+        model, params: as ``tp_generate``.
+        rollouts: from ``tp_generate`` (all with the same number of tokens).
+        tp: 1, 2 or 4, default 1.
+        device, ranks: as ``tp_train_logits``.
+        clock: optional PolicyClock; its ``check`` runs first (TS1830, TS1831).
+    Returns:
+        one float64 array [n] per rollout.
+    """
+    from . import sampling as SP
+    if clock is not None:
+        clock.check(rollouts)
+    rows = [np.concatenate([r.prompt, r.tokens]) for r in rollouts]
+    lgs = tp_train_logits(model, params, rows, tp, device, ranks)
+    out = []
+    for r, lg in zip(rollouts, lgs):
+        P, n = len(r.prompt), len(r.tokens)
+        out.append(SP.policy_logprobs(lg[P - 1:P - 1 + n], r.tokens, r.temperature,
+                                      SP.unpack_mask(r.masks, model.vocab)))
+    return out
+
+
+def _spawn(main, model, params, tp: int, device: str, backend: str, job):
+    import pickle
+    import tempfile
+
+    import torch.multiprocessing as mp
+
+    from ..parallel.comm import file_init_method
+    if backend not in ("gloo", "nccl"):
+        raise ValueError("[TS023] backend must be 'gloo' or 'nccl'")
+    if backend == "nccl" and (device != "cuda" or torch.cuda.device_count() < tp):
+        raise ValueError(f"[TS023] backend nccl needs device 'cuda' and {tp} GPUs "
+                         f"({torch.cuda.device_count()} visible)")
+    with tempfile.TemporaryDirectory() as tmp:
+        init = file_init_method(os.path.join(tmp, "store"))
+        out = os.path.join(tmp, "out.pkl")
+        mp.start_processes(main, args=(tp, init, model, params, device, backend, job, out), nprocs=tp, join=True,
+                           start_method="spawn")
+        with open(out, "rb") as f:
+            return pickle.load(f)
+
+
+def _gen_rank_main(r: int, tp: int, init: str, model, params, device: str, backend: str, job, out: str):
+    import pickle
+
+    import torch.distributed as dist
+    for k in ("OMP_NUM_THREADS", "MKL_NUM_THREADS"):
+        os.environ.setdefault(k, "1")
+    torch.set_num_threads(1)
+    if backend == "nccl":
+        torch.cuda.set_device(r)
+    dist.init_process_group(backend, init_method=init, rank=r, world_size=tp)
+    try:
+        pol = TPPolicy(model, tp, None, device)
+        dev = torch.device("cuda", r) if backend == "nccl" else torch.device(device)
+        shard = _tree_to(pol.shard(params, r), dev)
+
+        def gather(t):
+            if backend == "nccl":
+                t = t.contiguous()
+                got = [torch.empty_like(t) for _ in range(tp)]
+                dist.all_gather(got, t)
+                return got
+            host = t.detach().cpu().contiguous()
+            got = [torch.empty_like(host) for _ in range(tp)]
+            dist.all_gather(got, host)
+            return [g.to(t.device) for g in got]
+
+        prompts, rest = job[0], job[1:]
+        # every rank runs the same loop: the head is replicated, so every rank has the same logits and
+        # draws the same keyed tokens; rank 0 writes them
+        got = _sample(lambda ids: pol.forward(shard, ids, gather), prompts, *rest)
+        if r == 0:
+            with open(out, "wb") as f:
+                pickle.dump(got, f)
         dist.barrier()
     finally:
         dist.destroy_process_group()

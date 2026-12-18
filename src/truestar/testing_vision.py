@@ -271,7 +271,9 @@ def _fasterrcnn():
 
 def _retinanet():
     from torchvision.models.detection import retinanet_resnet50_fpn
-    return retinanet_resnet50_fpn(**_det_kwargs())
+    # score_thresh 0: with random weights every class score sits near the head's prior (0.01), under the
+    # default 0.05, and the full forward would keep no box; few candidates per level keep it small
+    return retinanet_resnet50_fpn(**_det_kwargs(), score_thresh=0.0, topk_candidates=50, detections_per_img=20)
 
 
 def _maskrcnn():

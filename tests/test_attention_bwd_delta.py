@@ -127,14 +127,38 @@ def test_cpu_blocks_take_the_same_delta():
     assert e[0] <= 3.0 * base[0] + 2.0 ** -8, (e, base)
 
 
+@gpu
+@pytest.mark.parametrize("D", [64, 128])
+@pytest.mark.parametrize("causal", [False, True])
+def test_tree_row_sums_follow_the_keys_alone(D, causal, monkeypatch):
+    """exact_mode 3 (_rowsum_tree: a fixed pairwise tree inside each 16 key group, groups in key order):
+    dq, dk and dv keep their bits across dq tiles (query rows, key step, warps) and across the two visit
+    orders, and stay at the rounded math's error on keys with a common part."""
+    monkeypatch.setattr(AB, "exact_mode", lambda dtype, portable=False, d=64: 3 if AB.exact_delta(dtype) else 0)
+    q, k, v, o, do, lse, want = _inputs(2, 3, 300, D, torch.bfloat16, causal, 9 + D, dense=True)
+    ref = AB._triton(q, k, v, o, do, D ** -0.5, causal, False, lse=lse, use_ds=False, schedule="two").clone()
+    tiles = [(32, 32, 4), (64, 64, 4), (64, 32, 8), (32, 64, 2), (16, 16, 1)] + ([(128, 32, 8)] if D == 128 else [])
+    for cfg in tiles:
+        got = AB._triton(q, k, v, o, do, D ** -0.5, causal, False, lse=lse, use_ds=False, schedule="two",
+                         cfg={"q": cfg})
+        for i in range(3):
+            assert torch.equal(ref[i].view(torch.int16), got[i].view(torch.int16)), (cfg, i)
+    one = AB._triton(q, k, v, o, do, D ** -0.5, causal, False, lse=lse, use_ds=False, schedule="onepass")
+    assert torch.equal(ref[1].view(torch.int16), one[1].view(torch.int16))
+    assert torch.equal(ref[2].view(torch.int16), one[2].view(torch.int16))
+    base = _err(_rounded_math(q, k, v, do, causal), want)
+    e = _err(ref, want)
+    assert all(e[i] <= 3.0 * base[i] + 2.0 ** -8 for i in range(3)), (e, base)
+
+
 def test_exact_mode_keeps_ieee_in_the_same_bits_modes(monkeypatch):
-    """The tensor core split of the delta's row sums (exact_mode 2, chip specific rounding) runs only
-    outside the same bits modes, off AMD and at head dims up to 64; the others keep the IEEE ones product
-    (1), float32 keeps rowsum(o * do) (0)."""
+    """The pairwise tree of the delta's row sums (exact_mode 3) runs outside the same bits modes and off
+    AMD at every head dim; the same bits modes and AMD keep the IEEE ones product (1), float32 keeps
+    rowsum(o * do) (0)."""
     monkeypatch.setattr(AB, "_rocm", lambda: False)
-    assert AB.exact_mode(torch.bfloat16) == 2 and AB.exact_mode(torch.float16) == 2
+    assert AB.exact_mode(torch.bfloat16) == 3 and AB.exact_mode(torch.float16) == 3
     assert AB.exact_mode(torch.bfloat16, portable=True) == 1
-    assert AB.exact_mode(torch.bfloat16, d=128) == 1 and AB.exact_mode(torch.float16, d=32) == 2
+    assert AB.exact_mode(torch.bfloat16, d=128) == 3 and AB.exact_mode(torch.float16, d=32) == 3
     assert AB.exact_mode(torch.float32) == 0
     monkeypatch.setattr(AB, "_rocm", lambda: True)
     assert AB.exact_mode(torch.float16) == 1

@@ -34,7 +34,7 @@ and a whole attention block are each one kernel.
 | `Dim(size)` | the value of a size (an int, or a symbol bound at call time) |
 | `Index(axis)` | the current index along an axis, as a number |
 | `Load(buffer, index, pad=None)` | element of an input; each index entry is an `Axis`, an `int` (0 for a broadcast dim) or a strided index (below) |
-| `Unary(op, x)` | `neg exp log sqrt rsqrt sigmoid tanh abs not erf cos sin expm1` (`expm1` added 2026-11-24: `np.expm1`, `torch.expm1`, `cpu_math.expm1` in numba (Truestar's own, kernel/cpu_math.py), `libdevice.expm1` in Triton), and `round32` (2026-11-28, section 4b: the rounding of a float32 store; `np.float32` in numba, nothing in a float32 Triton, Metal or Lumen kernel, the identity in the float64 references), and `rnd_bfloat16 rnd_float16` (2026-11-28, below) |
+| `Unary(op, x)` | `neg exp log sqrt rsqrt sigmoid tanh abs not erf cos sin expm1` (`expm1` added 2026-11-24: `np.expm1`, `torch.expm1`, `cpu_math.expm1` in numba (Truestar's own, kernel/cpu_math.py), `libdevice.expm1` in Triton), and `round32` (2026-11-28, section 4b: the rounding of a float32 store; `np.float32` in numba, nothing in a float32 Triton, Metal or Lumen kernel, the identity in the float64 references), and `rnd_bfloat16 rnd_float16` (2026-11-28, below), and `rnd_float8_e4m3fn` (2026-12-16: a model's cast to float8 E4M3 FN and back by the IR's cast rule, nearest even, a finite value past 448 saturates to +-448, an infinity or NaN gives NaN; computed exactly in the float64 references, so it takes no 16 bit tolerance; a helper on the bits in numba and in Triton, added to a kernel's source only where it is used; not on Metal or Lumen tiles) |
 | `Binary(op, a, b)` | `add sub mul div maximum minimum`, comparisons `lt le gt ge eq ne`, logic `and or` |
 | `Where(c, a, b)` | select |
 | `Reduce(op, axis, body)` | `sum max min` of body over axis |
@@ -493,7 +493,7 @@ the check and the copy in one kernel (before the review fix, which stored a clam
 flag was read) an ungraphed step went from 133 to 109 GPU launches and the replayed graph did not
 get faster (745 us with and without); the two kernel form adds one launch per copy and has not
 been timed yet.
-`TRUESTAR_NATIVE_INDEX_COPY=0` keeps the torch step. Tests: tests/test_native_index_copy.py.
+`compiler.gather_native.NATIVE_INDEX_COPY = False` (a test hook) keeps the torch step. Tests: tests/test_native_index_copy.py.
 
 ## 6b. Determinism
 
@@ -611,7 +611,7 @@ been timed yet.
   under a bitwise check (42 and 63 tiles of the 512 x 512 weight were all bitwise equal; launched
   from Python its timings are too compressed to choose tiles, the step profile is the tool), and
   `TRUESTAR_BUCKET_TILES=<file>` lays a JSON table over the built in one. The file can name tiles
-  only, so it cannot change a bit. `TRUESTAR_FROZEN_WALK=0` gives the tiles of before.
+  only, so it cannot change a bit. `kernel.triton_backend.FROZEN_WALK = False` (a measurement hook) gives the tiles of before.
   Folded rows (batch axes folded into M) take none of this: other tiles changed their bits on an
   L4, so until bitwise evidence exists there a deterministic folded contraction has one tile per
   operand class at every row count (`triton_backend.FOLDED_TILE`), no split K, and the table file

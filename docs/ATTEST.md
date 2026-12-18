@@ -2,7 +2,7 @@
 
 Author: Sharven Rane. Written 2026-12-05, extended 2026-12-06 (more evidence, build records).
 Code: `src/truestar/attest/`, `src/truestar/trainreplay/challenge.py`; tests `tests/test_attest.py`,
-`tests/test_attest_evidence.py`, `tests/test_attest_stock.py`, `tests/test_challenge.py`.
+`tests/test_attest_evidence.py`, `tests/test_attest_stock.py`, `tests/test_attest_numerics.py`, `tests/test_challenge.py`.
 
 [CHANGE_PACK.md](CHANGE_PACK.md) manifests and [EVAL_CERT.md](EVAL_CERT.md) certificates are
 evidence Truestar can check. `truestar attest` puts that evidence in the carrier outside tools
@@ -40,7 +40,7 @@ truestar attest verify before.dsse.json --pubkey signer.pub
 read). `wrap` writes `before.dsse.json`, one JSON line, so the same file is a valid `.intoto.jsonl`.
 Subjects: the manifest file, the outputs file the manifest names when it sits beside it, and every
 `--artifact`, each named relative to the manifest's directory (`--root` to change it). `--report`
-adds a `python -m truestar.changepack compare --json` report, so the predicate carries the verdict
+adds a `python -m truestar.changepack compare --json-out` report, so the predicate carries the verdict
 (IDENTICAL, BOUNDED, REVALIDATE). An HMAC key is refused for signing (TS2124): nobody outside could
 verify it.
 
@@ -226,6 +226,107 @@ for Truestar's build type, that the command is a list of strings and the source 
 resolved dependency (TS2128 otherwise). The release workflow (`.github/workflows/release.yml`)
 already attaches GitHub's own build provenance to the wheels; this command is for every other run
 (a CI test run, a benchmark box, a local build) and is opt in.
+
+## Numerics receipts
+
+`truestar attest numerics` signs a receipt for one served output: these output bytes came from this
+`.tstar` file, through this executor on this device, under this contract, and were checked against
+the float64 reference interpreter on the same inputs with this bound.
+
+```
+truestar attest numerics model.tstar inputs.safetensors --bound 1e-5 --key signer
+truestar attest verify model.outputs.numerics.dsse.json --pubkey signer.pub
+```
+
+It runs the artifact with `--executor` (default `reference`, the float64 interpreter cast to the
+declared dtypes), writes the outputs (`--outputs`, default `MODEL.outputs.safetensors`), runs the
+float64 reference without the cast, and signs the statement. Exit 0 for PASS; exit 1 for FAIL with
+TS2780, and the receipt is still written, because it records what happened.
+
+### numerics v1
+
+`https://github.com/SharvenRane/truestar/blob/main/docs/ATTEST.md#numerics-v1`. The subjects are the
+output files by sha256. The predicate:
+
+| field | holds |
+|---|---|
+| `contract` | `truestar_version`, `kernelset_id` and `effective_id` of the code that computed the outputs ([SWITCHES.md](SWITCHES.md#kernel-set-id-and-the-bit-settings-gate) names both IDs; `--kernelset-id` overrides the computed one) |
+| `model` | the `.tstar` file's name relative to the root, its sha256 and the program hash from its header |
+| `check.reference`, `check.metric` | `float64` and `max_rel_error`: per output, the largest absolute difference over the output's largest float64 magnitude |
+| `check.bound`, `check.worst_error`, `check.per_output` | the bound, the largest error over all outputs, and the error of each output |
+| `check.problem`, `check.verdict` | why an output could not be compared (empty when all could), and `PASS` when there is no problem and `worst_error <= bound`, else `FAIL` |
+| `executor`, `device` | what served the outputs |
+
+`verify` refuses a numerics predicate whose verdict does not follow from its own numbers, or whose
+worst error is not the largest per output error (TS2128), and with files it also checks the model
+file's sha256 when that file is under the root (TS2123); a verifier that holds only the outputs
+still checks them. `tests/test_attest_numerics.py` signs one receipt, verifies it, and shows each
+of these refusals: an edited payload, another key, a signed verdict that contradicts its bound or
+its errors, an edited output file and an edited model file.
+
+## ML BOM and SPDX AI
+
+Two inventory formats describe a model; both are written from a `.tstar` file and, when given, a
+numerics receipt (`--numerics FILE --pubkey KEY`; the receipt is verified first and must name the
+same file by sha256, else TS2782). Without a receipt they use the export check stored in the file
+(its bound and the largest error of its checks, executor `reference`).
+
+```
+truestar attest mlbom model.tstar --numerics model.outputs.numerics.dsse.json --pubkey signer.pub
+truestar attest spdx model.tstar --emit --numerics model.outputs.numerics.dsse.json --pubkey signer.pub
+truestar attest spdx vendor.spdx.json --format agent
+```
+
+**CycloneDX.** `truestar attest mlbom` writes a CycloneDX 1.6 JSON BOM (`MODEL.cdx.json`) with one
+component of type `machine-learning-model`: the file's `SHA-256` in `hashes`; a `modelCard` whose
+`modelParameters.inputs` and `outputs` give one `format` per tensor (`input: f32[B,4]`, the only field
+those items have in the 1.6 schema), whose `quantitativeAnalysis.performanceMetrics` hold the
+relative error against float64 over all outputs and per output, and whose
+`considerations.technicalLimitations` say what the check does not cover; and these properties:
+
+| property | value |
+|---|---|
+| `truestar:check:source` | `numerics receipt` or `export check` |
+| `truestar:check:verdict`, `truestar:check:bound`, `truestar:check:worstError` | the check's verdict, bound and worst error |
+| `truestar:check:reference`, `truestar:check:executor`, `truestar:check:device` | `float64`, and what served the outputs |
+| `truestar:contract:version`, `truestar:kernelset:id` | the Truestar version and kernel set ID of the receipt |
+| `truestar:predicate:type`, `truestar:predicate:sha256` | the receipt's predicate type and the sha256 of its signed statement bytes |
+| `truestar:artifact:programHash`, `truestar:artifact:formatVersion` | from the file's header |
+
+The names follow the CycloneDX property taxonomy rules: a namespace, colon separated segments of
+letters and digits, lower case namespace. `truestar` is not a registered top level namespace in
+that taxonomy; this table is its published description. The BOM holds no clock time and its
+`serialNumber` is a UUID derived from the file and receipt digests, so the same inputs give the
+same bytes. `check_shape` in `src/truestar/attest/mlbom.py` checks the parts of the 1.6 schema the
+BOM uses, with no network and no schema package.
+
+**SPDX 3.0.1.** `truestar attest spdx FILE` reads an SPDX 3.0.1 `JSON-LD` document (the 3.0.1
+context and an `@graph`) or one `ai_AIPackage` element, and reports for each AI package which of
+the 15 AI profile fields it fills, which fields the profile makes required are missing (`spdxId`,
+`creationInfo`, `name`, `releaseTime`, `suppliedBy`, `software_downloadLocation`,
+`software_packageVersion`, `software_primaryPurpose`), and values of the wrong form (an enumeration
+value, a string list, a `DictionaryEntry`, a date time). Exit 0 when complete, 1 with TS2784
+otherwise, 2 with TS2783 for a document that is not SPDX 3.0.1 or holds no AI package. It also says
+which fields Truestar evidence fills:
+
+| AI profile field | Truestar evidence |
+|---|---|
+| `ai_metric` | the relative error against float64, over all outputs and per output |
+| `ai_metricDecisionThreshold` | the bound |
+| `ai_standardCompliance` | the numerics predicate type URI, or [EXPORT.md](EXPORT.md) for the export check |
+| `ai_limitation` | what the check does not cover |
+
+With `--emit` it writes a minimal document for a `.tstar` file instead (`MODEL.spdx.json`): a
+creation info, the supplier (`--supplier`) and one `ai_AIPackage` with the required fields, the
+file's sha256 in `verifiedUsing` and the four fields above; `--release-time` defaults to the export
+time in the file. The emitted document passes the check above. The shape rules are a local subset
+of the SPDX 3.0.1 JSON schema, written for this check.
+
+Field names were checked at the source on 2026-12-16: the CycloneDX 1.6 JSON schema
+(`schema/bom-1.6.schema.json` of CycloneDX/specification at tag 1.6), the CycloneDX property
+taxonomy README, the SPDX 3.0.1 `AIPackage` page
+(spdx.github.io/spdx-spec/v3.0.1/model/AI/Classes/AIPackage/), the 3.0.1 `JSON-LD` context and the
+3.0.1 JSON schema (spdx.org/rdf/3.0.1/spdx-context.jsonld, spdx.org/schema/3.0.1/spdx-json-schema.json).
 
 ## Verified with stock tools
 

@@ -25,10 +25,12 @@ from .core import (Op, Program, Trace, Verdict, demo_program, dispute, merkle_pr
 from .log import LogError, RequestLog, read_log, write_demo_log
 from .spec import SpecError, build, chain_spec, demo_spec, make_spec, mlp_spec, program_id
 from .irspec import from_ir, ir_inputs
+from .suite import SuiteResult, read_manifest, record_suite, verify_suite
 from .verify import VerifyResult, verify_log, verify_request
 
 __all__ = ["Op", "Program", "Trace", "Verdict", "demo_program", "dispute", "merkle_proof", "merkle_root", "start_hash",
            "run_op", "trace", "verify_proof",
            "LogError", "RequestLog", "read_log", "write_demo_log",
            "SpecError", "from_ir", "ir_inputs", "build", "chain_spec", "demo_spec", "make_spec", "mlp_spec", "program_id",
+           "SuiteResult", "read_manifest", "record_suite", "verify_suite",
            "VerifyResult", "verify_log", "verify_request"]

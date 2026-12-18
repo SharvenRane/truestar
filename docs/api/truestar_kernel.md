@@ -857,6 +857,19 @@ method: `wide_art(self)`
 The wide form of this Triton kernel (opts idx64), built on first use.
 ```
 
+### CompiledKernel.rows_art
+
+method: `rows_art(self, idx64=False)`
+
+```text
+This Triton kernel with its looped column sum as the row program (opts rows_only,
+triton_backend.wide_columns), built on first use: a launch the wide program cannot match
+bit for bit runs it (_rows_only_launch).
+
+Args:
+    idx64: also the wide form (64 bit offsets).
+```
+
 ### CompiledKernel.serial_kern
 
 method: `serial_kern(self)`
@@ -1106,7 +1119,9 @@ function: `clear_memory_cache()`
 
 ```text
 Forget loaded kernels in this process (the disk cache stays), and which program records this
-process has verified (compile_cache.checked_here): what a new process starts from.
+process has verified (compile_cache.checked_here): what a new process starts from. Program images
+queued for process exit (compiler/image.py defer_record) are recorded first: a queued record holds
+its program, and so its kernel modules, alive.
 ```
 
 ## compile

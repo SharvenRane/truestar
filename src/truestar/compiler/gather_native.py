@@ -735,18 +735,22 @@ INDEX_COPY_MAX_ROWS = 4096   # rows one native index_copy checks pairwise for re
 INDEX_CHECK_ONE_ROWS = 64    # up to this many rows one check program writes the flag (no zero fill)
 
 
+NATIVE_INDEX_COPY = True
+
+
 def index_copy_on() -> bool:
-    """TRUESTAR_NATIVE_INDEX_COPY=0 keeps the torch index_copy_ and its separate index checks."""
-    import os
-    return os.environ.get("TRUESTAR_NATIVE_INDEX_COPY", "1") != "0"
+    """NATIVE_INDEX_COPY False keeps the torch index_copy_ and its separate index checks."""
+    return bool(NATIVE_INDEX_COPY)
+
+
+INDEX_COPY_FUSED = True      # False: the check and the copy as two launches (a measurement hook)
 
 
 def index_copy_fused() -> bool:
-    """TRUESTAR_INDEX_COPY_FUSED=0 keeps the check and the copy as two launches for up to
+    """INDEX_COPY_FUSED False keeps the check and the copy as two launches for up to
     INDEX_CHECK_ONE_ROWS rows (one launch checks and copies by default: a decode step writes one
     row per cache, and the check launch cost about 1.5 us of a 1.6 us copy)."""
-    import os
-    return os.environ.get("TRUESTAR_INDEX_COPY_FUSED", "1") != "0"
+    return INDEX_COPY_FUSED
 
 
 def index_copy_rows(x: torch.Tensor, d: int, i: torch.Tensor, src: torch.Tensor):
@@ -1094,10 +1098,39 @@ def _numba_kernels():
     return locked(ts_gather_cpu), locked(ts_arg_cpu), locked(ts_scatter_cpu)
 
 
+GATHER_SERIAL_MAX = 1 << 15     # most elements a CPU tape's gather copies with the serial kernel
+
+
+@functools.lru_cache(maxsize=None)
+def _numba_gather_serial():
+    """ts_gather_cpu compiled without parallel=True (its prange then runs as a plain loop on the
+    calling thread): the same reads and stores in the same order per element, so the same bits. A
+    CPU tape launches it for a small gather (cpu_tape._gather_op, at most GATHER_SERIAL_MAX
+    elements): a parallel launch of one row (the S7 decode step's embedding lookup) cost about
+    20 us of waking the worker threads, more than the copy (2026-12-16)."""
+    import types
+    import numba
+    f = _numba_kernels()[0]
+    f = getattr(f, "ts_unlocked", f).py_func
+    import sys
+    name = "ts_gather_cpu_serial"
+    rename = {"co_name": name}
+    if sys.version_info >= (3, 11):    # code objects carry co_qualname from Python 3.11 on
+        rename["co_qualname"] = name
+    g = types.FunctionType(f.__code__.replace(**rename), f.__globals__, name,
+                           f.__defaults__, f.__closure__)
+    g.__qualname__ = name
+    return numba.njit(cache=True)(g)
+
+
 
 
 def _flat(t: torch.Tensor):
     """A 1D numpy view of every element ``t`` can address from its first one (no copy)."""
+    if t.numel() and t.is_contiguous():
+        # the span is t's own elements: its flat view (about 1 us against 3.6 for as_strided and
+        # numpy, per index tensor of every gather launch of a CPU tape)
+        return t.reshape(-1).numpy()
     span = 1 + sum((s - 1) * st for s, st in zip(t.shape, t.stride())) if t.numel() else 1
     return torch.as_strided(t, (span,), (1,), t.storage_offset()).numpy()
 
@@ -1173,7 +1206,8 @@ def _triton_take_rows():
     import triton.language as tl
 
     @triton.jit
-    def ts_take_rows(px, po, pi, pflag, R, NI, N, C, BR: tl.constexpr, BC: tl.constexpr):
+    def ts_take_rows(px, po, pi, pflag, R, NI, N, C, BR: tl.constexpr, BC: tl.constexpr,
+                     ALL: tl.constexpr = 0):
         r = (tl.program_id(0) * BR + tl.arange(0, BR)).to(tl.int64)
         c = (tl.program_id(1) * BC + tl.arange(0, BC)).to(tl.int64)
         rm = r < R
@@ -1186,7 +1220,10 @@ def _triton_take_rows():
         v = tl.load(px + ((a * N + i) * C)[:, None] + c[None, :], mask=msk, other=0)
         tl.store(po + r[:, None] * C + c[None, :], v, mask=msk)
         nb = tl.sum(bad.to(tl.int32), axis=0)
-        tl.store(pflag, (nb > 0).to(tl.int8), mask=nb > 0)
+        if ALL:     # every program reads every row (one row block): each writes the whole verdict
+            tl.store(pflag, (nb > 0).to(tl.int8))
+        else:
+            tl.store(pflag, (nb > 0).to(tl.int8), mask=nb > 0)
 
     _K["t"] = _indexed(ts_take_rows)[0]
     return ts_take_rows
@@ -1211,23 +1248,43 @@ def _take_rows(op, attrs, x, ts, p) -> Optional[Tuple[int, int, int, torch.Tenso
     return A, x.shape[d], C, ts[0].reshape(-1)
 
 
+def _take_rows_blocks(arc) -> Tuple[int, int]:
+    """(BR, BC) of the row copy of ``arc``."""
+    A, N, C, i = arc
+    R = A * i.numel()
+    BC = min(_np2(C), 1024)
+    return max(1, min(_np2(R), 4096 // BC)), BC
+
+
+def take_rows_writes_flag(arc) -> bool:
+    """True when the row copy of ``arc`` writes its whole verdict (0 or 1), so its flag needs no
+    zeroing first: one row block, which every program reads, so every program stores the same
+    value. A decode step's reads (its embedding rows, its rotary rows, its mask row) are one block."""
+    BR, _ = _take_rows_blocks(arc)
+    return arc[0] * arc[3].numel() <= BR
+
+
 def _take_rows_triton(arc, x, out, flag) -> None:
     import triton
     A, N, C, i = arc
     NI = i.numel()
     R = A * NI
-    BC = min(_np2(C), 1024)
-    BR = max(1, min(_np2(R), 4096 // BC))
+    BR, BC = _take_rows_blocks(arc)
     e = BR * BC
     _triton_take_rows()[(triton.cdiv(R, BR), triton.cdiv(C, BC))](
-        _bits(x), _bits(out), i, flag, R, NI, N, C, BR=BR, BC=BC,
+        _bits(x), _bits(out), i, flag, R, NI, N, C, BR=BR, BC=BC, ALL=1 if take_rows_writes_flag(arc) else 0,
         num_warps=1 if e <= 512 else (2 if e <= 2048 else 4), enable_fp_fusion=False)
 
 
-def gather(op: str, attrs, args, backend: str):
+def gather(op: str, attrs, args, backend: str, flag: Optional[torch.Tensor] = None):
     """(result, flag, index read first) of one read by Truestar's kernel, or None when the torch step
     must run it (the caller then does). ``flag`` is a 1 element int8 tensor, nonzero when an index
-    was out of range. Plans are kept per signature (shapes, strides, dtypes, devices)."""
+    was out of range. Plans are kept per signature (shapes, strides, dtypes, devices).
+
+    ``flag``: a one byte int8 device tensor to write the verdict into (a slot of the call's flag
+    arena, compiler/runtime._flag_slot, so a CUDA graph recording copies every verdict of the call
+    to the host in one copy), or None for a new one. Its contents on entry do not matter: a row copy
+    that writes its whole verdict (take_rows_writes_flag) writes it, every other read zeroes it first."""
     x, idx = args[0], args[1:]
     key = (op, attrs.get("dim"), backend, x.dtype, x.device, tuple(x.shape), x.stride(),
            tuple(None if t is None else (t.dtype, t.device, tuple(t.shape), t.stride()) for t in idx))
@@ -1240,11 +1297,14 @@ def gather(op: str, attrs, args, backend: str):
         return None
     ts = p.index_tensors(idx)
     out = torch.empty(p.out_shape, dtype=x.dtype, device=x.device)
-    flag = torch.zeros(1, dtype=torch.int8, device=x.device)
+    arc = _take_rows(op, attrs, x, ts, p) if backend == "triton" and out.numel() else None
+    if flag is None:
+        flag = torch.zeros(1, dtype=torch.int8, device=x.device)
+    elif arc is None or not take_rows_writes_flag(arc):
+        flag.zero_()
     if out.numel() == 0:
         return out, flag, ts[0]
     try:
-        arc = _take_rows(op, attrs, x, ts, p) if backend == "triton" else None
         if arc is not None:
             _take_rows_triton(arc, x, out, flag)
         elif backend == "triton":

@@ -96,11 +96,11 @@ def test_rule_changes_the_cache_key_only_when_on(monkeypatch):
 
 def test_canonical_store_forms_take_no_helpers(monkeypatch):
     # a tiled contraction stores every NaN as 0x7FC00000: the helpers would only cost time there
-    monkeypatch.setenv("TRUESTAR_CPU_TILE", "1")
+    monkeypatch.setattr("truestar.kernel.cpu_backend.TILE", True)
     src = _source(monkeypatch, _matmul(), True)
     assert "_nmade" not in src and "_nmul" not in src and "_nadd" not in src
     # a plain loop sum takes the helpers only on its second pass, after it found a NaN
-    monkeypatch.setenv("TRUESTAR_CPU_TILE", "0")
+    monkeypatch.setattr("truestar.kernel.cpu_backend.TILE", False)
     src = _source(monkeypatch, _rowsum(), True)
     assert "+= a[" in src and "_nadd(acc" in src
 
@@ -164,7 +164,7 @@ def test_unary_nan_bits_at_every_position(monkeypatch):
 
 def test_plain_sum_nan_bits(monkeypatch):
     monkeypatch.setenv("TRUESTAR_VERIFY", "off")
-    monkeypatch.setenv("TRUESTAR_CPU_TILE", "0")      # the plain loop nest stores the sum's bits
+    monkeypatch.setattr("truestar.kernel.cpu_backend.TILE", False)      # the plain loop nest stores the sum's bits
     a = np.ones((6, 37), dtype=np.uint32) * ONE
     a[0, 3], a[0, 30] = INF, NINF                     # inf + -inf
     a[1, 5], a[1, 6], a[1, 7] = PAY, INF, NINF        # a NaN term first: its bits

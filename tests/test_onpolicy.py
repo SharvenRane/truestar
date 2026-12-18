@@ -405,6 +405,95 @@ def test_tp_without_the_segment_tree_is_not_bitwise(dev):
     assert nd > 0
 
 
+def _prompts(n=3, seed=9, vocab=500):
+    g = torch.Generator().manual_seed(seed)
+    return [torch.randint(0, vocab, (int(k),), generator=g).numpy() for k in torch.randint(4, 11, (n,), generator=g)]
+
+
+@pytest.mark.parametrize("dev", DEVICES)
+@pytest.mark.parametrize("dt", ["f32", "bf16"])
+def test_tp_sampler_logprobs_equal_the_trainer_bitwise(dt, dev):
+    """Rollouts sampled at TP 2 and TP 4 (tp_generate) are scored by the trainer at TP 1 and at the
+    sampler's TP with the same bits, draw the same tokens as TP 1, and in float32 equal the whole
+    trainer program (PolicyModel.score) too."""
+    from truestar.onpolicy.tp import tp_generate, tp_score
+    m = _segmented(_model("qwen3", dt, vocab=500), 4)
+    p = _params(m, dev)
+    prompts = _prompts()
+    kw = dict(temperature=0.9, top_k=40, top_p=0.95, seed=11, device=dev)
+    ref = tp_generate(m, p, prompts, 6, 1, **kw)
+    res = {}
+    for tp in (2, 4):
+        rolls = tp_generate(m, p, prompts, 6, tp, **kw)
+        same_tokens = all(np.array_equal(a.tokens, b.tokens) for a, b in zip(rolls, ref))
+        lp1 = tp_score(m, p, rolls, 1, device=dev)
+        lpn = tp_score(m, p, rolls, tp, device=dev)
+        res[tp] = (same_tokens, OP.rollouts_equal([r.logprobs for r in rolls], lp1),
+                   OP.rollouts_equal([r.logprobs for r in rolls], lpn))
+    whole = OP.rollouts_equal([r.logprobs for r in ref], OP.PolicyModel(m, device=dev).score(p, ref))
+    _row(f"ROW onpolicy tp sampler {dt} {dev}: (same tokens as TP 1, == trainer TP 1, == trainer same TP) {res}; "
+         f"TP 1 sampler == whole trainer program {whole}; {sum(len(r.tokens) for r in ref)} tokens per TP")
+    assert res == {2: (True, True, True), 4: (True, True, True)}
+    if dt == "f32":
+        assert whole
+
+
+def test_tp_sampler_in_processes_with_a_real_all_gather():
+    from truestar.onpolicy.tp import tp_generate, tp_score
+    m = _segmented(_model("qwen3", "f32", vocab=300, dim=64), 4)
+    p = _params(m, "cpu")
+    prompts = _prompts(n=2, vocab=300)
+    kw = dict(temperature=1.0, top_p=0.9, seed=4, row_ids=[7, 3])
+    inline = tp_generate(m, p, prompts, 4, 2, **kw)
+    proc = tp_generate(m, p, prompts, 4, 2, ranks="process", **kw)
+    assert all(np.array_equal(a.tokens, b.tokens) for a, b in zip(proc, inline))
+    assert OP.rollouts_equal([r.logprobs for r in proc], [r.logprobs for r in inline])
+    assert OP.rollouts_equal([r.logprobs for r in proc], tp_score(m, p, proc, 1))
+
+
+def test_tp_sampler_without_the_segment_tree_is_not_bitwise():
+    """Control: TP 2 sampling of a model whose row projections are halves (what a plain model's TP does),
+    scored by the plain trainer: the logprobs differ."""
+    from truestar.onpolicy.tp import tp_generate
+    plain = _model("qwen3", "f32", vocab=500)
+    halves = _segmented(plain, 2)
+    p = _params(plain, "cpu")
+    rolls = tp_generate(halves, p, _prompts(), 6, 2, temperature=1.0, seed=2)
+    lp = OP.PolicyModel(plain).score(p, rolls)
+    nd = sum(int((a != b).sum()) for a, b in zip([r.logprobs for r in rolls], lp))
+    _row(f"ROW onpolicy tp sampler control plain vs halves: {nd} of {sum(len(r.tokens) for r in rolls)} differ")
+    assert nd > 0
+
+
+def test_tp_sampler_refuses_bad_arguments():
+    from truestar.onpolicy.tp import tp_generate
+    m = _segmented(_model("qwen3", "f32", vocab=300, dim=64), 4)
+    p = _params(m, "cpu")
+    with pytest.raises(ValueError, match="TS023"):
+        tp_generate(m, p, _prompts(n=2, vocab=300), 2, 2, row_ids=[1])
+    with pytest.raises(ValueError, match="TS023"):
+        tp_generate(m, p, _prompts(n=2, vocab=300), 2, 2, ranks="threads")
+    with pytest.raises(ValueError, match="TS023"):
+        tp_generate(m, p, _prompts(n=2, vocab=300), 2, 2, ranks="process", backend="mpi")
+
+
+@pytest.mark.skipif(torch.cuda.device_count() < 2, reason="two GPUs")
+@pytest.mark.parametrize("dt", ["f32", "bf16"])
+def test_tp_sampler_on_two_gpus_over_nccl(dt):
+    """Rank r on cuda:r, segment results all gathered over NCCL: the rollouts equal the trainer at TP 1
+    on one GPU bitwise."""
+    from truestar.onpolicy.tp import tp_generate, tp_score
+    m = _segmented(_model("qwen3", dt, vocab=500), 4)
+    p = _params(m, "cpu")
+    prompts = _prompts(n=4)
+    rolls = tp_generate(m, p, prompts, 8, 2, device="cuda", ranks="process", backend="nccl", temperature=1.0,
+                        top_p=0.95, seed=5)
+    lp = tp_score(m, _to(p, "cuda"), rolls, 1, device="cuda")
+    ok = OP.rollouts_equal([r.logprobs for r in rolls], lp)
+    _row(f"ROW onpolicy tp sampler nccl tp2 {dt}: {sum(len(r.tokens) for r in rolls)} tokens, == trainer TP 1 {ok}")
+    assert ok
+
+
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA")
 @pytest.mark.parametrize("dt", [torch.float32, torch.bfloat16])
 @pytest.mark.parametrize("n", [1, 2, 4])

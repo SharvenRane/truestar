@@ -2694,9 +2694,9 @@ def _explain(fn, inputs, out, tol: Tolerance, kwargs) -> str:
 # ----------------------------------------------------------------------------- public API
 
 
-def close_report(fn: Callable, inputs, out, *, dtype=None, tf32: Optional[bool] = None,
-                 accumulate=None, samples: int = SAMPLES, seed: int = 0, kwargs=None,
-                 explain: bool = True, memo: bool = True) -> CloseReport:
+def close_report(fn: Callable, inputs: Any, out: Any, *, dtype: Optional[torch.dtype] = None,
+                 tf32: Optional[bool] = None, accumulate: Optional[torch.dtype] = None, samples: int = SAMPLES,
+                 seed: int = 0, kwargs: Optional[Dict[str, Any]] = None, explain: bool = True, memo: bool = True) -> CloseReport:
     """Compare `out` with fn(*inputs) under a derived tolerance; never raises on a mismatch.
 
     Args:
@@ -2833,9 +2833,10 @@ def _grouped_report(fn, inputs, outs, groups, dtype, tf32, accumulate, samples, 
                        check_seconds=secs[1], notes=notes)
 
 
-def assert_derived_close(fn: Callable, inputs, out, *, dtype=None, tf32: Optional[bool] = None,
-                 accumulate=None, samples: int = SAMPLES, seed: int = 0, kwargs=None,
-                 msg: Optional[str] = None) -> CloseReport:
+def assert_derived_close(fn: Callable, inputs: Any, out: Any, *, dtype: Optional[torch.dtype] = None,
+                         tf32: Optional[bool] = None, accumulate: Optional[torch.dtype] = None,
+                         samples: int = SAMPLES, seed: int = 0, kwargs: Optional[Dict[str, Any]] = None,
+                         msg: Optional[str] = None) -> CloseReport:
     """Assert that ``out`` is what a correct implementation of ``fn`` returns on ``inputs``.
 
     No rtol or atol: the tolerance is derived per element from a float64 run of ``fn``, a correctly rounded run and an

@@ -336,7 +336,7 @@ def build_train_step(model: Program, loss: Loss, optimizer: Optimizer,
         new_state = [e.op("where", nonfinite, state[s], v, name=f"{s}_kept") for s, v in zip(state_names, new_state)]
         new_state += _scale_update(e, scaler, scale, tracker, nonfinite)
     # after the monitoring, so a gradient's row values may still follow its update directly
-    # (TRUESTAR_ROW_OUTPUTS=update), and after the overflow skip, so a skipped step keeps the copy of
+    # (lower.ROW_OUTPUTS "update"), and after the overflow skip, so a skipped step keeps the copy of
     # the kept weight
     copy_casts(new_p)
     for c, n in lowp:

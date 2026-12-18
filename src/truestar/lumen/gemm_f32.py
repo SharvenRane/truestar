@@ -44,7 +44,7 @@ from __future__ import annotations
 import hashlib
 import threading
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Dict, List, Optional
 
 from . import driver, gemm, gemv_f32, mma
@@ -53,6 +53,7 @@ from .errors import I32_MAX, LumenError, Unsupported, refuse_over_i32, require_s
 from .gemm import GemmConfig, _Frame, _G, _emit_swz
 
 ZERO = "0f00000000"
+FOLDS = ("", "par", "reg", "loc")      # SgemmConfig.fold
 MMA_TF32 = "mma.sync.aligned.m16n8k8.row.col.f32.tf32.tf32.f32"
 
 
@@ -167,11 +168,19 @@ class SgemmConfig:
     # False holds one set, so a 16 x 8 or 8 x 16 register block (128 accumulators) fits in 255
     # registers without a spill (BIG_SQUARE). Schedule only: the FMAs run in the same order.
     prefetch: bool = True
+    # How a product in the split order (split_count > 1, TRUESTAR_LUMEN_SPLIT_ALL_M) sums its chunks:
+    # "par" chunk blocks into a workspace plus the combine kernel, "reg" one kernel keeping the running
+    # chunk total in a second register set, "loc" one kernel keeping it in per thread (local) memory, so
+    # the k loop holds no more registers than the plain chain. "" a product without a split (or the
+    # forms the split switches had before: A stored [K, M] and the small M switch run "par"). Schedule
+    # only: every form gives the declared split order's bits (each kernel validated against it).
+    fold: str = ""
 
-    def __repr__(self):     # the field list of the dataclass repr; prefetch only when off (repr keys caches)
+    def __repr__(self):     # the field list of the dataclass repr; prefetch and fold only when set (repr keys caches)
         s = (f"SgemmConfig(BM={self.BM}, BN={self.BN}, BK={self.BK}, TM={self.TM}, TN={self.TN}, "
              f"stages={self.stages}, group_m={self.group_m}, body={self.body!r}, maxreg={self.maxreg}")
-        return s + (", prefetch=False)" if not self.prefetch else ")")
+        s += ", prefetch=False" if not self.prefetch else ""
+        return s + (f", fold={self.fold!r})" if self.fold else ")")
 
     @property
     def pad(self) -> int:
@@ -227,6 +236,10 @@ class SgemmConfig:
             # ptxas -v (12.8.93, sm_120, 2026-12-01): the nk B reads of a 16 wide block spill 112 to
             # 128 bytes at 255 registers; kn and 16 x 8 nk do not spill
             raise Unsupported("TS1600", f"{self}: an nk B with TN above 8 and prefetch off spills registers")
+        if self.fold not in FOLDS:
+            raise Unsupported("TS1600", f"{self}: fold {self.fold!r} (one of {', '.join(map(repr, FOLDS))})")
+        if self.fold in ("reg", "loc") and SPLIT_KM % self.BK:
+            raise Unsupported("TS1600", f"{self}: a chunk of {SPLIT_KM} k is not a whole number of BK tiles")
         _whole_slots(self, self.threads)
 
     def smem_bytes(self, b_layout: Optional[str] = None) -> int:
@@ -249,6 +262,8 @@ class SgemmConfig:
             s += f"_R{self.maxreg}"
         if not self.prefetch:
             s += "_P0"
+        if self.fold:
+            s += f"_F{self.fold}"
         return s
 
 
@@ -300,10 +315,11 @@ def smem_bytes(cfg, b_layout: Optional[str] = None, a_layout: Optional[str] = No
 
 # ====================================================================== PTX generation
 
-def _k_loop(g: _G, F: _Frame, compute):
+def _k_loop(g: _G, F: _Frame, compute, fold=None):
     """The pipelined k loop every GEMM body shares: full tiles, then the ragged last tile.
     compute(rd, krag) emits the steps of the tile in stage rd; with krag (K left in the last
-    tile) it skips the steps at or past K by uniform branches to LUMEN_EPI."""
+    tile) it skips the steps at or past K by uniform branches to LUMEN_EPI. fold(kt), when given,
+    emits code after each full tile with kt the count of full tiles done (the register chunks)."""
     S, BK = F.S, F.cfg.BK
     rd, kt = g.reg("r"), g.reg("r")
     g(f"mov.u32 {rd}, 0;")
@@ -322,6 +338,8 @@ def _k_loop(g: _G, F: _Frame, compute):
     compute(rd, None)
     F.advance_stage(rd)
     g(f"add.u32 {kt}, {kt}, 1;")
+    if fold is not None:
+        fold(kt)
     pl = g.reg("p")
     g(f"setp.lt.u32 {pl}, {kt}, {KTF};")
     g(f"@{pl} bra LUMEN_LOOP;")
@@ -385,6 +403,126 @@ def _k_loop_fragpipe(g: _G, F: _Frame, KK: int, addresses, load, mmas, compute, 
     compute(rd, krag)
     g.label("LUMEN_EPI")
     g("cp.async.wait_group 0;")
+
+
+def _k_loop_chunked(g: _G, F: _Frame, compute, acc, TM: int, TN: int, BK: int):
+    """_k_loop, then, with F.rchunk set, the register chunks of the split order in one kernel: every
+    rchunk k the chain in acc, from +0, is folded into tot (the first chunk moved, every later one
+    added left to right) and acc restarts at +0; after the loop the last chunk, when K leaves one, is
+    added the same way, so acc ends as the combine of split_k(chunk=rchunk, ..., left_to_right_add)
+    would leave it, bit for bit."""
+    rch = getattr(F, "rchunk", 0)
+    if not rch:
+        _k_loop(g, F, compute)
+        return
+    cpt = rch // BK
+    if getattr(F, "rfold", "reg") == "loc":
+        _k_loop_chunked_local(g, F, compute, acc, TM, TN, rch, cpt)
+        return
+    tot = [[g.reg("f") for _ in range(TN)] for _ in range(TM)]
+
+    def fold(kt):
+        q, pq, pf = g.reg("r"), g.reg("p"), g.reg("p")
+        g(f"and.b32 {q}, {kt}, {cpt - 1};")
+        g(f"setp.ne.u32 {pq}, {q}, 0;")
+        g(f"@{pq} bra LUMEN_NOFOLD;")
+        g(f"setp.ne.u32 {pf}, {kt}, {cpt};")
+        g(f"@{pf} bra LUMEN_FOLDADD;")
+        for i in range(TM):
+            for j in range(TN):
+                g(f"mov.f32 {tot[i][j]}, {acc[i][j]};")
+        g("bra LUMEN_FOLDZERO;")
+        g.label("LUMEN_FOLDADD")
+        for i in range(TM):
+            for j in range(TN):
+                g(f"add.rn.f32 {tot[i][j]}, {tot[i][j]}, {acc[i][j]};")
+        g.label("LUMEN_FOLDZERO")
+        for i in range(TM):
+            for j in range(TN):
+                g(f"mov.f32 {acc[i][j]}, {ZERO};")
+        g.label("LUMEN_NOFOLD")
+
+    _k_loop(g, F, compute, fold)
+    p1, kr, p2 = g.reg("p"), g.reg("r"), g.reg("p")
+    g(f"setp.lt.u32 {p1}, {F.rK}, {rch};")
+    g(f"@{p1} bra LUMEN_FIN;")
+    g(f"and.b32 {kr}, {F.rK}, {rch - 1};")
+    g(f"setp.eq.u32 {p2}, {kr}, 0;")
+    g(f"@{p2} bra LUMEN_FINMOV;")
+    for i in range(TM):
+        for j in range(TN):
+            g(f"add.rn.f32 {acc[i][j]}, {tot[i][j]}, {acc[i][j]};")
+    g("bra LUMEN_FIN;")
+    g.label("LUMEN_FINMOV")
+    for i in range(TM):
+        for j in range(TN):
+            g(f"mov.f32 {acc[i][j]}, {tot[i][j]};")
+    g.label("LUMEN_FIN")
+
+
+LOCAL_TOT = "lumen_tot"      # the per thread array of the "loc" fold (SgemmConfig.fold)
+
+
+def _k_loop_chunked_local(g: _G, F: _Frame, compute, acc, TM: int, TN: int, rch: int, cpt: int):
+    """_k_loop_chunked with the running chunk total in per thread memory (``.local lumen_tot``, one
+    word per accumulator) instead of a second register set: after the first chunk the accumulators are
+    stored there; after every later one each word is loaded, the chunk added to it (``add.rn.f32``,
+    total on the left) and stored back; the accumulators restart at +0. After the loop the total is
+    loaded into the accumulators (K a whole number of chunks) or added to the last, shorter chunk. The
+    same adds in the same order as the register form, so the same bits; the k loop keeps only the
+    accumulators and operands live, as the plain chain does."""
+    flat = [x for row in acc for x in row]
+    n = len(flat)
+    w = 4 if n % 4 == 0 else 1
+    F.local_words = n
+    tmp = [g.reg("f") for _ in range(w)]
+
+    def vec(regs):
+        return f"{{{', '.join(regs)}}}" if w == 4 else regs[0]
+
+    def st(q, regs):
+        g(f"st.local{'.v4' if w == 4 else ''}.f32 [{LOCAL_TOT}+{4 * q}], {vec(regs)};")
+
+    def ld(q, regs):
+        g(f"ld.local{'.v4' if w == 4 else ''}.f32 {vec(regs)}, [{LOCAL_TOT}+{4 * q}];")
+
+    def fold(kt):
+        q_, pq, pf = g.reg("r"), g.reg("p"), g.reg("p")
+        g(f"and.b32 {q_}, {kt}, {cpt - 1};")
+        g(f"setp.ne.u32 {pq}, {q_}, 0;")
+        g(f"@{pq} bra LUMEN_NOFOLD;")
+        g(f"setp.ne.u32 {pf}, {kt}, {cpt};")
+        g(f"@{pf} bra LUMEN_FOLDADD;")
+        for q in range(0, n, w):
+            st(q, flat[q:q + w])
+        g("bra LUMEN_FOLDZERO;")
+        g.label("LUMEN_FOLDADD")
+        for q in range(0, n, w):
+            ld(q, tmp)
+            for t in range(w):
+                g(f"add.rn.f32 {tmp[t]}, {tmp[t]}, {flat[q + t]};")
+            st(q, tmp)
+        g.label("LUMEN_FOLDZERO")
+        for x in flat:
+            g(f"mov.f32 {x}, {ZERO};")
+        g.label("LUMEN_NOFOLD")
+
+    _k_loop(g, F, compute, fold)
+    p1, kr, p2 = g.reg("p"), g.reg("r"), g.reg("p")
+    g(f"setp.lt.u32 {p1}, {F.rK}, {rch};")
+    g(f"@{p1} bra LUMEN_FIN;")
+    g(f"and.b32 {kr}, {F.rK}, {rch - 1};")
+    g(f"setp.eq.u32 {p2}, {kr}, 0;")
+    g(f"@{p2} bra LUMEN_FINMOV;")
+    for q in range(0, n, w):
+        ld(q, tmp)
+        for t in range(w):
+            g(f"add.rn.f32 {flat[q + t]}, {tmp[t]}, {flat[q + t]};")
+    g("bra LUMEN_FIN;")
+    g.label("LUMEN_FINMOV")
+    for q in range(0, n, w):
+        ld(q, flat[q:q + w])
+    g.label("LUMEN_FIN")
 
 
 def _fma_body(g: _G, F: _Frame, cfg: SgemmConfig, b_layout: str):
@@ -472,7 +610,7 @@ def _fma_body(g: _G, F: _Frame, cfg: SgemmConfig, b_layout: str):
                     for j in range(TN):
                         g(f"fma.rn.f32 {acc[i][j]}, {a[i][kq]}, {b[kq][j]}, {acc[i][j]};")
 
-    _k_loop(g, F, compute)
+    _k_loop_chunked(g, F, compute, acc, TM, TN, cfg.BK)
     return rloc, cloc, acc
 
 
@@ -593,7 +731,7 @@ def _fma_body2(g: _G, F: _Frame, cfg: SgemmConfig, b_layout: str):
                 g(f"@{ps} bra LUMEN_EPI;")
             fmas(*load(ku))
 
-    _k_loop(g, F, compute)
+    _k_loop_chunked(g, F, compute, acc, TM, TN, BK)
     return rloc, cloc, acc
 
 
@@ -822,34 +960,90 @@ SPLIT_SMALL_MIN = 9          # SMALL_M + 1: the GEMV rows (M <= 8) keep ORDER_FM
 SPLIT_SMALL_MAX = 128        # MID_M
 SPLIT_SMALL_OUT = 131072     # at most 2**17 outputs (128 tiles of 32 x 32): a larger product already has the blocks
 SPLIT_SMALL_SWITCH = "TRUESTAR_LUMEN_SPLIT_SMALL_M"
+SPLIT_ALL_SWITCH = "TRUESTAR_LUMEN_SPLIT_ALL_M"     # option B: the split order at every M (batch invariant)
 
 
-def split_small_m_on() -> bool:
-    """True when TRUESTAR_LUMEN_SPLIT_SMALL_M is on (read on every call, so a process can switch)."""
+def _switch_on(name: str) -> bool:
     import os
-    v = os.environ.get(SPLIT_SMALL_SWITCH, "off").strip().lower()
+    v = os.environ.get(name, "off").strip().lower()
     if v in ("on", "1"):
         return True
     if v in ("off", "0", ""):
         return False
-    raise Unsupported("TS1600", f"{SPLIT_SMALL_SWITCH}={v!r} (on or off)")
+    raise Unsupported("TS1600", f"{name}={v!r} (on or off)")
+
+
+def split_small_m_on() -> bool:
+    """True when TRUESTAR_LUMEN_SPLIT_SMALL_M is on (read on every call, so a process can switch)."""
+    return _switch_on(SPLIT_SMALL_SWITCH)
+
+
+def split_all_m_on() -> bool:
+    """True when TRUESTAR_LUMEN_SPLIT_ALL_M is on (read on every call)."""
+    return _switch_on(SPLIT_ALL_SWITCH)
+
+
+def _small_split_shape(M: int, N: int) -> bool:
+    return SPLIT_SMALL_MIN <= M <= SPLIT_SMALL_MAX and M * N <= SPLIT_SMALL_OUT
 
 
 def split_count(M: int, N: int, K: int, a_layout: str, kind: str = "fma") -> int:
     """How many K chunks of SPLIT_KM a strict product of this shape sums (1: the plain ORDER_FMA).
-    A function of M, N, K, the layout of A and the switch alone (never the device or the launch)."""
+    A function of M, N, K, the layout of A and the switches alone (never the device or the launch).
+    TRUESTAR_LUMEN_SPLIT_ALL_M on: every product with K > SPLIT_KM, whatever M (batch invariant)."""
     if kind != "fma" or K <= SPLIT_KM:
         return 1
-    if a_layout == "km" or (SPLIT_SMALL_MIN <= M <= SPLIT_SMALL_MAX and M * N <= SPLIT_SMALL_OUT
-                              and split_small_m_on()):
+    if a_layout == "km" or split_all_m_on() or (_small_split_shape(M, N) and split_small_m_on()):
         return -(-K // SPLIT_KM)
     return 1
 
 
+PAR_MAX_OUT = 1 << 19      # the parallel form is timed for products of at most this many outputs
+
+
+def _forms_timed(M: int, N: int, a_layout: str) -> tuple:
+    """SgemmConfig.fold values the timing tries for a product in the split order with
+    TRUESTAR_LUMEN_SPLIT_ALL_M (an A stored [M, K]): the two one kernel forms always, the parallel
+    form (S workspace partials of M x N) only up to PAR_MAX_OUT outputs, where it adds blocks a
+    large product does not need."""
+    return ("reg", "loc", "par") if M * N <= PAR_MAX_OUT else ("reg", "loc")
+
+
+def _all_m_split(M: int, N: int, K: int, a_layout: str, kind: str = "fma") -> bool:
+    """True for a product the TRUESTAR_LUMEN_SPLIT_ALL_M forms run (its fold picks the kernel)."""
+    return kind == "fma" and a_layout == "mk" and split_all_m_on() and split_count(M, N, K, a_layout, kind) > 1
+
+
+def split_form(cfg, M: int, N: int, K: int, a_layout: str, kind: str = "fma") -> str:
+    """How a launch of cfg computes this product: "" the plain chain (no split), "par" chunk blocks into
+    a workspace plus the combine kernel, "reg" or "loc" one kernel summing the chunks itself. Every
+    form gives the declared order's bits; the timed schedule's fold picks one. An A stored [K, M] and
+    the small M switch keep "par"; with TRUESTAR_LUMEN_SPLIT_ALL_M a schedule without a fold sums in
+    registers."""
+    if split_count(M, N, K, a_layout, kind) == 1:
+        return ""
+    if not _all_m_split(M, N, K, a_layout, kind):
+        return "par"
+    f = getattr(cfg, "fold", "")
+    return f if f in ("par", "reg", "loc") else "reg"
+
+
+def with_form(cfg, M: int, N: int, K: int, a_layout: str, kind: str = "fma"):
+    """cfg with the fold its launch of this product takes (none for a plain or a legacy split product,
+    so their configs, keys and caches stay as they were)."""
+    if not isinstance(cfg, SgemmConfig):
+        return cfg
+    want = split_form(cfg, M, N, K, a_layout, kind) if _all_m_split(M, N, K, a_layout, kind) else ""
+    return cfg if cfg.fold == want else replace(cfg, fold=want)
+
+
 def split_workspace_elems(M: int, N: int, K: int, a_layout: str) -> int:
-    """float32 elements of the split partials a strict GEMM of this shape writes (0: no split)."""
+    """float32 elements of the split partials a strict GEMM of this shape may write (0: none): the
+    parallel form's, when a schedule of this shape can take it."""
     S = split_count(M, N, K, a_layout)
-    return S * M * N if S > 1 else 0
+    if S == 1 or (_all_m_split(M, N, K, a_layout) and "par" not in _forms_timed(M, N, a_layout)):
+        return 0
+    return S * M * N
 
 
 def order_of(a_layout: str, K: int, M: Optional[int] = None, N: Optional[int] = None) -> str:
@@ -858,13 +1052,13 @@ def order_of(a_layout: str, K: int, M: Optional[int] = None, N: Optional[int] = 
     Args:
         a_layout: the layout of A, ``"mk"`` or ``"km"``.
         K: the summed length.
-        M, N: the rows and columns (needed for the small M split of an ``mk`` A; None: as 1, so an
-            ``mk`` A never splits).
+        M, N: the rows and columns (for the small M split of an ``mk`` A; None: as 1).
 
     Returns:
-        A split K order for a ``km`` A longer than ``SPLIT_KM`` (and, with TRUESTAR_LUMEN_SPLIT_SMALL_M
-        on, an ``mk`` A of SPLIT_SMALL_MIN to SPLIT_SMALL_MAX rows and at most SPLIT_SMALL_OUT
-        outputs), else the plain ascending fma chain.
+        A split K order for a ``km`` A longer than ``SPLIT_KM``, for every product longer than that
+        with TRUESTAR_LUMEN_SPLIT_ALL_M on, and, with TRUESTAR_LUMEN_SPLIT_SMALL_M on, for an ``mk``
+        A of SPLIT_SMALL_MIN to SPLIT_SMALL_MAX rows and at most SPLIT_SMALL_OUT outputs; else the
+        plain ascending fma chain.
     """
     if split_count(1 if M is None else M, 1 if N is None else N, K, a_layout) > 1:
         return (f"split_k(chunk={SPLIT_KM}, part=fma_chain(k=ascending, init=+0, pad=none), "
@@ -873,11 +1067,14 @@ def order_of(a_layout: str, K: int, M: Optional[int] = None, N: Optional[int] = 
 
 
 def _tune_key(M: int, N: int, K: int, b_layout: str, a_layout: str, epi) -> tuple:
-    """The key of a timed strict schedule; a small M split product (an ``mk`` A) adds its chunk count,
-    so the split and the plain form of one shape never share a winner."""
+    """The key of a timed strict schedule; a split product with A stored [M, K] adds its chunk count
+    (and, with TRUESTAR_LUMEN_SPLIT_ALL_M, that the winner carries its form in its fold), so the split
+    and the plain form of one shape never share a winner."""
     key = ("fma", M, N, K, b_layout, a_layout, epi)
     S = split_count(M, N, K, a_layout)
-    return key +(("split", S),) if a_layout == "mk" and S > 1 else key
+    if a_layout != "mk" or S == 1:
+        return key
+    return key + ((("split", S, "forms") if split_all_m_on() else ("split", S)),)
 
 
 def generate_combine(epi: Epilogue = PLAIN, arch: str = "sm_120") -> str:
@@ -988,11 +1185,13 @@ def _combine_kernel(epi: Epilogue, device: int):
 
 
 def generate(cfg, kind: str, b_layout: str = "kn", epi: Epilogue = PLAIN,
-             arch: str = "sm_120", a_layout: str = "mk", split: int = 0) -> str:
+             arch: str = "sm_120", a_layout: str = "mk", split: int = 0, rchunk: int = 0) -> str:
     """PTX of a Lumen float32 GEMM (kind "fma": strict SGEMM, cfg a SgemmConfig; kind "tf32":
     cfg a GemmConfig). Parameters: p_A, p_B, p_C (u64), M, N, K, lda, ldb, ldc (u32, element
     strides), p_bias (u64, [N]), p_res (u64, [M, N]), ldr (u32). Layouts as gemm.generate;
-    a_layout "km" (strict v2 only): A stored [K, M] with a unit m stride and M a multiple of 4."""
+    a_layout "km" (strict v2 only): A stored [K, M] with a unit m stride and M a multiple of 4.
+    rchunk: the split order summed in registers (chunks of rchunk k, a power of two at least BK and
+    at most 4096, strict only, not with split)."""
     from .ptx import ptx_version
     if kind not in ORDERS:
         raise Unsupported("TS1600", f"float32 GEMM kind {kind!r} (fma or tf32)")
@@ -1006,6 +1205,12 @@ def generate(cfg, kind: str, b_layout: str = "kn", epi: Epilogue = PLAIN,
         raise Unsupported("TS1600", "a GELU and a relu epilogue together")
     if split and (kind != "fma" or epi != PLAIN):
         raise Unsupported("TS1600", "a split chunk kernel is strict with no epilogue (the combine applies it)")
+    if rchunk and (kind != "fma" or split or rchunk & (rchunk - 1) or not cfg.BK <= rchunk <= 4096
+                   or rchunk % cfg.BK):
+        raise Unsupported("TS1600", f"{cfg}: register chunks of {rchunk} (strict, no split, a power of two, "
+                                    f"a whole number of BK tiles)")
+    rfold = getattr(cfg, "fold", "") if rchunk else ""
+    rfold = rfold if rfold in ("reg", "loc") else ("reg" if rchunk else "")
     g = _G()
     if kind == "fma":
         if not isinstance(cfg, SgemmConfig):
@@ -1024,6 +1229,9 @@ def generate(cfg, kind: str, b_layout: str = "kn", epi: Epilogue = PLAIN,
         F = _Frame(g, cfg, b_layout, 4, cfg.threads, cfg.WN,
                    ("x", "p4" if b_layout == "kn" else "x"))
     F.split = split
+    F.rchunk = rchunk
+    F.rfold = rfold
+    F.local_words = 0
     F.setup()
     pBias, pRes, ldr = g.reg("rd"), g.reg("rd"), g.reg("r")
     for r_, n_ in ((pBias, "p_bias"), (pRes, "p_res")):
@@ -1037,7 +1245,10 @@ def generate(cfg, kind: str, b_layout: str = "kn", epi: Epilogue = PLAIN,
     step = "fma.rn.f32" if kind == "fma" else MMA_TF32
     head = [f".version {ptx_version(arch)}", f".target {arch}", ".address_size 64", "",
             f"// Lumen float32 GEMM ({kind}) b_{b_layout}, {cfg}",
-            f"// declared order: {ORDERS[kind]}" + (f" on k chunk ctaid.y of {split} (split_k)" if split else "") + f", step {step}",
+            f"// declared order: {ORDERS[kind]}" + (f" on k chunk ctaid.y of {split} (split_k)" if split else "")
+            + (f" in register chunks of {rchunk} (split_k, left_to_right_add)" if rfold == "reg" else "")
+            + (f" in chunks of {rchunk} totalled in per thread memory (split_k, left_to_right_add)"
+               if rfold == "loc" else "") + f", step {step}",
             f"// declared epilogue: {epi}",
             ".extern .shared .align 128 .b8 lumen_smem[];", ""]
     if epi.gelu:
@@ -1060,6 +1271,8 @@ def generate(cfg, kind: str, b_layout: str = "kn", epi: Epilogue = PLAIN,
             f"    .reg .b64 %rd<{g.n['rd'] + 1}>;",
             f"    .reg .pred %p<{g.n['p'] + 1}>;",
             f"    .reg .f32 %f<{g.n['f'] + 1}>;"]
+    if F.local_words:
+        head.append(f"    .local .align 16 .b8 {LOCAL_TOT}[{4 * F.local_words}];")
     tail = ["}", ""] + ([GELU_FUNC] if epi.gelu else [])
     return "\n".join(head + g.lines + tail)
 
@@ -1105,12 +1318,20 @@ stats = {"compiles": 0, "launches": 0, "codegen_s": 0.0, "validate_s": 0.0, "ass
 
 def compile_gemm32(cfg, kind: str, b_layout: str = "kn", epi: Epilogue = PLAIN,
                    arch: Optional[str] = None, device: int = 0, validate: bool = True,
-                   load: bool = True, a_layout: str = "mk", split: int = 0) -> Gemm32Kernel:
+                   load: bool = True, a_layout: str = "mk", split: int = 0, rchunk: int = 0) -> Gemm32Kernel:
     """Generate, validate (gemm_validate.check32), assemble with the pinned ptxas and load.
-    split: the chunk kernel of the split order (its validation runs chunk 0 and a ragged chunk 1)."""
+    split: the chunk kernel of the split order (its validation runs chunk 0 and a ragged chunk 1).
+    rchunk: the split order summed in registers (validated at K below one chunk, at one chunk and at
+    two chunks and a ragged third)."""
+    fold = getattr(cfg, "fold", "")
+    if fold and not split and not rchunk:      # the split form a schedule names (SgemmConfig.fold)
+        if fold == "par":
+            split, epi = SPLIT_KM, PLAIN
+        else:
+            rchunk = SPLIT_KM
     arch = arch or driver.arch(device)
     pa = gemm.ptxas()
-    key = (cfg, kind, b_layout, epi, arch, device, pa, load, a_layout, split)
+    key = (cfg, kind, b_layout, epi, arch, device, pa, load, a_layout, split) + ((rchunk,) if rchunk else ())
     with _lock:
         k = _cache.get(key)
     if k is not None:
@@ -1118,11 +1339,11 @@ def compile_gemm32(cfg, kind: str, b_layout: str = "kn", epi: Epilogue = PLAIN,
     t0 = time.perf_counter()
     gemv = isinstance(cfg, GemvConfig)
     if gemv:
-        if kind != "fma" or a_layout != "mk" or split:
+        if kind != "fma" or a_layout != "mk" or split or rchunk:
             raise Unsupported("TS1600", f"{cfg}: the GEMV is strict float32 with A stored [M, K], no split")
         text = gemv_f32.generate(cfg, b_layout, epi, arch)
     else:
-        text = generate(cfg, kind, b_layout, epi, arch, a_layout, split)
+        text = generate(cfg, kind, b_layout, epi, arch, a_layout, split, rchunk)
     require_sm80_forms(text, arch, f"float32 GEMM {cfg}")
     t1 = time.perf_counter()
     vinfo = {}
@@ -1130,7 +1351,16 @@ def compile_gemm32(cfg, kind: str, b_layout: str = "kn", epi: Epilogue = PLAIN,
         vinfo = gemv_f32.check(text, cfg, b_layout, epi)
     elif validate:
         from . import gemm_validate
-        if split:
+        if rchunk:
+            M = cfg.BM - (4 if a_layout == "km" else 1) if cfg.BM > 16 else cfg.BM
+            base = (f"check32|{cfg!r}|{kind}|{b_layout}|{epi!r}|{a_layout}|rchunk {rchunk}"
+                    f"|smem {smem_bytes(cfg)} {smem_bytes(cfg, b_layout, a_layout)}|kstep {ORDERS[kind].kstep}|{ORDERS[kind]}")
+            for Kv in (2 * rchunk + 12, rchunk, rchunk - 4):     # 3 chunks, the last ragged; 1; 1 ragged
+                sz = (M, cfg.BN, Kv)
+                got = gemm.validated(text, f"{base}|{sz}", lambda sz=sz: gemm_validate.check32(
+                    text, cfg, kind, b_layout, epi, sizes=sz, a_layout=a_layout, rchunk=rchunk))
+                vinfo = vinfo or got
+        elif split:
             M = cfg.BM - (4 if a_layout == "km" else 1) if cfg.BM > 16 else cfg.BM
             sz = (M, cfg.BN, split + cfg.BK * (cfg.stages + 1) - 4)
             tag = (f"check32|{cfg!r}|{kind}|{b_layout}|{epi!r}|{sz}|{a_layout}|{split}"
@@ -1149,7 +1379,8 @@ def compile_gemm32(cfg, kind: str, b_layout: str = "kn", epi: Epilogue = PLAIN,
     else:
         model = mma.resolve(mma.Native(), arch, "tf32")
         same = mma.same_bits_archs(arch, "tf32") if arch in mma.ARCH_GEN else [arch]
-    record = {"order": str(ORDERS[kind]) + (f" on chunks of {split}" if split else ""),
+    record = {"order": str(ORDERS[kind]) + (f" on chunks of {split}" if split else "")
+              + (f" in register chunks of {rchunk}" if rchunk else ""),
               "epilogue": str(epi), "sem": str(model),
               "config": str(cfg), "arch": arch, "same_bits_archs": same,
               "ptx_sha256": hashlib.sha256(text.encode()).hexdigest(),
@@ -1345,7 +1576,8 @@ def autotune(run, M: int, N: int, K: int, b_layout: str, a_layout: str, epi: Epi
     """The fastest of AUTO on this call's operands (``run(cfg)`` launches one schedule into a
     scratch output): two samples of 3 launches each per schedule, CUDA events, the minimum. Kept
     per (M, N, K, layouts, epilogue) for the process. Timing picks a schedule only; the bits are the
-    declared order's whatever it picks."""
+    declared order's whatever it picks (with TRUESTAR_LUMEN_SPLIT_ALL_M a split product's schedules
+    come in each form of ``_forms_timed``, so the winner's fold names the form too)."""
     import os
     import torch
     key = _tune_key(M, N, K, b_layout, a_layout, epi)
@@ -1357,6 +1589,8 @@ def autotune(run, M: int, N: int, K: int, b_layout: str, a_layout: str, epi: Epi
     # the schedules this shape times, and the disk key: the small M list is the one timed, so a winner
     # timed over an older AUTO_SMALL is not read back as this list's (it was keyed on AUTO alone)
     timed = (GemvConfig(M),) + AUTO_SMALL + AUTO if M <= SMALL_M else auto
+    if _all_m_split(M, N, K, a_layout):     # each schedule in each split form: that list keys the winner
+        timed = tuple(_timed_list(M, N, K, a_layout))
     disk = _autotune_path(key, device, timed) if tuning else None
     got = _autotune_load(disk)
     if got is not None:     # this shape's winner, timed by an earlier process (schedules only)
@@ -1389,6 +1623,9 @@ def _timed_list(M: int, N: int, K: int, a_layout: str, b_layout: Optional[str] =
     without the schedules the timing loop could only skip (``_launchable``), so nothing builds them."""
     out = [c for c in ((GemvConfig(M),) + AUTO_SMALL + AUTO if M <= SMALL_M else auto_list(M, N, K))
            if not (a_layout == "km" and c.TM % 4)]
+    if _all_m_split(M, N, K, a_layout):     # the split order at every M: each schedule in each form
+        out = [replace(c, fold=f) for f in _forms_timed(M, N, a_layout) for c in out
+               if isinstance(c, SgemmConfig) and not (f in ("reg", "loc") and SPLIT_KM % c.BK)]
     if b_layout is None or device is None:
         return out
     return [c for c in out if _launchable(c, b_layout, a_layout, device)]
@@ -1511,10 +1748,12 @@ ahead_stats = {"timed": 0, "failed": 0}
 AHEAD_MAX_BYTES = 64 << 20      # the stand in operands of one GEMM timed ahead, at most
 
 
+TUNE_AHEAD = True
+
+
 def ahead_enabled() -> bool:
-    """TRUESTAR_LUMEN_TUNE_AHEAD=0: each GEMM times its schedules at its own first call only."""
-    import os
-    return os.environ.get("TRUESTAR_LUMEN_TUNE_AHEAD", "1").strip().lower() not in ("0", "off", "false", "no")
+    """TUNE_AHEAD False: each GEMM times its schedules at its own first call only."""
+    return bool(TUNE_AHEAD)
 
 
 def tune_ahead(busy, wait=None) -> None:
@@ -1960,6 +2199,10 @@ def _autotune_load(path):
     for c in AUTO + big + AUTO_MID + AUTO_SMALL + tuple(GemvConfig(m) for m in range(1, SMALL_M + 1)):
         if repr(c) == r:
             return c
+        if isinstance(c, SgemmConfig):          # a split product's winner names its form (fold)
+            for f in FOLDS[1:]:
+                if repr(replace(c, fold=f)) == r:
+                    return replace(c, fold=f)
     return None
 
 
@@ -1983,18 +2226,21 @@ FALLBACK = {"fma": (SgemmConfig(64, 128, 16, 8, 8, 2, body="v2"), SgemmConfig(32
 
 
 def buildable(cfg, kind: str, b_layout: str, epi: Epilogue, device: int, a_layout: str = "mk", S: int = 1,
-              validate: bool = True):
+              validate: bool = True, rchunk: int = 0):
     """cfg, or the first schedule of FALLBACK[kind] this chip's ptxas assembles when cfg does not
     (TS1605). Any other outcome returns cfg unchanged, so its own launch path refuses or runs it as
     before (an sm_75 GPU, an unsupported layout); a TS1605 of every fallback leaves cfg too."""
+    fold = getattr(cfg, "fold", "")
     for i, c in enumerate((cfg,) + FALLBACK[kind]):
+        if i and fold and isinstance(c, SgemmConfig):
+            c = replace(c, fold=fold)         # a fallback computes the same split form
         if isinstance(c, GemvConfig) or (a_layout == "km" and not (getattr(c, "body", "") == "v2" and c.TM % 4 == 0)):
             if i == 0:
                 return cfg
             continue
         try:
             compile_gemm32(c, kind, b_layout, PLAIN if S > 1 else epi, device=device, validate=validate,
-                           a_layout=a_layout, split=SPLIT_KM if S > 1 else 0)
+                           a_layout=a_layout, split=SPLIT_KM if S > 1 else 0, rchunk=0 if S > 1 else rchunk)
             return c
         except LumenError as e:
             if "TS1605" not in str(e):
@@ -2137,7 +2383,7 @@ def matmul(a, b, b_layout: str = "kn", precision: str = "strict", bias=None, res
     sig = None
     if config is not None and workspace is None:
         sig = (_tsig(a), _tsig(b), _tsig(bias), _tsig(residual), _tsig(out), b_layout, precision,
-               bool(relu), bool(gelu), config, validate, split_small_m_on())
+               bool(relu), bool(gelu), config, validate, split_small_m_on(), split_all_m_on())
         hit = _launches.get(sig)
         if hit is not None:
             k, grid, threads, smem, M, N, K, lda, ldb, ldr, di = hit
@@ -2175,14 +2421,17 @@ def matmul(a, b, b_layout: str = "kn", precision: str = "strict", bias=None, res
     di = dev.index or 0
     driver.ensure_context(di)
 
-    S = split_count(M, N, K, a_layout, kind)
+    Sk = split_count(M, N, K, a_layout, kind)          # chunks of the declared order
     stream = torch._C._cuda_getCurrentRawStream(di)
 
     def launch(cfg, dst):
-        if isinstance(cfg, GemvConfig) and (cfg.MR != M or S != 1):
+        form = split_form(cfg, M, N, K, a_layout, kind)
+        if isinstance(cfg, GemvConfig) and (cfg.MR != M or form):
             raise Unsupported("TS1600", f"{cfg} computes exactly {cfg.MR} rows of an unsplit product (M = {M})")
-        if S == 1:
-            k = compile_gemm32(cfg, kind, b_layout, epi, device=di, validate=validate, a_layout=a_layout)
+        if form != "par":
+            # one kernel: the plain chain, or the split order summed inside it (fold reg or loc)
+            k = compile_gemm32(cfg, kind, b_layout, epi, device=di, validate=validate, a_layout=a_layout,
+                               rchunk=SPLIT_KM if form else 0)
             k.launcher((k.grid(M, N), 1, 1), (cfg.threads, 1, 1),
                        [a.data_ptr(), b.data_ptr(), dst.data_ptr(), M, N, K, a_mat.stride(0), b.stride(0),
                         dst.stride(0), bias.data_ptr() if bias is not None else 0,
@@ -2190,21 +2439,21 @@ def matmul(a, b, b_layout: str = "kn", precision: str = "strict", bias=None, res
                         residual.stride(0) if residual is not None else 0],
                        stream, smem=k.smem)
             return
-        # the split order: S chunk partials into a workspace [S][M][N], then the left to right combine
+        # the split order: Sk chunk partials into a workspace [Sk][M][N], then the left to right combine
         k = compile_gemm32(cfg, kind, b_layout, PLAIN, device=di, validate=validate, a_layout=a_layout,
                            split=SPLIT_KM)
         if workspace is not None and dst is out:
-            if workspace.numel() < S * M * N or workspace.dtype != torch.float32:
-                raise Unsupported("TS1600", f"workspace of {workspace.numel()} elements, the split needs {S * M * N}")
-            ws = workspace.view(-1)[:S * M * N]
+            if workspace.numel() < Sk * M * N or workspace.dtype != torch.float32:
+                raise Unsupported("TS1600", f"workspace of {workspace.numel()} elements, the split needs {Sk * M * N}")
+            ws = workspace.view(-1)[:Sk * M * N]
         else:
-            ws = torch.empty((S, M, N), dtype=torch.float32, device=dev)
-        k.launcher((k.grid(M, N), S, 1), (cfg.threads, 1, 1),
+            ws = torch.empty((Sk, M, N), dtype=torch.float32, device=dev)
+        k.launcher((k.grid(M, N), Sk, 1), (cfg.threads, 1, 1),
                    [a.data_ptr(), b.data_ptr(), ws.data_ptr(), M, N, K, a_mat.stride(0), b.stride(0), N,
                     0, 0, 0], stream, smem=k.smem)
         _, _, comb = _combine_kernel(epi, di)
         comb((-(-(M * N) // 256), 1, 1), (256, 1, 1),
-             [ws.data_ptr(), dst.data_ptr(), M, N, S, dst.stride(0),
+             [ws.data_ptr(), dst.data_ptr(), M, N, Sk, dst.stride(0),
               bias.data_ptr() if bias is not None else 0, residual.data_ptr() if residual is not None else 0,
               residual.stride(0) if residual is not None else 0], stream)
     cfg = config
@@ -2228,11 +2477,14 @@ def matmul(a, b, b_layout: str = "kn", precision: str = "strict", bias=None, res
                                driver.sm_count(di))
     elif cfg is None:
         cfg = pick_config(kind, M, N, K, driver.sm_count(di), b_layout, a_layout)
+    cfg = with_form(cfg, M, N, K, a_layout, kind)
+    form = split_form(cfg, M, N, K, a_layout, kind)
     if config is None:
-        cfg = buildable(cfg, kind, b_layout, epi, di, a_layout, S, validate)
+        cfg = buildable(cfg, kind, b_layout, epi, di, a_layout, Sk if form == "par" else 1, validate,
+                        SPLIT_KM if form in ("reg", "loc") else 0)
     launch(cfg, out)
     stats["launches"] += 1
-    if sig is not None and S == 1 and len(_launches) < _LAUNCHES_MAX:
+    if sig is not None and not form and len(_launches) < _LAUNCHES_MAX:
         k = compile_gemm32(cfg, kind, b_layout, epi, device=di, validate=validate, a_layout=a_layout)
         _launches[sig] = (k, k.grid(M, N), cfg.threads, k.smem, M, N, K, a_mat.stride(0), b.stride(0),
                           residual.stride(0) if residual is not None else 0, di)
@@ -2408,14 +2660,18 @@ def bind(a, b, b_layout: str = "kn", precision: str = "strict", bias=None, resid
         return None
     epi = Epilogue(bias is not None, residual is not None, bool(relu), bool(gelu))
     di = dev.index or 0
-    S = split_count(M, N, K, a_layout, kind)
+    Sk = split_count(M, N, K, a_layout, kind)
     if kind == "fma":
         cfg = _tuned.get(_tune_key(M, N, K, b_layout, a_layout, epi))
         if cfg is None:
             return None
+        cfg = with_form(cfg, M, N, K, a_layout, kind)
     else:
         cfg = buildable(pick_config(kind, M, N, K, driver.sm_count(di), b_layout, a_layout), kind, b_layout,
-                        epi, di, a_layout, S, True)
+                        epi, di, a_layout, Sk, True)
+    form = split_form(cfg, M, N, K, a_layout, kind)
+    S = Sk if form == "par" else 1            # chunk launches; reg and loc sum the chunks in one kernel
+    rch = SPLIT_KM if form in ("reg", "loc") else 0
     g = BoundGemm()
     g.di, g.S, g.ctx = di, S, {}
     g.block = (cfg.threads, 1, 1)
@@ -2429,7 +2685,7 @@ def bind(a, b, b_layout: str = "kn", precision: str = "strict", bias=None, resid
     rs = residual.stride(0) if residual is not None else 0
     try:    # a kernel Lumen refuses here (an sm_80 form on an older GPU: TS1600): no bound GEMM
         if S == 1:
-            g.k = compile_gemm32(cfg, kind, b_layout, epi, device=di, a_layout=a_layout)
+            g.k = compile_gemm32(cfg, kind, b_layout, epi, device=di, a_layout=a_layout, rchunk=rch)
         else:
             g.k = compile_gemm32(cfg, kind, b_layout, PLAIN, device=di, a_layout=a_layout, split=SPLIT_KM)
             _, _, g.comb = _combine_kernel(epi, di)

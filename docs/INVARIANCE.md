@@ -15,7 +15,7 @@ torch flag fixes it (only after rerunning with that flag), and counts the predic
 ```
 truestar invariance model.py                               # every backend on this machine
 truestar invariance model.py --backends cpu,cuda --format agent
-truestar invariance model.py --sizes 2,7,64 --rows 2 --decode 4 --seq-pad 5 --no-flags --json out.json
+truestar invariance model.py --sizes 2,7,64 --rows 2 --decode 4 --seq-pad 5 --no-flags --json-out out.json
 ```
 
 ```python

@@ -215,6 +215,7 @@ from truestar import compile_cache
 from truestar.compiler import gather_native
 from truestar.kernel import aotlib
 aotlib.LIB = Path(sys.argv[1])
+gather_native.INDEX_COPY_FUSED = sys.argv[2] != "0"
 compile_cache.install_triton_dir()          # what a compiled program does before its first call
 g = torch.Generator().manual_seed(3)
 x = torch.randn(2, 2, 16, 64, generator=g).cuda()
@@ -231,18 +232,19 @@ def test_fixed_module_kernels_are_shipped_like_generated_ones(tmp_path):
     builder and loaded from the library by a new process: no Triton compile, the same copy."""
     lib = tmp_path / "lib"
 
-    def run(name, **extra):
+    def run(name, fused, **extra):
         e = dict(os.environ, TRUESTAR_CACHE_DIR=str(tmp_path / name), PYTHONPATH=os.path.join(ROOT, "src"))
         e.pop("TRITON_CACHE_DIR", None)
         e.pop("TRUESTAR_AOT", None)
         e.update(extra)
-        r = subprocess.run([sys.executable, "-c", STATIC, str(lib)], env=e, capture_output=True, text=True, timeout=600)
+        r = subprocess.run([sys.executable, "-c", STATIC, str(lib), fused], env=e, capture_output=True, text=True,
+                           timeout=600)
         assert r.returncode == 0, r.stderr[-3000:]
         return json.loads(r.stdout.strip().splitlines()[-1])
     # the fused check and copy kernel for a short index (default), and the two kernel path
     for fused, n in (("1", 1), ("0", 2)):
-        built = run("build" + fused, TRUESTAR_AOT="0", TRUESTAR_AOT_RECORD=str(lib), TRUESTAR_INDEX_COPY_FUSED=fused)
+        built = run("build" + fused, fused, TRUESTAR_AOT="0", TRUESTAR_AOT_RECORD=str(lib))
         assert built["aot"]["recorded"] == n and built["flag"] == 0 and built["x5"], built
-        shipped = run("shipped" + fused, TRUESTAR_INDEX_COPY_FUSED=fused)
+        shipped = run("shipped" + fused, fused)
         assert shipped["aot"]["hits"] == n and shipped["aot"]["misses"] == 0, shipped
         assert shipped["flag"] == 0 and shipped["x5"]

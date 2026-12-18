@@ -67,6 +67,9 @@ class _Masked(nn.Module):
 
 def _compiled(shape, dtype: str, monkeypatch, ranges: bool):
     monkeypatch.setattr(L, "MASK_RANGES", ranges)
+    # the plan path: a program image another test process recorded (shared compile cache) would answer
+    # the first call without planning the kernels these tests watch (compiler/image.py)
+    monkeypatch.setenv("TRUESTAR_IMAGES", "0")
     xs = [torch.randn(shape) for _ in range(3)] + [torch.ones(shape[-2], shape[-2], dtype=torch.bool)]
     prog = ir.import_module(_Masked(), tuple(xs))
     return compile_program(prog, "cuda", dtype, graphs="off")
@@ -248,7 +251,7 @@ def test_masked_attention_grad_is_one_op_and_equals_autograd_in_float64(dead, mo
     for a, b in zip(got, want):
         assert torch.allclose(a, b, rtol=1e-12, atol=1e-13)
     if not dead:
-        monkeypatch.setenv("TRUESTAR_FUSED_ATTENTION_GRAD", "0")
+        monkeypatch.setattr("truestar.ir.attention_grad.ENABLED", False)
         g0 = ir.grad(ir.import_module(M(), tuple(xs)), [v.name for v in prog.inputs], seed="ones")
         assert "attention_grad" not in g0.op_counts()
         for a, b in zip(got, ir.run(g0, *xs)):

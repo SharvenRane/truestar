@@ -340,13 +340,12 @@ TRACED_IMPORT_2026 = {
 # Qwen4 exp's traced import writes the selected token indices (int32) per query with slice and select
 # scatters and checks each count with a require; neither executor has a kernel for those steps yet.
 # The result is still checked against the reference on the first call.
-FALLBACK_GAPS_2026 = {"qwen4_exp": ("require", "slice_scatter", "select_scatter"),
-                      # Kolibri 1.1's indexer (traced, hf525 12-03, CPU on OVH): its count checks, the flip
-                      # of the visible mask that finds each row's last document start and an int cast there
-                      "kolibri1_1": ("cast", "flip", "require"),
-                      # Mistral Large 4 with its vision tower (hf525 12-06, CPU): the check that the image
-                      # token count matches the image features
-                      "mistral_large4_full": ("require",)}
+FALLBACK_GAPS_2026 = {"qwen4_exp": ("require", "slice_scatter", "select_scatter")}
+# (Mistral Large 4 with its vision tower had a require fallback, its image token count check, until it
+# became an exact device step on 2026-12-16: a require of one bool, compiler/lower.py INT_RESULT_OPS.
+# Kolibri 1.1's indexer (traced, hf525 12-03, CPU on OVH) had cast, flip and require fallbacks: its count
+# checks and the flip of its visible mask became exact device steps on 2026-12-16, and its casts to
+# float8_e4m3fn a kernel op the same day, rnd_float8_e4m3fn in kernel/ir.py, tests/test_float8_cast_kernel.py)
 
 
 # Families whose modelling code does not import in a range of transformers releases, measured by
@@ -665,9 +664,10 @@ TRACED_IMPORT_2026["kolibri1_1"] = ("the indexer loops over each row's document 
 #   range(seq_length): ... torch.nonzero(...)`` is removed; it returns ``select_compression_indices(scores,
 #   attention_mask, self.token_budget, group_size=group_size)`` over ``prepare_compression_groups``.
 # torch.export takes both, so from 5.26 each imports as one Program with a symbolic batch and exports;
-# measured CUDA fallbacks on 5.27.0 (L40S, 2026-12-09): Kolibri 1.1 its int cast, Qwen4 exp none. Entry
+# measured CUDA fallbacks on 5.27.0 (L40S, 2026-12-09): Kolibri 1.1 its cast, Qwen4 exp none; since
+# b86081444 (rnd_float8_e4m3fn) the cast lowers natively: no CPU or CUDA fallback is left (L40S, 2026-12-17). Entry
 # form: "family": (the first (major, minor) release the entries no longer describe, the fallbacks from it on).
-TRACED_UNTIL_2026: Dict[str, Tuple[Tuple[int, int], Tuple[str, ...]]] = {"kolibri1_1": ((5, 26), ("cast",)),
+TRACED_UNTIL_2026: Dict[str, Tuple[Tuple[int, int], Tuple[str, ...]]] = {"kolibri1_1": ((5, 26), ()),
                                                                          "qwen4_exp": ((5, 26), ())}
 
 

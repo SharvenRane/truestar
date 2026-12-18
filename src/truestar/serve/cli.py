@@ -3,16 +3,25 @@
     truestar serve [--preset tiny|bench | --model HUB_ID_OR_FOLDER [--max-len 512]]
                    [--device cpu|cuda|reference] [--port 8000] [--chunk N]
                    [--no-prefix-cache] [--max-batch 32] [--max-rows 512] [--decode-buckets 1,8,32]
-    truestar serve --check [--device cpu|cuda] [--decode-buckets 1,8,32] [--format agent] [--json out.json]
+    truestar serve --check [--device cpu|cuda] [--decode-buckets 1,8,32] [--format json] [--json-out out.json]
+    truestar serve --rollout --model HUB_ID_OR_FOLDER [--dtype bf16|f32|f16] [--device cpu|cuda] [--port 8000]
+                   [--wait-sync]      (RL rollouts with weight syncs, serve/rollout.py)
 
 Exit codes of --check: 0 the guarantee holds (TS1400) and the float64 check agrees (TS1408), 1 a
 finding (TS1401 or TS1402), 2 usage error or the executor is unavailable (TS1407).
+
+    truestar serve --receipt-diff A.json B.json [--format agent]
+
+compares two serve receipts (serve/receipt.py): exit 0 the output bits are equal (TS2762), 1 they differ
+(TS2764 explained by a condition outside the measured scope, TS2763 not explained), 2 a receipt is
+unreadable (TS2760), edited (TS2761) or of another model or request (TS2765).
 """
 
 from __future__ import annotations
 
 import json
 import sys
+from ..outflags import add_json_out as _add_json_out
 
 EXIT_OK, EXIT_FINDING, EXIT_USAGE = 0, 1, 2
 
@@ -53,9 +62,19 @@ def add_parser(sub) -> None:
     p.add_argument("--chunk", type=int, default=None, help="chunked prefill: prompt tokens per step")
     p.add_argument("--no-prefix-cache", action="store_true", help="turn the prefix cache off")
     p.add_argument("--check", action="store_true", help="check the guarantee and the float64 agreement, then exit")
-    p.add_argument("--json", dest="json_path", help="with --check: also write the report as JSON here")
+    p.add_argument("--receipt-diff", nargs=2, metavar=("A", "B"), default=None,
+                   help="compare two serve receipts (JSON files, or saved response bodies holding one): are the "
+                        "output bits equal, and which differing condition explains a difference per "
+                        "docs/BITS_SCOPE.md; then exit")
+    _add_json_out(p, help="with --check: also write the report as JSON here")
     p.add_argument("--format", choices=("text", "agent"), default="text",
                    help="text: a report for people; agent: one JSON document on stdout (docs/AGENT_INTERFACE.md)")
+    p.add_argument("--rollout", action="store_true",
+                   help="serve RL rollouts of --model whose logprobs equal a Truestar trainer's bit for bit, with "
+                        "weight syncs and policy versions (docs/ONPOLICY.md, Rollout servers)")
+    p.add_argument("--dtype", default="bf16", choices=("f32", "bf16", "f16"), help="with --rollout: the sampler dtype")
+    p.add_argument("--wait-sync", action="store_true",
+                   help="with --rollout: hold no policy until the trainer pushes a full sync")
 
 
 def _agent(status, code, codes, issues, **body):
@@ -90,6 +109,11 @@ def run(a) -> int:
     from .buckets import BucketError
     from .model import TinyLM, config
 
+    if getattr(a, "receipt_diff", None):
+        return _receipt_diff(a)
+    if getattr(a, "rollout", False) and not a.check:
+        from .rollout import run as run_rollouts
+        return run_rollouts(a)
     try:
         buckets, max_rows = _buckets(a)
     except BucketError as exc:
@@ -188,6 +212,39 @@ def _check(a) -> int:
               f"{f['reference_vs_no_cache_logprob_error']:.1e}")
     for c, m in _messages(rep):
         print(f"{c}: {m}")
+    return code
+
+
+_DIFF_EXIT = {"TS2762": EXIT_OK, "TS2763": EXIT_FINDING, "TS2764": EXIT_FINDING, "TS2765": EXIT_USAGE}
+_DIFF_STATUS = {"TS2762": "ok", "TS2763": "finding", "TS2764": "finding", "TS2765": "error"}
+
+
+def _receipt_diff(a) -> int:
+    """``truestar serve --receipt-diff A B``: exit 0 equal bits (TS2762), 1 different bits (TS2764 explained,
+    TS2763 not explained by the scope table), 2 unreadable, edited or not comparable receipts."""
+    from .receipt import ReceiptError, diff
+
+    try:
+        d = diff(*a.receipt_diff)
+    except ReceiptError as exc:
+        if a.format == "agent":
+            _agent("error", EXIT_USAGE, [exc.code], [{"code": exc.code, "message": str(exc).splitlines()[0]}])
+        else:
+            print(f"truestar serve --receipt-diff: {exc}", file=sys.stderr)
+        return EXIT_USAGE
+    code = _DIFF_EXIT[d["code"]]
+    if a.format == "agent":
+        _agent(_DIFF_STATUS[d["code"]], code, [d["code"]], [{"code": d["code"], "message": d["message"]}],
+               receipt_diff=d)
+        return code
+    print(f"A {d['a'][:16]}  B {d['b'][:16]}  output bits: {'equal' if d['same_bits'] else 'DIFFER'}")
+    print(f"scope column: {d['column'] or 'none'}" + (f" ({d['column_reason']})" if d["column_reason"] else ""))
+    for x in d["differences"]:
+        cite = x["row"] or "no row"
+        if x["evidence"]:
+            cite += "; " + ", ".join(x["evidence"])
+        print(f"  {x['condition']:16} {json.dumps(x['a'])} -> {json.dumps(x['b'])}: {x['verdict']} ({cite})")
+    print(f"{d['code']}: {d['message']}")
     return code
 
 

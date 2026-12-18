@@ -3,7 +3,7 @@
 each value the float32 weight widened, made once at compile time; kernel/cpu_shared.conv_blkd_3x3
 runs the many pixel tiles on them in place. They must hold exactly the float32 values (a float64
 param that a float32 does not hold is rounded before), give the bits of numpy's nested sums and of
-conv_blk_3x3 on the float32 blocks, keep a compiled block bit for bit equal to TRUESTAR_CPU_TILE=0,
+conv_blk_3x3 on the float32 blocks, keep a compiled block bit for bit equal to cpu_backend.TILE off,
 and survive an export round trip and the compile cache. Those are the float64 contract's
 (TRUESTAR_CPU_ACC=float64); under the float32 contract (the default) the same convs keep float32
 blocks and run conv_f32_3x3 (tests/test_cpu_conv_f32.py), checked here the same way."""
@@ -113,7 +113,7 @@ def test_wide_block_tiles_give_the_nested_sums_bits(case, padval):
 def test_compiled_block_on_wide_blocks_same_bits(monkeypatch, ci, co, hw, stride, acc):
     """A compiled resnet block of layer1's and layer2's class runs conv_blkd_3x3 (not conv_blk_3x3)
     under the float64 contract, conv_f32_3x3 under the float32 one, and gives the bits of
-    TRUESTAR_CPU_TILE=0, which reads the same blocks per element."""
+    cpu_backend.TILE off, which reads the same blocks per element."""
     from truestar import kernel as K
     from truestar.compiler import compile_program
     _acc(monkeypatch, acc)
@@ -125,7 +125,7 @@ def test_compiled_block_on_wide_blocks_same_bits(monkeypatch, ci, co, hw, stride
     prog, md = _program(m, x, nudge=True)
     outs = []
     for tile in ("0", "1"):
-        monkeypatch.setenv("TRUESTAR_CPU_TILE", tile)
+        monkeypatch.setattr("truestar.kernel.cpu_backend.TILE", tile != "0")
         if tile == "1":
             K.clear_memory_cache()      # load the kernels again: their imports register what they call
             for n in S.need_names(want):
@@ -134,7 +134,7 @@ def test_compiled_block_on_wide_blocks_same_bits(monkeypatch, ci, co, hw, stride
                 monkeypatch.delitem(S._REG, n, raising=False)
         cp = compile_program(prog, "cpu", "float32")
         outs.append(cp([x])[0])
-    monkeypatch.delenv("TRUESTAR_CPU_TILE")
+    monkeypatch.setattr("truestar.kernel.cpu_backend.TILE", True)
     assert any(n in S._REG for n in S.need_names(want)) and not any(n in S._REG for n in S.need_names(other))
     old, new = outs
     assert torch.equal(old.view(torch.int32), new.view(torch.int32))

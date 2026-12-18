@@ -60,9 +60,9 @@ def main():
     g = torch.Generator().manual_seed(1)
     batches = [tuple(t.cuda() for t in data(g)) for _ in range(4)]
     sides, ref, info = {}, None, {}
-    os.environ["TRUESTAR_PDL"] = "0"
+    from truestar.compiler import lower as LW
     for name, (wgrad, copies) in ((k, LEVERS[k]) for k in a.sides.split(",")):
-        os.environ["TRUESTAR_WGRAD_UPDATE"] = wgrad
+        LW.WGRAD_UPDATE = wgrad
         try:
             ts = B.TruestarStep(model, ex, tloss, torch.bfloat16, graph=True, opt="adamw", weight_copies=copies)
             for k in range(a.check_steps):
@@ -82,7 +82,7 @@ def main():
         emit({"side": name, **info[name], "copied_back": ts.cs.copied_back, "differ": bad[:4]}, a.out)
         if not bad:
             sides[name] = ts
-    os.environ["TRUESTAR_WGRAD_UPDATE"] = "1"
+    LW.WGRAD_UPDATE = "1"
     f, _ = B.torch_step(model, loss_fn, torch.bfloat16, "max-autotune", opt_kind="adamw")
     for _ in range(5):
         f(*batches[0])

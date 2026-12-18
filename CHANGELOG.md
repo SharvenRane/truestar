@@ -4,6 +4,297 @@ All notable changes are listed here. Versions follow semantic versioning
 (docs/QUALITY_BAR.md, never introduce #9). Numbers come from the dated status log in
 [docs/QUALITY_BAR.md](docs/QUALITY_BAR.md).
 
+## 0.7.0 (2026-12-18)
+
+The canonical kernel set digest moves from 8030a401369bc764987e0bb4 (0.6.0) to
+5bb4ee92cf67f48b84196090. Every entry that moves it is marked **Bits changed.** below. Speed numbers
+in this section are dev timings on the named GPU or CPU, not rows of an official pass.
+
+### Program images: a later process launches a checked call without building its plan
+
+- **Default changed.** After a call whose float64 check was stored or whose check receipt was reused,
+  the plan runs once more under a launch recorder and the call is saved as a program image
+  (compiler/image.py): every launch with its binary, entry, grid, block, shared memory and parameter
+  bytes, each pointer named as an input, stored constant bytes or scratch. The recording checks
+  itself (two replays on copies of the inputs with the scratch filled with 0xFF and 0x5A must give
+  the plan's bits, the constant bytes must not change) and refuses any launch it cannot describe. A
+  later process loads the image for its first call only when the receipt stands and every binary
+  hashes to the receipt's, replays it and accepts only the recorded bits; anything else builds the
+  plan as before. Images are written as the process ends (`TRUESTAR_IMAGE_RECORD=now` writes at
+  once) and `TRUESTAR_IMAGES=0` turns them off. A recording with a torch operator outside the
+  recorded launches is refused, a graphed program's first call builds its plan, and
+  `clear_memory_cache` writes the queued images first. New code TS1358. L40S, 1500 MHz: resnet18 warm
+  start 0.99 to 0.07 s, decode warm 0.46 to 0.04 s, resnet18 artifact load 1.02 to 0.06 s; cold first
+  calls about 40 to 80 ms slower. docs/COMPILER.md (Program images), tests/test_program_image.py.
+- Warm path hashing encodes tensors without a copy and computes digests on threads; small canary
+  inputs and fingerprints stay on the host. Same digests, same values. tests/test_warm_hashing.py.
+- An artifact file checked in full leaves a stat memo (device, inode, size, mtime, ctime, settled for
+  2 s), so an unchanged reload skips the file checksum and program hash (`TRUESTAR_ARTIFACT_MEMO=0`
+  always hashes); mlp artifact load 39 to 19 ms. Source files of the compile cache key are memoized
+  by the same stat rule (`TRUESTAR_SOURCE_MEMO`), and a tree changed in the last 2 s is always read.
+  tests/test_cache_sources.py.
+
+### Attention
+
+- **Bits changed.** The exact delta row sums of the attention backward run as a fixed pairwise tree
+  inside groups of 16 keys, the groups joined in key order, instead of a 16 column ones product. The
+  bits follow the keys alone (not the tile, warps or GPU). With graph slots that return views of one
+  storage without a copy (next item), D128 causal B4 S4096 bf16 steps go from 5.22 to 4.66 ms and
+  B1 S16384 from 18.81 to 17.05 ms (L40S). tests/test_attention_bwd_delta.py.
+- A graphed program's own pool slots return views of one storage as views (dq, dk and dv of one
+  attention gradient), so the 0.14 ms copy per step is gone. tests/test_graph_own_pool.py.
+- **Bits changed** (kernel set only; outputs equal the old path's bit for bit). A boolean attention
+  mask is read by the CUDA kernels as its bytes, loaded as aligned 32 bit words (an 8 bit load
+  reordered the tensor core sums by 1 ulp), so the bool to bfloat16 copy per step is gone; one range
+  scan serves the forward and the backward of a masked training step. Sliding window D128 B2 S8192
+  3.44 to 2.77 ms, document mask D64 B4 S4096 1.76 to 1.66 ms (L40S). In the cross vendor mode masks
+  keep their float copy (round once kernels take float inputs). tests/test_attention_mask_scan.py,
+  tests/test_attention_mask_ranges.py.
+
+### Decode (S4)
+
+- **Bits changed** (kernel set only; tokens unchanged). The take rows verdicts are kept in the flag
+  arena (one verdict copy per replay, no stack kernel, no memsets), and the weights of the next
+  product are read into L2 on a side stream during attention (compiler/weight_warm.py, reads only).
+  tests/test_verdict_arena.py, tests/test_weight_warm.py.
+- Grouped query heads are folded under a shared mask row range (a decode step's causal mask row), so
+  B8 attention no longer runs one program per query head; decode tile fill 1.0. Same bits as
+  unfolded. gptfast B8 1.71 to 1.61 ms, gen128 B8 216.4 to 196.0 ms, gptfast B32 2.65 to 2.47 ms
+  (L40S). tests/test_gqa_decode_fold.py, tests/test_half_k_chunks.py.
+
+### Training (S1)
+
+- **Bits changed.** Looped column sums (bias and norm weight gradients) run as a wide program that
+  writes out the row program's own sum tree over (128, 16) blocks, with the same bits, including sums
+  over a split reduced axis of [B, T, C]. The thread order is chosen at launch for the installed
+  Triton (3.6 or 3.9); other releases, unit strides along the sum and unaligned inputs keep the row
+  program (`CompiledKernel.rows_art`). ViT B32 column sums 6.48 to 3.12 ms, step 38.80 to 36.15 ms
+  (L40S). tests/test_wide_column_sum.py.
+- Tuning config checks compare output bits, not values: torch.equal called a NaN unequal to itself,
+  so an epilogue giving NaN on the seeded operands refused every tile, including tiles with the
+  default's bits. tests/test_kblock.py.
+
+### CPU executor (S7)
+
+- A decode step on the CPU keeps one stack array for the KV caches and reuses it while no caller
+  holds its result (a held result makes the call run as recorded), checks constants by version
+  counter, makes each numpy view once and runs small gathers serially; a CPU program reads its
+  environment switches once per change. CPU decode 0.72 to 0.63 ms, mlp forward 1.06 to 1.04 ms
+  (EPYC 7R13, 2 threads). tests/test_cpu_tape_decode.py, tests/test_cpu_call_env.py.
+
+### Data loader (A8)
+
+- `Loader(device_permute={field: axes})`: workers ship the decoded [H, W, 3] and the GPU does the
+  transpose and `device_scale` in one pass. `ScaleToFloat32` is a transform with a batch form written
+  into the worker's slot. Bits equal the host path. tests/test_dataio_device.py.
+
+### Quantized and float8 models
+
+- **Bits changed** (by one new static kernel template; no generated kernel changed). A cast to
+  float8_e4m3fn is a kernel op (`rnd_float8_e4m3fn`): nearest even, saturating to 448, inf and NaN to
+  NaN, exact in both float64 references, on the bits in numba and Triton. Kolibri 1.1's compiled CPU
+  float32 program has no fallback left. tests/test_float8_cast_kernel.py.
+- Native MXFP4 and NVFP4 W4A4 linear layers: a folder with 4 bit input activations (ModelOpt NVFP4,
+  compressed tensors MXFP4) loads as QuantizedLinear on the file's bytes, with the format's
+  activation rule in the float64 reference and the FP4 kernel on CUDA where it compiles (MXFP4 sm_89
+  and later, NVFP4 sm_100 and later); weights only FP4 folders stay TS464. KV cache and activation
+  scales the native model does not use are listed as ignored (TS466). docs/QUANT.md,
+  tests/test_quant_native_fp4.py.
+- A compiled GPTQ model with its region references on the GPU no longer raises TS1655 (the
+  quant_linear bound read freed inputs). tests/test_quant_native.py.
+
+### Shapes, imports and model coverage
+
+- `truestar.compiler.growing.compile_growing`: a size beyond every declared range grows a range
+  segment, a shape no range takes compiles statically, and a traced Python branch no example took is
+  traced on first use; every result is bitwise the static compile of its shape (`prove`, TS1426),
+  bounded by max_programs (TS1420) and max_branches. Longformer with and without global attention
+  runs through one handle. docs/DYNAMIC_SHAPES.md, docs/tutorials/any_shape.md,
+  tests/test_growing_shapes.py.
+- Traced import: a size given as a one element integer tensor (arange, zeros, narrow and others) is a
+  checked decision; an option stopped by a traced count passes to the next option; decisions of a
+  model traced on CUDA compare on the host. index_put with several integer indices on neighbouring
+  dims becomes one index_copy (was TS860). tests/test_index_put_multi.py.
+- The full eval forward of Faster R-CNN, RetinaNet and Mask R-CNN imports through `ir.import_traced`
+  (torchvision nms and roi_align recorded as plain tensor ops, box counts checked) and matches PyTorch
+  float64 within 1e-8. A compiled float32 program of a whole detector is not claimed (TS2178).
+  tests/test_detectors_traced.py.
+- A scalar require and an integer or bool flip run as exact device steps, not float64 fallbacks
+  (Mistral Large 4 with vision has no fallback left). tests/test_int_device_steps.py.
+- A float32 interpolation table inside a float64 import that float32 would round is kept exact;
+  Nemotron Parse now matches at 1.1e-15 (78 of 80 rows of the top 80 probe; deepseek_v41 recorded
+  impossible with its reason). tests/test_interp_exact_table.py, docs/MODEL_COVERAGE.md.
+
+### Numerics checks and fixes
+
+- Every fresh Lumen assemble disassembles its cubin and holds each fused multiply add to the ones the
+  PTX spells (TS1605 for any other); E1 tile kernels load the pinned ptxas cubin instead of the
+  driver's JIT. `scripts/lumen_fma_audit.py` audits a corpus or a Triton cache. docs/LUMEN.md,
+  tests/test_fuseaudit.py.
+- `lumen/sametree.py`: a same bits certificate for two schedules of one tile kernel, read from both
+  PTX texts; `scripts/lumen_same_tree.py --time` launches the certified schedules and checks their
+  bits. Not on a launch path yet. tests/test_sametree.py.
+- Strict float32 products of up to 8 rows with K above 16384 no longer refuse their own default
+  config: `_small_m_config` doubled SPLIT_K past MAX_SPLIT_K (to 32, 64) and the launch raised
+  TS2212. The split is capped. tests/conformance/test_sem_rivals.py,
+  test_a_long_k_takes_at_most_the_largest_split.
+- Lumen routing (`TRUESTAR_LUMEN=1`) binds positional inputs in the kernel's declared order. It
+  bound them by sorted name, so a kernel declaring y before x raised ShapeError (180 of 2880 sweep
+  rows). tests/test_lumen_core.py.
+- New certificate `proofs/certs/ro_pairs.json` for the rsqrt and sigmoid pairs plus exp, log, erf
+  and tanh: the charged constant covers the derived bound and the test's own rounding (checker rules
+  rel_invert, rel_dist). The GELU recount is recorded in docs/data/gelu_uncertified.json and
+  docs/ROUND_ONCE.md.
+- Round once cos and sin with an exact pi/2 reduction for |x| up to 2^24 (beyond it a compiled kernel
+  refuses the angle), checked over every float32 input in that range; same bits mode now compiles the
+  RoPE policy of the RL pair. tests/test_roundonce_trig.py, tests/test_rlpair_xvendor.py.
+- The kernel set ID hashes a file again when it changed within 2 s of the read (a same size rewrite
+  inside one mtime tick served the old digest). tests/test_kernelset.py.
+- A fresh reproduction of docs/SEMANTICS.md, written from the text alone, runs as a conformance set
+  on the CPU and CUDA (121 tests, 151 of 275 SEM ids); its disagreements are strict expected
+  failures naming the finding. tests/conformance/test_sem_fresh.py, docs/SEMANTICS_COVERAGE.md.
+- With rowcasts left out, rowloads joined an RMSNorm forward mean to the kernel storing its 16 bit
+  output 8 wide, another sum order (step 2 losses differed on the A10G and the L40S). Such a norm
+  now stays apart. tests/test_update_bundles.py.
+- Metal compile cache keys read the attention measurement hooks, not the threads constant.
+  tests/test_cache_key_switches.py.
+
+### Weights loaded from files take in place writes
+
+- A safetensors or GGUF leaf loaded without a cast was a view of a read only file mapping, so the
+  first in place write (a weight sync, a CPU optimizer step, `param.add_`) ended the process with
+  SIGSEGV. Both map private copy on write: loads stay zero copy, the file never changes.
+  tests/test_loader_writable.py.
+
+### Exact RL rollouts
+
+- `truestar serve --rollout --model FOLDER`: a rollout server on the same policy programs (GET
+  /v1/policy, POST /v1/weights, POST /v1/rollouts with float64 logprobs, masks, routes and the policy
+  version), a binary weight sync with a `base` digest checked before any write, and
+  `RolloutClient` / `RolloutPool` that key draws by the row in the whole batch, so a pool's rollouts
+  are bitwise one server's. `gather_tp`, `shard_experts`, `gather_experts` (TS1834). SmolLM2-135M on
+  an A10G, 2 servers, 3 updates: 0 of 2048 tokens differ from the trainer's recomputation in bf16 and
+  f32, importance ratio exactly 1. docs/ONPOLICY.md, tests/test_rlpool.py.
+- `onpolicy.tp.tp_generate` and `tp_score`: sampling at TP 1, 2 or 4 (inline, gloo or NCCL ranks),
+  bitwise the trainer at TP 1. TinyLlama 1.1B at TP 2 over NCCL on 4x L40S: 384 of 384 bitwise in
+  bf16 and f32. An exactness reference without a KV cache, not a fast sampler. tests/test_onpolicy.py.
+
+### Tensor parallel and distributed
+
+- `treedot.TreeLinear` (row and column layers) and `treedot.capture` (CUDA graph replay with the
+  collectives inside); whole layers from 256 rows run as G / 2 entries, a rank with 4 or more 16 bit
+  blocks sends their float32 root, and the row layer runs in 4 row pieces from 1024 rows. Same bits
+  at W 1, 2 and 4. 4x L40S, Llama 3 8B MLP shapes: at 16 tokens the tree ties or beats the fastest
+  DTensor side (against a plain F.linear plus all_reduce the margins are 0.78x to 1.11x); at 2048
+  tokens it loses (0.68x to 0.98x). docs/PARALLEL.md, tests/test_treedot.py.
+- Hang diagnosis follows NCCL collectives to device completion, and a crashed rank's queued device
+  collectives no longer count as where the job waits. tests/test_diag_collectives.py.
+- Pipeline at 3 and 4 NCCL ranks, context parallel at 2 and 4 GPUs and expert parallel at 2 and 4
+  GPUs are bitwise the one GPU step (measured; expert parallel is slower than one GPU on PCIe).
+  tests/test_pp_gpu.py, tests/test_context_parallel.py.
+
+### Agent and output surface
+
+- One output vocabulary: `--format text|json|agent|auto` on every reporting command and
+  `--json-out PATH` (`--json` still works and warns TS2720 for one release); `CheckReport` renders in
+  notebooks; `TRUESTAR_LOG` replaces `TRUESTAR_PROGRESS` (the old name is read for one release);
+  `truestar --sandbox COMMAND` refuses network access, writes outside the working directory and GPU
+  requests (TS2721, TS2722). docs/CLI.md, tests/test_output_vocab.py.
+- The switch table goes from 162 to 116 switches: 42 measurement and same bits switches became module
+  constants and are no longer read from the environment, and 11 `TRUESTAR_BENCH_` names fall under
+  one prefix rule. Defaults, bits and default cache keys do not change. docs/SWITCHES.md,
+  tests/test_switches.py.
+- MCP server v2: the 2026-07-28 stateless requests, `server/discover` and cache hints next to the
+  2025 handshake; new tools environment, compile_native, run_artifact, certify and bisect; an output
+  schema on every tool; progress, cancellation, resources and the tasks extension. `--impl auto` now
+  picks the built in server. docs/MCP_SERVER.md, tests/test_mcp_v2.py.
+- `truestar agentlog`: record an agent run (model replies as bytes, tool outputs fed back) and replay
+  it to its first divergent step; `evalcert spread` and `--runs N` for zero spread evals (TS2740 to
+  TS2751). docs/REPLAY.md, tests/test_agentlog.py.
+- `truestar evidence`: a reproducibility evidence report for a .tsx artifact (TS710 to TS716).
+  docs/EVIDENCE_REPORT.md, tests/test_evidence.py.
+- Serve receipts per request (engine and HTTP): each condition with its BITS_SCOPE verdict and test,
+  a digest outside timing, and `truestar serve --receipt-diff` (TS2760 to TS2766). docs/SERVE.md,
+  tests/test_serve_receipt.py.
+- `truestar attest numerics` (a signed numerics predicate), `attest mlbom` (CycloneDX 1.6 ML BOM) and
+  `attest spdx` (SPDX 3.0.1 AI profile) (TS2780 to TS2784). docs/ATTEST.md,
+  tests/test_attest_numerics.py.
+- The release bits corpus of 0.5.0 and the 0.6 tree is recorded on Linux: 8 of 8 equal to 0.4.0.
+  docs/BITS_SCOPE.md, tests/test_release_bits.py.
+
+### Referee audit suite
+
+- `truestar referee suite record|verify|cross`: a fixed set of request logs recorded on one device
+  and checked on another against what was planted; `--plant-replay K` plants a fault in the
+  verifier's own replay, which bisection names as the replay's; `--device auto` on every referee
+  command. L40S, A10G and a CPU verified each other's suites 37 of 37 as planted. docs/REFEREE.md,
+  tests/test_referee_suite.py.
+
+### AMD preparation (opt in, not yet run on an AMD GPU)
+
+- `truestar.lumen.amd`: a bitwise CPU reference corpus of Kiln code objects (79 cases for gfx1103,
+  gfx942, gfx950 and gfx1100, every object through the ISA lint and the IR simulator), a HIP module
+  loader (`TRUESTAR_HIP_LIB`), a rebuild compare for a second copy of the pinned LLVM
+  (`TRUESTAR_KILN_LLVM`, another version is TS1613) and the Triton same bits check on the same
+  inputs. No default program imports it. docs/LUMEN.md, tests/test_lumen_amd.py.
+
+### Lumen and GEMM
+
+- `TRUESTAR_LUMEN_SPLIT_ALL_M` (off): every strict float32 GEMM with K above 256 sums in the declared
+  split order whatever its rows, with three forms of the chunk total (registers, per thread memory,
+  a workspace) timed per shape. Measured on an L40S it makes the S6 B64 launches 1.5 times faster
+  and the square 2048 float32 product 4.6 percent slower, so it stays off.
+  tests/test_lumen_gemm_f32.py.
+- A clean AOT library build replaces only its own arch's shipped Lumen validations
+  (`lumen/shipped/VALIDATION_ARCHS.json`); an sm_86 rebuild deleted the sm_89 ones.
+  tests/test_lumen_shipped_keys.py.
+
+### Benchmarks and test tooling
+
+- S3 and S8 bench harness: each long row (S3 S 8192 and above, S8 T 4096 and above) runs in its own
+  process for every framework, the JAX child gets a 0.95 memory pool and refuses to fall back to the
+  CPU. The S3 PyTorch and JAX gate file now runs with 0 error sides. tests/test_bench_v2_s3.py,
+  tests/test_bench_v2_s8.py.
+- The S6 loop rows time `CompiledTrainStep(repeat=100)` as a Truestar side; the A8 rows give every
+  framework its own uint8 and whole batch cells (docs/BENCHMARKING.md).
+- `scripts/bench_check_cost.py`: a gate script for what the live checks and checksums cost. The
+  claims page fills a GPU row from its measured file. OWED_GPU.md holds the new T4, A10G and L40S
+  records. tests/test_bench_check_cost.py, tests/test_claims_page.py.
+- `scripts/gpu_suite.py` runs the GPU suite as bounded test sets, one process each with one shared
+  kernel cache, then the serial files. tests/test_gpu_suite_runner.py.
+
+### Known issues
+
+- **Program images not taken.** A program whose steps run torch's own copy kernels (the encoder row:
+  permute or transpose then reshape) is refused an image and builds its plan as before; the mlp warm
+  and load rows stay above the rival on dev numbers. Cold first calls pay about 40 to 80 ms for the
+  image bookkeeping.
+- **JAX rows over the card's memory.** On the 48 GB L40S the S8 qwen3 T16384 bf16 train and T8192
+  float32 train JAX sides and the S3 float32 S16384 D64 XLA sides still ask for more than the card
+  and stay `error` sides; the S8 gate files stay PROVISIONAL.
+- **Two open GPTQ refusals** (no wrong number is returned): Qwen2.5 0.5B GPTQ at B8 with a 133 slot
+  cache misses the fused rotary and attention decode bound (0.00927 against 0.00353), and its
+  bfloat16 end to end check reads 0.574 against 0.1 with every region matching.
+- **Signed zero and NaN payload on CUDA.** 14 cases where a CUDA kernel stores +0.0 for -0.0, one
+  2^127 sum the check refuses, and CUDA amax returning 0x7FFFFFFF instead of the first NaN's payload
+  are strict expected failures in tests/conformance/test_sem_fresh.py and tests/test_signed_zero.py.
+- **`scripts/roundonce_measure.py speed` on an L40S** fails on its first launch with "Triton Error
+  [CUDA]: invalid argument"; not triaged (OWED_GPU.md).
+- **TP at 2048 tokens.** Single tree layers lose to DTensor at 2048 tokens (0.68x to 0.98x on 4x
+  L40S); the 16 token wins are against DTensor, not against a plain F.linear plus all_reduce.
+- **Windows CI runners.** Worker crashes with code 0xc000001d and bf16 oneDNN "could not create a
+  primitive" errors come from the runner's CPU and pass on a rerun of the failed jobs.
+- **tests/test_lce_loss_part.py** (products_parts_off, s6_shape) still fails only inside full GPU
+  suites and passes alone; tests/test_symeq.py can run out of its time budget under load.
+- **No H100 or AMD GPU records in this release.** The H100 rows and every AMD device check of the
+  Kiln corpus are not run.
+- **GPU test suites at the release commit** (our own boxes; GitHub CI is CPU only). L40S, four slices
+  and a serial pass: 22,880 passed, 8 failed. Every red was classified: test_symeq row tile cases ran
+  out of their time budget under load and pass alone; four attention and region checks were answered
+  by a program image from another test process of a shared compile cache (those tests now run with
+  images off); tests/test_sharded_step.py [4-cpu-2.0-adamw] times out its 60 s rendezvous while rank 0
+  builds the CPU kernels on a cold numba cache and passes warm.
+
 ## 0.6.0 (2026-12-16)
 
 ### Cross entropy keeps the target class gradient at any margin

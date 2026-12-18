@@ -19,6 +19,7 @@ from truestar import compile_cache as CC
 @pytest.fixture
 def fresh_digest(monkeypatch):
     monkeypatch.setattr(CC, "_src_digest", None)
+    monkeypatch.setenv("TRUESTAR_SOURCE_MEMO", "0")     # these tests edit file contents, not their stat
     yield
     CC._src_digest = None
 
@@ -77,3 +78,46 @@ def test_the_digest_is_the_one_the_pathlib_walk_gave(fresh_digest):
     assert CC.source_digest() == h.hexdigest()
     for pkg in ("compiler", "kernel", "ir"):
         assert CC._py_sources(str(base / pkg)) == [str(p) for p in sorted((base / pkg).rglob("*.py"))]
+
+
+def test_the_stat_memo_gives_the_read_digest_and_follows_a_touch(fresh_digest, monkeypatch, tmp_path):
+    """With the memo on, a second process finds the digest by the files' stat; a file whose stat
+    changed (an edit, a checkout) reads and hashes the sources again."""
+    import os
+    monkeypatch.setenv("TRUESTAR_CACHE_DIR", str(tmp_path / "cache"))
+    monkeypatch.setattr(CC, "_SOURCE_SETTLE_NS", 0)        # a freshly unpacked tree counts as settled
+    read = CC.source_digest()
+    CC._src_digest = None
+    monkeypatch.setenv("TRUESTAR_SOURCE_MEMO", "1")
+    assert CC.source_digest() == read                       # computed, memo written
+    assert len(list((tmp_path / "cache" / "sources").glob("*.txt"))) == 1
+    CC._src_digest = None
+    calls = []
+    real = Path.read_bytes
+    monkeypatch.setattr(Path, "read_bytes", lambda self: calls.append(self) or real(self))
+    assert CC.source_digest() == read and not calls         # found by stat: no source read
+    CC._src_digest = None
+    base = Path(CC.__file__).parent
+    p = base / "compiler" / "image.py"
+    st = os.stat(p)
+    try:
+        os.utime(p, ns=(st.st_atime_ns, st.st_mtime_ns + 1000))
+        assert CC.source_digest() == read and calls         # a new stat: read again (same bytes, same digest)
+    finally:
+        os.utime(p, ns=(st.st_atime_ns, st.st_mtime_ns))
+
+
+def test_a_tree_changed_within_the_settle_window_is_never_memoized(fresh_digest, monkeypatch, tmp_path):
+    """A file written moments ago can be rewritten in place with the same size inside one timestamp
+    tick, keeping its stat: a memo written then would serve the old digest to the next process. So
+    while any source changed within the settle window, the digest is read and nothing is stored."""
+    monkeypatch.setenv("TRUESTAR_CACHE_DIR", str(tmp_path / "cache"))
+    monkeypatch.setenv("TRUESTAR_SOURCE_MEMO", "1")
+    monkeypatch.setattr(CC, "_SOURCE_SETTLE_NS", 10 ** 18)  # every file counts as just changed
+    read = CC.source_digest()
+    assert not list((tmp_path / "cache" / "sources").glob("*.txt"))
+    CC._src_digest = None
+    calls = []
+    real = Path.read_bytes
+    monkeypatch.setattr(Path, "read_bytes", lambda self: calls.append(self) or real(self))
+    assert CC.source_digest() == read and calls             # read again, never from a memo

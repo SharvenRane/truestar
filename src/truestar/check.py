@@ -389,6 +389,52 @@ class CheckReport:
 
         return render_text(self, top=top)
 
+    def summary_rows(self) -> List[Dict[str, Any]]:
+        """One row per backend for a compact view: backend, status, the worst module error against its
+        bound (the checked module with the largest error to threshold ratio), that module, the final output
+        error and the codes.
+
+        Returns:
+            A list of dicts with keys backend, status, worst_error, bound, worst_module, output_error, codes
+            (errors are floats or None).
+        Example:
+            import torch
+            import truestar
+
+            torch.manual_seed(0)
+            rows = truestar.check(torch.nn.Linear(4, 2), torch.randn(3, 4), backends=["cpu"]).summary_rows()
+            assert rows[0]["backend"] == "cpu" and rows[0]["status"] == "ok"
+            print(rows[0]["worst_error"], rows[0]["bound"])
+        """
+        rows = []
+        for r in self.results:
+            checked = [l for l in r.checked if l.isolated is not None and l.threshold]
+            w = max(checked, key=lambda l: l.isolated.rel_err / l.threshold) if checked else None
+            rows.append({"backend": r.backend.name, "status": r.status,
+                         "worst_error": None if w is None else float(w.isolated.rel_err),
+                         "bound": None if w is None else float(w.threshold),
+                         "worst_module": None if w is None else w.key,
+                         "output_error": None if r.output is None else float(r.output.rel_err),
+                         "codes": list(r.codes)})
+        return rows
+
+    def __repr__(self) -> str:
+        backends = ", ".join(f"{r.backend.name}={r.status}" for r in self.results) or "none"
+        return (f"CheckReport(model={self.model_name!r}, status={self.status!r}, backends=[{backends}], "
+                f"codes={self.codes!r})")
+
+    def _repr_markdown_(self) -> str:
+        """The compact table as Markdown, for notebooks that render it."""
+        from .report import summary_markdown
+
+        return summary_markdown(self)
+
+    def _repr_html_(self) -> str:
+        """The compact table as HTML (every string escaped), shown when a notebook cell returns the report."""
+        from .report import summary_html
+
+        return summary_html(self)
+
 
 # ----------------------------------------------------------------------------- helpers
 

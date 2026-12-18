@@ -21,9 +21,13 @@ The classes of wrong result covered (one comment per case says which):
 * a fused abs(x) / mean(x) farther from float64 than the rules allow;
 * exp near the top of the float32 range that turns infinite on a vector path.
 
-Owed (need hardware this file does not run on): the same classes through the GPU and Metal
-executors, and the cases that exist only there (a while loop mixing int32 and bfloat16, device to
-host float64 copies that write nothing).
+On a machine with CUDA every executor parametrized case also runs on the compiled CUDA executor
+(float32). Its first run (A10G, 2026-12-16) found one: the long inner dim product chose a K split
+above the largest its launch accepts (TS2212), fixed in triton_backend._small_m_config.
+
+Owed (need hardware this file does not run on): the same classes through the Metal executor, and
+the cases that exist only on a GPU (a while loop mixing int32 and bfloat16, device to host float64
+copies that write nothing).
 """
 
 from __future__ import annotations
@@ -38,7 +42,7 @@ import truestar
 from truestar import Tensor, ops
 
 INF = math.inf
-EXECS = ["ref", "cpu"]
+EXECS = ["ref", "cpu"] + (["cuda"] if torch.cuda.is_available() else [])
 
 
 def bits32(t: torch.Tensor) -> list:

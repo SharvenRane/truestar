@@ -52,7 +52,7 @@ def test_encoder_layer_in_projection_gradient_becomes_a_view_of_the_stacked_resu
     """Fails before: there is no merge_zero_cats. After: the encoder layer's three zero padded cats
     and their sum are gone, the attention_grad node stores +0.0 for -0.0, its result is stored
     [S, B, 3, H, D] so the in projection's gradient [S, B, 3E] is a view, and with
-    TRUESTAR_ZERO_CAT_VIEW=0 the program is the same object."""
+    layout_chain.ZERO_CAT_VIEW off the program is the same object."""
     prog = _step(_tel()).program
     assert len(_ops(prog, "cat")) >= 3
     got = LC.merge_zero_cats(prog)
@@ -62,7 +62,7 @@ def test_encoder_layer_in_projection_gradient_becomes_a_view_of_the_stacked_resu
     ordered = LC.choose_source_orders(LC.compose_layout_chains(got))
     assert _ops(ordered, "attention_grad")[0].attrs.get("out_order") == [3, 1, 0, 2, 4]
     assert not any(n.attrs.get("pos_zero") for n in _ops(prog, "attention_grad"))
-    monkeypatch.setenv("TRUESTAR_ZERO_CAT_VIEW", "0")
+    monkeypatch.setattr("truestar.compiler.layout_chain.ZERO_CAT_VIEW", False)
     assert LC.merge_zero_cats(prog) is prog
 
 
@@ -109,7 +109,7 @@ def test_pos_zero_stores_zero_plus_x(device):
 @gpu
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
 def test_zero_cat_view_drops_the_merge_kernel_same_bits(dtype, monkeypatch):
-    """Fails before: TRUESTAR_ZERO_CAT_VIEW is not read, so both builds have the same kernels. After:
+    """Fails before: layout_chain.ZERO_CAT_VIEW is not read, so both builds have the same kernels. After:
     the kernel that summed the zero padded pieces is gone, and 3 SGD steps (every kernel checked
     against float64 on every call) give the same losses and carried values bit for bit."""
     model = _tel()
@@ -117,7 +117,7 @@ def test_zero_cat_view_drops_the_merge_kernel_same_bits(dtype, monkeypatch):
     data = [(torch.randn(4, 16, 64, generator=g), torch.randn(4, 16, 64, generator=g)) for _ in range(3)]
     res = {}
     for on in ("0", "1"):
-        monkeypatch.setenv("TRUESTAR_ZERO_CAT_VIEW", on)
+        monkeypatch.setattr("truestar.compiler.layout_chain.ZERO_CAT_VIEW", on != "0")
         cs = CompiledTrainStep(_step(model, dtype), "cuda", verify="all")
         losses = [cs(x.cuda(), y.cuda(), lr=1e-3)[0].item() for x, y in data]
         res[on] = (cs.cp.num_kernels, losses, {n: t.clone() for n, t in cs.carried_state().items()})

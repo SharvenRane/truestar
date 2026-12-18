@@ -1,6 +1,6 @@
 """The CPU max pool form (kernel/cpu_backend.py emit_pool, kernel/cpu_pool.py order keys): the bits of
 a numpy window max with the plain form's rule (a NaN tap gives the canonical NaN, else the largest
-tap with -0 < +0), of TRUESTAR_CPU_POOL=0 and of the plain loop nests (TRUESTAR_CPU_TILE=0)."""
+tap with -0 < +0), of cpu_backend.POOL off and of the plain loop nests (cpu_backend.TILE off)."""
 from __future__ import annotations
 
 import copy
@@ -129,10 +129,10 @@ def _sources(cache):
 def _run(model, x, xs, monkeypatch, tmp_path, name, env):
     from truestar import ir
     from truestar.compiler import compile_program
-    for k in ("TRUESTAR_CPU_TILE", "TRUESTAR_CPU_POOL"):
-        monkeypatch.delenv(k, raising=False)
+    for k in ("truestar.kernel.cpu_backend.TILE", "truestar.kernel.cpu_backend.POOL"):
+        monkeypatch.setattr(k, True)
     for k, v in env.items():
-        monkeypatch.setenv(k, v)
+        monkeypatch.setattr(k, v)
     cache = str(tmp_path / name)
     monkeypatch.setenv("TRUESTAR_CACHE_DIR", cache)
     K.clear_memory_cache()
@@ -147,8 +147,8 @@ def _run(model, x, xs, monkeypatch, tmp_path, name, env):
 
 @pytest.mark.parametrize("case", CASES)
 def test_pool_form_gives_the_window_max_bits(case, monkeypatch, tmp_path):
-    """The pool form is taken (its kernel calls the order keys; not with TRUESTAR_CPU_POOL=0), and its
-    output is bit for bit the numpy window max, the TRUESTAR_CPU_POOL=0 kernel's and the plain loop
+    """The pool form is taken (its kernel calls the order keys; not with cpu_backend.POOL off), and its
+    output is bit for bit the numpy window max, the cpu_backend.POOL off kernel's and the plain loop
     nests' (up to the NaN those leave to LLVM), on clean inputs and on NaN, inf, -0.0 and subnormal ones."""
     N, C, H, W, k, s, p, d, ceil = case
     k, s, p, d = _pair(k), _pair(s), _pair(p), _pair(d)
@@ -157,7 +157,7 @@ def test_pool_form_gives_the_window_max_bits(case, monkeypatch, tmp_path):
     x = torch.from_numpy(rng.standard_normal((N, C, H, W)).astype(np.float32))
     xs = torch.from_numpy(_planted(x.numpy().copy(), rng))
     outs = {}
-    for name, env in (("on", {}), ("old", {"TRUESTAR_CPU_POOL": "0"}), ("tile0", {"TRUESTAR_CPU_TILE": "0"})):
+    for name, env in (("on", {}), ("old", {"truestar.kernel.cpu_backend.POOL": False}), ("tile0", {"truestar.kernel.cpu_backend.TILE": False})):
         a, b, srcs = _run(model, x, xs, monkeypatch, tmp_path, name, env)
         outs[name] = (a[0].numpy(), b[0].numpy())
         uses = any("_pkey(" in t for t in srcs)
@@ -190,7 +190,7 @@ def test_compiled_stem_and_pool_keep_the_bits(monkeypatch, tmp_path, acc):
     """A resnet stem (conv, bn, relu), its max pool, and the 3 x 3 conv that reads the pool's padded
     feed, at batch 1 (the feed's case; two images are in the cases above): the pool kernel takes the
     pool form and stores the feed (float64 widened values under TRUESTAR_CPU_ACC=float64, float32
-    ones under the float32 contract), and both outputs keep the bits of TRUESTAR_CPU_POOL=0 and of
+    ones under the float32 contract), and both outputs keep the bits of cpu_backend.POOL off and of
     the plain loop nests, on clean inputs and on inputs with inf, NaN, -0.0 and subnormals."""
     if acc == "float32":
         monkeypatch.delenv("TRUESTAR_CPU_ACC", raising=False)
@@ -208,7 +208,7 @@ def test_compiled_stem_and_pool_keep_the_bits(monkeypatch, tmp_path, acc):
     xs[0, 1, 20:30, 20:30] = -0.0
     xs[0, 2, 3, :4] = torch.tensor([1e-41, -1e-44, 0.0, -0.0])
     outs = {}
-    for name, env in (("on", {}), ("old", {"TRUESTAR_CPU_POOL": "0"}), ("tile0", {"TRUESTAR_CPU_TILE": "0"})):
+    for name, env in (("on", {}), ("old", {"truestar.kernel.cpu_backend.POOL": False}), ("tile0", {"truestar.kernel.cpu_backend.TILE": False})):
         a, b, srcs = _run(m, x, xs, monkeypatch, tmp_path, name, env)
         outs[name] = (a, b)
         pool = [t for t in srcs if "_pkey(" in t]

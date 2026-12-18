@@ -206,6 +206,26 @@ path, since they pay for the fast pass too. Long rows fall back more often: the 
 with `n` while the result's ulp grows only with the sum. In the same runs the kernel IR `osum` on
 the CPU took 36.7 to 37.0 ms for the 4 million term shapes and the torch definition 290 to 310 ms.
 
+**Long k bfloat16 GEMM rows** (ROADMAP 04-05; `scripts/bench_certsum.py --long-k`,
+results/certsum/long_k_bf16_gemm.json; CPU dev box only, the machine shared with other jobs, 2 numba
+threads, median of 5 calls, ms). Each row is the terms of one dot product of a bfloat16 GEMM, a_i b_i
+(exact in float32), about 4 million terms per shape: "gaussian" both operands N(0, 1); "relu x
+weights" activations max(N(0, 1), 0) times weights N(0, 1/k); "layer outputs" activations N(0, 1)
+plus a per row offset of 4 times weights N(0, 1/k). Bits equal the definition on every row.
+
+| k | rows | fallback rate: gaussian | relu x weights | layer outputs | exact path | certified |
+|---|---|---|---|---|---|---|
+| 1024 | 4096 | 0.37% | 2.2% | 5.2% | 2.46 to 2.71 | 0.63 to 1.17 |
+| 4096 | 1024 | 0.59% | 0.39% | 3.3% | 2.42 to 2.53 | 0.55 to 0.67 |
+| 16384 | 256 | 1.2% | 2.0% | 5.1% | 2.40 to 2.41 | 0.61 to 0.76 |
+| 65536 | 64 | 11% | 9.4% | 17% | 2.40 to 2.41 | 0.89 to 1.24 |
+| 262144 | 16 | 38% | 44% | 38% | 2.39 to 2.40 | 1.60 to 2.29 |
+
+Up to k = 16384 the certified form keeps 2.3x to 4.4x over the exact path at fallback rates of 0.4%
+to 5%; at k = 65536 one row in 6 to 9 falls back and the gain is 1.9x to 2.7x; at k = 262144 a third
+or more of the rows fall back and the gain is 1.05x to 1.5x. The rows at 65536 and 262144 are few
+(64 and 16), so their rates are coarse.
+
 Not done: no Triton form. On the GPU the exact path is integer adds already, and the fast pass
 needs float64 sums, which run at 1/64 of the float32 rate on consumer GPUs, so the trade that wins
 on the CPU is not expected to win there (an expectation, not measured). The kernel IR's
@@ -370,8 +390,17 @@ Speed, CPU dev box only, not a ranking number (numba, 4 threads, median of 30 ca
 On this CPU the one pass saves 21% to 42% against the anchored two passes. Both order free
 variants are far slower than the plain numba sums here, whose loops LLVM vectorizes, while the
 order free helpers decompose each term with scalar steps. On GPUs the binned variant does nine
-masked int64 tile sums per tile where the anchored one does one; whether one pass pays for that is
-not measured yet.
+masked int64 tile sums per tile where the anchored one does one. Measured on an A10G (dev record,
+2026-12-16, Triton 3.9.0, clocks locked at 1410 MHz, `--device cuda --reps 50`,
+[data/owed07/binned_cuda_a10g.json](data/owed07/binned_cuda_a10g.json)): one pass does not pay there.
+The binned variant takes 1.03x to 3.29x the anchored time (softmax 2.48x, 1.77x, 1.03x; wgrad column
+sum 1.61x, 2.10x, 3.29x; row sum 1.73x, 1.79x, 1.12x, same shapes as the table above), so on that GPU
+the anchored two passes are the faster order free sum. `tests/test_ordersum_binned.py` passed on the
+A10G (19 passed). The L40S (dev, 1500 MHz lock,
+[data/owed07/binned_cuda_l40s.json](data/owed07/binned_cuda_l40s.json)) agrees: binned takes 1.10x to
+2.74x the anchored time (softmax 1.45x, 1.68x, 1.10x; wgrad column sum 1.15x, 1.66x, 2.74x; row sum
+1.57x, 1.61x, 1.22x). On both GPUs the softmax 1024 x 4096 rows differ between the two variants in
+4046 elements, as expected of two different functions (above); every other shape gave equal bits.
 
 ### Limits
 

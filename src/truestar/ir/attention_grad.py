@@ -21,13 +21,12 @@ kernel and stores nothing score sized) and its gradient rule emits one op:
   every call; on the CPU the same three passes in float32 torch blocks. Region checked against the
   reference on its first run like every library step.
 
-``TRUESTAR_FUSED_ATTENTION_GRAD=0`` keeps the old lowering (for measurement).
+``ENABLED = False`` keeps the old lowering (for measurement).
 """
 
 from __future__ import annotations
 
 import math
-import os
 from typing import Optional
 
 import torch
@@ -143,9 +142,12 @@ def _ref(attrs, args, shape):
     return r + 0.0 if attrs.get("pos_zero") else r
 
 
+ENABLED = True    # False: the attention backward lowered to its parts (other bits; a measurement hook)
+
+
 def enabled() -> bool:
-    """False when ``TRUESTAR_FUSED_ATTENTION_GRAD`` is 0; True otherwise (the default)."""
-    return os.environ.get("TRUESTAR_FUSED_ATTENTION_GRAD", "1") != "0"
+    """ENABLED: the fused attention backward (the default), or the old lowering."""
+    return ENABLED
 
 
 def mask_eligible(n) -> bool:

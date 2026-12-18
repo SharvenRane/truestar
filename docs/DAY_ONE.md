@@ -55,7 +55,7 @@ python -m pip install "torch==2.11.0" "triton==3.7.1" numpy numba pytest pytest-
 nvidia-smi --query-gpu=name,compute_cap,driver_version --format=csv
 PYTHONPATH=src python scripts/dayone.py --platform cuda --out dayone-$(hostname)
 PYTHONPATH=src python scripts/nv_compile_matrix.py --targets sm_80 --json nv.json   # or sm_90
-PYTHONPATH=src python -m truestar fingerprint --json fp.json                          # cross chip bits
+PYTHONPATH=src python -m truestar fingerprint --json-out fp.json                          # cross chip bits
 ```
 
 Then, if time is left: the GPU half of the suite (`python -m pytest -q -k "cuda or gpu" tests`,

@@ -117,7 +117,7 @@ class _Memory:
 
 def _torch(a: np.ndarray) -> torch.Tensor:
     import warnings
-    with warnings.catch_warnings():     # a read only memory map view: nothing writes it
+    with warnings.catch_warnings():     # torch warns on views of arrays it does not own (private maps)
         warnings.simplefilter("ignore", UserWarning)
         return torch.from_numpy(a)
 

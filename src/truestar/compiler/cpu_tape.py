@@ -46,13 +46,13 @@ tape after it, and keeps the tape only if every output is bitwise equal (else th
 on the ordinary loop, with the reason in ``Plan.tape_refusals``). A tape is made on the second
 unchecked call of a signature. Plans with steps whose result is not a function of the call's
 inputs alone (random ops, host steps, branches and loops, library calls, recompute, offload) or
-calls that write their inputs (donation, ``update``) never take one. ``TRUESTAR_CPU_TAPE=0`` turns
-tapes off."""
+calls that write their inputs (donation, ``update``) never take one. ``ENABLED = False`` turns
+tapes off (a measurement hook)."""
 
 from __future__ import annotations
 
 import math
-import os
+import sys
 from bisect import bisect_right
 from typing import Any, Dict, List, Optional
 
@@ -61,13 +61,14 @@ import torch
 
 TAPES_MAX = 8                 # signatures with a tape per plan
 KEEP_BYTES = 256 << 20        # kept intermediate buffers per tape at most (else no tape)
+ENABLED = True                # False: every call runs the step loop (to time against; same bits)
 
 _PLAIN = ("KernelStep", "MultiKernelStep", "ImplStep", "IndexStep", "CreateStep", "DimScalarStep", "IntStep", "AdapterStep")
 
 
 def enabled() -> bool:
-    """Whether CPU tapes are on (TRUESTAR_CPU_TAPE, default 1)."""
-    return os.environ.get("TRUESTAR_CPU_TAPE", "1").strip().lower() not in ("0", "off", "no", "false")
+    """Whether CPU tapes are on (ENABLED, default True)."""
+    return ENABLED
 
 
 def plan_reason(plan) -> Optional[str]:
@@ -89,7 +90,7 @@ class Tape:
     holds the same ops as replayed while the constants hold, with (8, ...) and (9, ...) for kernel
     launches whose arguments are all arrays found once (:func:`_lean_ops`)."""
 
-    __slots__ = ("ops", "kept", "spans", "starts", "lock", "serial", "lean", "preset", "consts", "cone")
+    __slots__ = ("ops", "kept", "spans", "starts", "lock", "serial", "lean", "preset", "consts", "cone", "cfast")
 
     def __init__(self):
         import threading
@@ -102,6 +103,8 @@ class Tape:
         self.lean: Optional[List[tuple]] = None   # the ops as replayed while the constants hold (_lean_ops)
         self.preset: List[tuple] = []        # (slot, value) of every op (2, ...): put before the others
         self.consts: List[tuple] = []        # (slot, tensor, address, shape, strides, dtype) read as arrays
+        # [slot, tensor, address, version or None, its consts entry] per constant (consts_hold's fast test)
+        self.cfast: List[list] = []
         # (lean ops, finite slots, flag result slot, flag bool slot, result dtype) of a deferred flag
         # (:func:`_flag_cone`); its ops are not in ``lean``
         self.cone: Optional[tuple] = None
@@ -538,7 +541,9 @@ def _lean_ops(tape: Tape, plan, cone: Optional[tuple] = None) -> None:
             except (RuntimeError, TypeError):
                 a = None
             if a is not None:
-                tape.consts.append((s, t, t.data_ptr(), tuple(t.shape), t.stride(), t.dtype))
+                c = (s, t, t.data_ptr(), tuple(t.shape), t.stride(), t.dtype)
+                tape.consts.append(c)
+                tape.cfast.append([s, t, c[2], _version(t), c])
         consts[s] = a
         return a
 
@@ -587,6 +592,244 @@ def _lean_ops(tape: Tape, plan, cone: Optional[tuple] = None) -> None:
     if cone is not None:
         f = tape.ops[cone[2]]
         tape.cone = (deferred, cone[1], f[5], f[6], f[3])
+    _merge_cat_copies(tape, plan)
+
+
+MERGE_CAT_COPIES = True      # _merge_cat_copies on (a measurement hook for the bitwise test, not a switch)
+
+
+def _extent(a: np.ndarray) -> tuple:
+    """[first byte, last byte + 1) an array addresses."""
+    lo = hi = a.ctypes.data
+    for n, s in zip(a.shape, a.strides):
+        if n == 0:
+            return lo, lo
+        if s < 0:
+            lo += (n - 1) * s
+        else:
+            hi += (n - 1) * s
+    return lo, hi + a.itemsize
+
+
+def _merge_cat_copies(tape: Tape, plan) -> None:
+    """Fold a ``cat`` of kept ``index_copy`` buffers into the copies: the S7 decode step stacks the
+    layers' updated KV caches (``torch.stack`` of ``kc[i].index_copy(...)``, a flat cat, op 11), so
+    each cache was written twice per call, by its copy into a kept buffer and again by the cat into
+    the new output (the two cats took 27 us of a 0.65 ms step, 2026-12-16). Here the lean ops make
+    the cat's output first (op 12, before the first of the copies): each copy writes its segment of
+    it, and every lean op that read the kept buffer (a kernel argument array, a stable view of the
+    preset) reads the same bytes at the same place of the segment, so every value and every result
+    bit is as before; the cat op only hands the output on (op 13). Applied only when every reader of
+    the buffers is such an array or view (anything else, or a buffer that is a program output, keeps
+    the ops as they are). The ordinary ops (``tape.ops``, run when the constants do not hold) keep the
+    buffers."""
+    if not MERGE_CAT_COPIES or tape.lean is None:
+        return
+    lean = tape.lean
+    out_slots = set(getattr(plan, "out_slots", ()))
+    for ci in range(len(lean)):
+        op = lean[ci]
+        if op[0] != 11 or op[6] is not None:
+            continue
+        _, _k, xs, shape, dt, axes, _kept, oslot = op
+        group = []
+        for x in xs:
+            j = next((j for j in range(ci) if lean[j][0] == 3 and lean[j][4].ctypes.data == x.ctypes.data
+                      and lean[j][4].nbytes == x.nbytes and lean[j][4].dtype == x.dtype), None)
+            if j is None or j in group or lean[j][1].out in out_slots:
+                break
+            group.append(j)
+        if len(group) != len(xs) or not group:
+            continue
+        spans, offs, o = [], [], 0
+        for j in group:
+            b = lean[j][4]
+            spans.append((b.ctypes.data, b.ctypes.data + b.nbytes))
+            offs.append(o)
+            o += b.nbytes
+
+        def where(lo, hi):
+            """(segment, byte offset in the output) of [lo, hi) inside one buffer, None outside them
+            all, False when it overlaps one partly."""
+            for k, (a, b) in enumerate(spans):
+                if lo < b and hi > a:
+                    return (k, offs[k] + lo - a) if (lo >= a and hi <= b) else False
+            return None
+
+        def arr_patch(a):
+            if a.__class__ is not np.ndarray:
+                return None
+            return where(*_extent(a))
+
+        def tensor_in(t):
+            if not isinstance(t, torch.Tensor) or t.device.type != "cpu":
+                return None
+            us = t.untyped_storage()
+            return where(us.data_ptr(), us.data_ptr() + max(us.nbytes(), 1))
+
+        patches, ok = [], True
+        ops_all = [(lean, i) for i in range(len(lean)) if i != ci and i not in group]
+        if tape.cone is not None:
+            ops_all += [(tape.cone[0], i) for i in range(len(tape.cone[0]))]
+        for seq, i in ops_all:
+            o = seq[i]
+            k = o[0]
+            if k == 8 or k == 9:
+                args = o[2]
+                found = [(p, arr_patch(a)) for p, a in enumerate(args)]
+                if any(w is False for _, w in found) or (k == 8 and tensor_in(o[4]) is not None):
+                    ok = False
+                    break
+                found = [(p, w) for p, w in found if w is not None]
+                if found:
+                    lst = list(args)
+                    seq[i] = o[:2] + (lst,) + o[3:]
+                    for p, w in found:
+                        a = args[p]
+                        patches.append((lst, p, w[0], w[1], a.shape, a.strides, a.dtype))
+            elif k in (1, 5, 7, 10):
+                specs = o[2]
+                found = [(p, arr_patch(a)) for p, a in enumerate(specs)]
+                outs_in = False
+                if k == 1:
+                    outs_in = o[3][0] is not None and arr_patch(o[3][0]) is not None
+                elif k == 5:
+                    outs_in = arr_patch(o[7]) is not None or arr_patch(o[8]) is not None
+                elif k == 7:
+                    outs_in = any(arr is not None and arr_patch(arr) is not None for _, arr, _t in o[3])
+                if outs_in or any(w is False for _, w in found):
+                    ok = False
+                    break
+                for p, w in found:
+                    if w is not None:
+                        a = specs[p]
+                        patches.append((specs, p, w[0], w[1], a.shape, a.strides, a.dtype))
+            elif k == 3:
+                if arr_patch(o[4]) is not None or (o[2] is not None and arr_patch(o[2][1]) is not None):
+                    ok = False
+                    break
+            elif k == 4:
+                if (o[4] is not None and arr_patch(o[4]) is not None) or (o[7] is not None and arr_patch(o[7]) is not None):
+                    ok = False
+                    break
+            elif k == 6:
+                if arr_patch(o[3]) is not None or arr_patch(o[4]) is not None:
+                    ok = False
+                    break
+            elif k == 11:
+                if any(arr_patch(x) is not None for x in o[2]) or (o[6] is not None and arr_patch(o[6][0]) is not None):
+                    ok = False
+                    break
+            elif k == 2:
+                if tensor_in(o[2]) is not None:
+                    ok = False
+                    break
+            elif k in (12, 13):
+                pass                # a stack merged before: its own segments
+            elif k == 0:
+                # a plain step may write a tensor in place: after the cat that write would now
+                # reach the output, so none may follow it
+                if seq is lean and i > ci:
+                    ok = False
+                    break
+            else:
+                ok = False
+                break
+        views = []
+        if ok:
+            for s, v in tape.preset:
+                w = tensor_in(v)
+                if w is False:
+                    ok = False
+                    break
+                if w is not None:
+                    if v.dtype != lean[group[0]][3].dtype:
+                        ok = False
+                        break
+                    base = lean[group[w[0]]][3]
+                    eo = (v.data_ptr() - base.data_ptr()) // v.element_size() + offs[w[0]] // v.element_size()
+                    views.append((s, tuple(v.shape), v.stride(), eo))
+        if not ok:
+            # (the argument lists made above hold the same arrays: the ops run as built)
+            continue
+        h = _Merged(shape, dt, axes, xs)
+        flat = h.arr.reshape(-1)
+        for n, j in enumerate(group):
+            o3 = list(lean[j])
+            lean[j] = o3
+            e0 = offs[n] // xs[n].itemsize
+            seg = flat[e0:e0 + xs[n].size]
+            h.segs.append((o3, o3[3], o3[4], torch.from_numpy(seg.reshape(tuple(o3[3].shape))), seg))
+        for lst, p, _k, off, shp, strides, adt in patches:
+            h.patches.append((lst, p, lst[p], np.ndarray(shp, adt, h.arr, off, strides)))
+        ft = torch.from_numpy(flat)
+        h.views = [(s, ft.as_strided(size, stride, eo)) for s, size, stride, eo in views]
+        lean[ci] = (13, oslot, h)
+        lean.insert(min(group), (12, h))
+        return _merge_cat_copies(tape, plan)     # positions moved: look for the next cat again
+
+
+class _Merged:
+    """A cat merged into its cache copies (:func:`_merge_cat_copies`): one output array of the tape,
+    ``arr``, with every segment, argument array and view over it made once. A call uses it (merged
+    mode) when nothing outside holds the tensor ``T`` an earlier call returned (its Python reference
+    count and its storage's use count are the tape's own): the copies write their segments of it, the
+    readers read them, and the call returns ``T`` with no cat. While a caller holds ``T`` (a decode
+    loop feeding the stacked caches back), the call runs as recorded (classic mode): the copies into
+    the kept buffers, then the cat into a new array, so a returned tensor is never written again.
+    Switching modes reassigns the argument lists (no array is made per call)."""
+
+    __slots__ = ("arr", "T", "axes", "shape", "dt", "xs", "segs", "patches", "views", "merged")
+
+    def __init__(self, shape, dt, axes, xs):
+        self.arr = np.empty(shape, dtype=dt)
+        self.T = torch.from_numpy(self.arr if axes else self.arr.reshape(()))
+        self.shape, self.dt, self.axes, self.xs = shape, dt, axes, xs
+        self.segs: List[tuple] = []       # (copy op, kept buffer tensor, its flat array, segment tensor, segment array)
+        self.patches: List[tuple] = []    # (argument list, position, array over the kept buffer, array over arr)
+        self.views: List[tuple] = []      # (slot, view tensor over arr) of the preset views of the buffers
+        self.merged = False
+
+    def free(self) -> bool:
+        """Whether only the tape references ``T`` and its storage."""
+        try:
+            return sys.getrefcount(self.T) == 2 and _USE_COUNT(self.T.untyped_storage()._cdata) == 2
+        except Exception:  # noqa: BLE001 (no use count: classic mode)
+            return False
+
+    def use(self, merged: bool) -> None:
+        if merged == self.merged:
+            return
+        for o3, bt, bf, st, sf in self.segs:
+            o3[3], o3[4] = (st, sf) if merged else (bt, bf)
+        for lst, p, orig, new in self.patches:
+            lst[p] = new if merged else orig
+        self.merged = merged
+
+
+_USE_COUNT = getattr(torch._C, "_storage_Use_Count", None)
+
+
+def _merged_out(op, env) -> None:
+    """Op 12 (:func:`_merge_cat_copies`): the mode of this call; in merged mode the preset views of
+    the buffers are their views over the output array."""
+    h = op[1]
+    m = h.free()
+    h.use(m)
+    if m:
+        for s, v in h.views:
+            env[s] = v
+
+
+def _merged_cat(op, env) -> None:
+    """Op 13: the merged output (merged mode), or the recorded cat into a new array (classic)."""
+    h = op[2]
+    if h.merged:
+        env[op[1]] = h.T
+        return
+    arr = np.empty(h.shape, dtype=h.dt)
+    np.concatenate(h.xs, out=arr.reshape(-1))
+    env[op[1]] = torch.from_numpy(arr if h.axes else arr.reshape(()))
 
 
 def _written(plan) -> frozenset:
@@ -608,12 +851,34 @@ def _written(plan) -> frozenset:
 def consts_hold(tape: Tape, env: List[Any]) -> bool:
     """Whether every constant the lean ops read as a numpy view found once is still that tensor with
     the same storage address, shape, strides and dtype (so its view is what ``Tensor.numpy()``
-    gives on this call)."""
-    for s, t, p, shape, stride, dt in tape.consts:
-        v = env[s]
+    gives on this call).
+
+    Each tensor is first tested by its version counter and address: every in place op that can
+    change a tensor's shape, strides or storage (set_, resize_, as_strided_, t_, transpose_,
+    squeeze_, unsqueeze_, ...) bumps ``_version``, and an assignment to ``.data`` (which does not) with
+    other storage changes the address. Only when the version moved (an in place write of the values,
+    a training step's update) or cannot be read (an inference tensor) does the full test run; it then
+    records the new version. The full test of 39 weights cost 18 to 24 us of the S7 decode step on its
+    host, the fast one about a third (2026-12-16). The constants are the plan's own tensors made at
+    compile time (plan.template): a ``.data`` assignment of a same address view to one of them is the
+    one change only the full test would see."""
+    for c in tape.cfast:
+        v = env[c[0]]
+        if v is c[1] and c[3] is not None and v._version == c[3] and v.data_ptr() == c[2]:
+            continue
+        s, t, p, shape, stride, dt = c[4]
         if v is not t or v.data_ptr() != p or v.dtype is not dt or v.stride() != stride or v.shape != shape:
             return False
+        c[3] = _version(v)
     return True
+
+
+def _version(t):
+    """``t._version``, or None for a tensor without a version counter (an inference tensor)."""
+    try:
+        return t._version
+    except RuntimeError:
+        return None
 
 
 SERIAL_MAX = 1 << 15          # output elements of a kernel a tape may launch serial at most
@@ -713,6 +978,13 @@ def _gather_op(st, env, rt, out_slots, stable) -> Optional[tuple]:
     out = torch.empty(p.out_shape, dtype=x.dtype) if keep else None
     oarr = GN._bits(out).reshape(-1).numpy() if keep else None
     kern = GN._numba_kernels()[0]
+    if p.launch[0] * p.launch[1] <= GN.GATHER_SERIAL_MAX:
+        # a small gather (rows by row length): the serial twin, no parallel launch (the result is
+        # still compared with the step's below)
+        try:
+            kern = GN._numba_gather_serial()
+        except Exception:  # noqa: BLE001 (the parallel kernel stands)
+            pass
     ts = p.index_tensors(idx)
     K = p.launch[9]
     ix = [GN._flat(ts[k]) if k < K else _DUMMY for k in range(GN.K_MAX)]
@@ -830,6 +1102,20 @@ def _checked(rt, op, index, size, unique=False):
     return f(rt, op, index, size, unique)
 
 
+def _np_once(rt, t):
+    """``t``'s numpy view, made once per program call: the S7 decode step's eight index_copy ops read
+    the same two cache inputs and the same position index, about 1 us per Tensor.numpy (2026-12-16).
+    Kept in ``rt.checked`` (emptied at the start and the end of every call) with the tensor itself, so
+    the id cannot be another tensor's; the tape's steps never resize a tensor during a call."""
+    key = ("np", id(t))
+    hit = rt.checked.get(key)
+    if hit is not None and hit[0] is t:
+        return hit[1]
+    a = _np(t)
+    rt.checked[key] = (t, a)
+    return a
+
+
 def _copy_run(op, env, rt) -> None:
     """Replay a kept ``index_copy``: the indices through runtime._index_copy's check (a bad index is
     reported after the call as on the ordinary loop, and the rows written are the clamped ones),
@@ -839,13 +1125,13 @@ def _copy_run(op, env, rt) -> None:
     _, st, sa, buf, bflat, outer, n, inner, kern, sel = op
     rt.node = st.node
     ins = st.in_slots
-    xn = _np(env[ins[0]]) if sel is None else _np(env[sel[0]])[sel[1]]
+    xn = _np_once(rt, env[ins[0]]) if sel is None else _np_once(rt, env[sel[0]])[sel[1]]
     i = _checked(rt, "index_copy", env[ins[1]], n, unique=True)
     sn = sa[1] if sa is not None else _np(env[ins[2]])
     if xn.dtype != bflat.dtype or sn.dtype != bflat.dtype or i.dtype != torch.int64:
         raise RuntimeError(f"[TS1829] index_copy of the tape got an input {xn.dtype} and a source {sn.dtype}, "
                            f"its buffer is {tuple(buf.shape)} {buf.dtype}")
-    if not kern(xn, sn, _np(i), bflat, outer, n, inner):
+    if not kern(xn, sn, _np_once(rt, i), bflat, outer, n, inner):
         raise RuntimeError(f"[TS1829] index_copy of the tape got a source of {sn.size} entries or an "
                            f"input that is not contiguous, for a buffer {tuple(buf.shape)}")
     env[st.out] = buf
@@ -1105,6 +1391,12 @@ def _run_ops(ops, env: List[Any], rt) -> None:
             else:
                 np.concatenate(xs, out=kept[0])
                 env[out] = kept[1]
+            continue
+        if k == 12:
+            _merged_out(op, env)
+            continue
+        if k == 13:
+            _merged_cat(op, env)
             continue
         if k == 7:
             _, kern, specs, ospecs, syms = op

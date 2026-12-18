@@ -205,9 +205,72 @@ def test_jax_phases_run_the_deterministic_ts_sides_first():
     assert len(one) == 1 and one[0][one[0].index("--det") + 1] == "0"
 
 
+PT_LONG = ["ptjx bfloat16 B2 S8192 H16 D64 causal", "ptjx bfloat16 B1 S16384 H16 D64 causal",
+           "ptjx bfloat16 B2 S8192 H8 D128 causal", "ptjx bfloat16 B1 S16384 H8 D128 causal",
+           "pt flex swa bfloat16 B2 S8192 H8 D128", "pt flex doc bfloat16 B2 S8192 H8 D128"]
+
+
+def test_every_framework_runs_each_long_row_in_its_own_process():
+    for fw in ("torch", "truestar", "jax"):
+        cmds = S3.framework_commands("/p", "/x/bench_v2_s3.py", fw, ["pt", "jx"], "o.jsonl")
+        assert all(c[:4] == ["/p", "/x/bench_v2_s3.py", "--framework", fw] for c in cmds)
+        assert cmds[0][-2:] == ["--span", "short"] and sum("--span" in c for c in cmds) == 1
+        assert [c[c.index("--row-key") + 1] for c in cmds[1:]] == PT_LONG
+    cmds = S3.framework_commands("/p", "s", "jax", ["ts", "pt", "jx"], "o")
+    det = [c[c.index("--det") + 1] for c in cmds]
+    ts_long = ["ts " + S3.label(*s) for s in S3.ts_shapes() if s[2] >= S3.LONG_S]
+    assert len(ts_long) == 20 and det == ["1"] * 21 + ["0"] * 27
+    assert [c[c.index("--row-key") + 1] for c in cmds if "--row-key" in c] == ts_long + ts_long + PT_LONG
+    assert len(S3.framework_commands("/p", "s", "jax", ["ts", "pt"], "o", det=0)) == 27
+    only = S3.framework_commands("/p", "s", "torch", ["pt", "jx"], "o", rows="S16384")
+    assert [c[c.index("--row-key") + 1] for c in only] == [PT_LONG[1], PT_LONG[3]]
+
+
+def test_a_row_process_takes_only_its_rows():
+    import argparse
+    short = argparse.Namespace(span="short", row_key=None)
+    assert S3.wanted(short, "ts x", 4096) and not S3.wanted(short, "ts x", 8192)
+    one = argparse.Namespace(span=None, row_key=PT_LONG[0])
+    assert S3.wanted(one, PT_LONG[0], 8192) and not S3.wanted(one, PT_LONG[2], 8192)
+    assert S3.wanted(argparse.Namespace(span="all", row_key=None), "ts x", 16384)
+    assert S3.process_note(one) == C.LONG_ROW_NOTE and S3.process_note(short) == C.SHORT_ROWS_NOTE
+    assert {k for k, _ in S3.row_plan(["ts", "pt", "jx"])} >= set(PT_LONG)
+
+
+def test_the_jax_pool_is_0_95_under_one_name_unless_the_caller_set_it(monkeypatch):
+    for n in C.JAX_ALLOCATOR_NAMES:
+        monkeypatch.delenv(n, raising=False)
+    assert C.jax_memory_env() == "0.95"
+    assert C.jax_memory_flags() == {"XLA_PYTHON_CLIENT_MEM_FRACTION": "0.95"}   # never both: jax 0.12.1 drops to CPU
+    monkeypatch.delenv("XLA_PYTHON_CLIENT_MEM_FRACTION")
+    monkeypatch.setenv("XLA_CLIENT_MEM_FRACTION", "0.6")
+    monkeypatch.setenv("XLA_PYTHON_CLIENT_PREALLOCATE", "false")
+    assert C.jax_memory_env() == "0.6" and "XLA_PYTHON_CLIENT_MEM_FRACTION" not in os.environ
+    assert C.jax_memory_flags() == {"XLA_CLIENT_MEM_FRACTION": "0.6", "XLA_PYTHON_CLIENT_PREALLOCATE": "false"}
+
+
+def test_a_jax_child_off_the_gpu_writes_no_row():
+    import types
+    on = lambda p: types.SimpleNamespace(devices=lambda: [types.SimpleNamespace(platform=p)])  # noqa: E731
+    assert C.jax_on_gpu(on("gpu")).platform == "gpu"
+    with pytest.raises(SystemExit, match="not the GPU"):
+        C.jax_on_gpu(on("cpu"))
+
+
+def test_row_processes_pass_a_refusal_up(monkeypatch):
+    monkeypatch.delenv(B.GATE_ENV, raising=False)
+    seen = []
+    assert C.run_row_processes([["p", "s", "a"], ["p", "s", "b"]], run=lambda c: seen.append(c) or 0) == 0
+    assert len(seen) == 2 and C.run_row_processes([["p", "s"], ["p", "s"]], run=lambda c: 3) == 3
+    monkeypatch.setenv(B.GATE_ENV, "1")
+    monkeypatch.setenv(B.GATE_PIDS_ENV, str(os.getpid()))
+    with pytest.raises(B.GpuBusy):
+        C.run_row_processes([["p", "s"]], run=lambda c: B.REFUSE_EXIT)
+
+
 def test_jax_phases_pass_a_refusal_up(monkeypatch):
     import argparse
-    a = argparse.Namespace(sets=["ts", "pt"], out="o.jsonl", rows=None)
+    a = argparse.Namespace(sets=["ts", "pt"], out="o.jsonl", rows="S4096")   # no long row: one process a phase
     seen = []
     monkeypatch.delenv(B.GATE_ENV, raising=False)
     assert S3.run_jax_phases(a, run=lambda cmd: seen.append(cmd) or 0) == 0 and len(seen) == 2

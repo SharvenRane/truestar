@@ -215,6 +215,55 @@ means over dims (1, 2) and (1, 3), and LSTMs with `proj_size` (2 layer bidirecti
 Timings against torch.compile with `dynamic=True` and with `mark_dynamic` come from
 `scripts/bench_dynspatial.py`, measured in the final locked pass.
 
+## Beyond declared ranges and traced branches (2026-12-16)
+
+`compile_dynamic` refuses a size outside its declared range (TS1420), and a traced import (a model with
+a Python `if` on a tensor value, the Longformer pattern) runs only the branches its examples took
+(TS1771) at the one shape it was traced at (TS1775). `truestar.compiler.growing.compile_growing` keeps
+those refusals as the edges of what is compiled and compiles what is new on first use, under one handle:
+
+```python
+import torch
+from truestar.compiler.growing import compile_growing
+
+mlp = torch.nn.Sequential(torch.nn.Linear(16, 32), torch.nn.GELU(), torch.nn.Linear(32, 16)).eval()
+gp = compile_growing(mlp, (torch.randn(4, 16),), device="cpu")          # or axes= and dims= as compile_dynamic
+for b in (7, 30, 120, 1):
+    gp([torch.randn(b, 16)])
+print(gp.stats)            # segments 3 ([2, 8], [2, 32], [2, 128]), statics 2 (4, the example; 1)
+```
+
+* **A size outside every range** compiles one range segment through `compile_dynamic` with
+  `bitwise_static`. Without a declaration the dims that differ from the example become symbolic (axes
+  whose two sizes agree share one name) over `[2, next power of two]`; past a declared range the new
+  segment starts at the old edge and at least doubles it (`[2, 32]`, then `[33, 64]`, `[65, 128]`), so
+  n distinct sizes cost about log2(n) compiles.
+* **A shape no segment can take** compiles statically: a size 0 or 1 (torch.export specializes it), a
+  range the bitwise promise refuses (TS1423, TS1425, TS1429, TS1760), or a model torch.export cannot
+  trace at all. Each refusal is kept in `stats.refusals`, and an axis set refused once goes straight to
+  static compiles afterwards.
+* **A traced Python branch no example took** (TS1771 from the guarded stage) is traced on this input,
+  added to the shape's traced options, and the shape is compiled again; the new path is verified
+  against float64 on its first call like every compiled program. `learn_branches=False` keeps TS1771.
+* **Bounds.** `max_programs` (32) bounds segments plus static shapes (TS1420 past it), `max_branches`
+  (8) the traced paths of one shape (TS1771 past it).
+
+Every result has the bits of the static compile of its shape that took its branch: a segment by the
+promise above (deterministic launches, refusals where it cannot hold), a static entry by construction.
+`gp.prove(inputs)` checks it against fresh static compiles, TS1426 at the first differing bit.
+
+**Sizes read from tensors in a traced import.** Longformer with global attention could not be imported
+at all before: its forward builds `torch.arange(num_global.max())` and narrows by that tensor, so the
+recorded graph had a size torch.export could not bound. A one element integer tensor given as a size
+(`arange`, `zeros`, `ones`, `empty`, `full`, `eye`, `linspace`, `new_*`, `narrow`) is now a decision
+like `.item()`: the graph gets the number, and every run checks the value (TS1771 when it differs).
+
+Tests: `tests/test_growing_shapes.py` (undeclared batch sizes, a declared range grown three times, the
+bounds, a learned branch at two batch sizes, and a tiny Longformer at lengths 8, 12 and 16 with and
+without global attention through one handle; each case `prove`d bitwise and within 1e-4 of float64),
+`tests/test_trace_import.py::test_a_size_given_as_a_tensor_is_a_checked_decision`; tutorial
+[Any shape, any branch](tutorials/any_shape.md).
+
 ## Limits
 
 * Half precision measured on the RTX 5070 Ti only (float32 on the L4 and the 5070 Ti).

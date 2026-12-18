@@ -55,9 +55,9 @@ def _tails(cs):
 
 
 def _run(device, opt, amp, skip, monkeypatch, data, tail="0", out=None):
-    # TRUESTAR_CONV_TAIL=0: the bundles alone, as counted below; a momentum update of a native conv
+    # lower.CONV_TAIL off: the bundles alone, as counted below; a momentum update of a native conv
     # weight gradient otherwise runs in that gradient's last pass (runtime.ConvTailStep), not bundled
-    monkeypatch.setenv("TRUESTAR_CONV_TAIL", tail)
+    monkeypatch.setattr("truestar.compiler.lower.CONV_TAIL", tail != "0")
     if skip:
         monkeypatch.setenv("TRUESTAR_FUSE_SKIP", skip)
     else:

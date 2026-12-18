@@ -117,7 +117,7 @@ forward's casts go away and every value keeps its bits.
 * `truestar.ops.checkpoint(fn, ...)` recomputes `fn`'s intermediates in the backward pass instead of
   keeping them ([cookbook/memory_recompute.md](cookbook/memory_recompute.md)).
 * A language model head followed by cross entropy is fused into one op that never materializes the
-  `[rows, vocab]` logits (`TRUESTAR_LINEAR_CROSS_ENTROPY`, on by default).
+  `[rows, vocab]` logits (always; `ir.fused_ce.LINEAR = False` turns it off for timing).
 * `shard=1` and `shard=2` spread optimizer state and parameters over data parallel replicas.
 * The first call's float64 checks fit beside the program: large outputs are compared and lean tested
   a slice at a time, a kernel check whose whole reference does not fit streams it on the GPU, and a

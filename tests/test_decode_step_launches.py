@@ -4,7 +4,7 @@ not have):
 
 * compiler/gather_native.py index_copy_rows: up to INDEX_CHECK_ONE_ROWS rows check their indices
   and copy in one launch (ts_index_check_copy) instead of a check launch and a copy launch;
-  TRUESTAR_INDEX_COPY_FUSED=0 keeps two.
+  gather_native.INDEX_COPY_FUSED = False keeps two.
 * compiler/graphs.py _copy_verdicts: a recording copies up to VERDICT_COPY_MAX one byte index
   verdicts to the host one by one, with no kernel (a stack and an int32 cast were two launches).
 
@@ -61,7 +61,7 @@ def test_one_launch_checks_and_copies_a_decode_row(fused, want):
 
 def _one_launch_checks_and_copies_a_decode_row(fused, want):
     from truestar.compiler import gather_native as GN
-    os.environ["TRUESTAR_INDEX_COPY_FUSED"] = fused      # a fresh process of its own
+    GN.INDEX_COPY_FUSED = fused != "0"      # a fresh process of its own
     x = torch.randn(2, 4, 128, 64, device="cuda", dtype=torch.bfloat16)
     src = torch.randn(2, 4, 1, 64, device="cuda", dtype=torch.bfloat16)
     i = torch.tensor([77], device="cuda")

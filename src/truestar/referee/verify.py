@@ -19,7 +19,7 @@ device itself is off at that op), or both. Bits are compared exactly; there is n
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from typing import Any, Dict, List, Optional, Sequence
+from typing import Any, Callable, Dict, List, Optional, Sequence
 
 from .core import Trace, _leaf_hash, dispute, merkle_root, start_hash, tensor_hash, trace
 from .log import LogContents, LogError, decode_tensor, device_env, line_sha256, read_log
@@ -120,7 +120,8 @@ def _self_check(req: Dict[str, Any], prog, inputs, spec) -> Optional[str]:
 
 
 def verify_request(req: Dict[str, Any], programs: Dict[str, Dict[str, Any]], device: str = "cpu",
-                   base_dir: str = ".", cache: Optional[Dict[str, Any]] = None) -> VerifyResult:
+                   base_dir: str = ".", cache: Optional[Dict[str, Any]] = None,
+                   replay_tamper: Optional[Callable[[int, Any], Any]] = None) -> VerifyResult:
     """Verify one request line (see the module docstring).
 
     Args:
@@ -129,6 +130,8 @@ def verify_request(req: Dict[str, Any], programs: Dict[str, Dict[str, Any]], dev
         device: where the replay runs, "cpu" or "cuda[:i]".
         base_dir: the log's folder (tensor files are relative to it).
         cache: program id -> built program, shared across calls so each program compiles once.
+        replay_tamper: a planted fault of the verifying device, as ``core.trace``'s tamper (op index,
+            output) to output, or None; for drills that show a faulty verifier is named.
     """
     rid = str(req.get("id"))
     spec = programs.get(req.get("program"))
@@ -166,7 +169,10 @@ def verify_request(req: Dict[str, Any], programs: Dict[str, Dict[str, Any]], dev
     if env.get("mode") != here["mode"]:
         notes.append(f"logged in mode {env.get('mode')}, replayed in {here['mode']}")
     try:
-        mine = trace(prog, inputs, device)
+        if replay_tamper is None:
+            mine = trace(prog, inputs, device)
+        else:
+            mine = trace(prog, inputs, device, tamper=replay_tamper)
     except Exception as exc:  # a kernel the device cannot compile or run
         return VerifyResult(rid, "refused", device, detail=f"replay failed on {device}: {type(exc).__name__}: {exc}",
                             notes=notes)
@@ -184,7 +190,8 @@ def verify_request(req: Dict[str, Any], programs: Dict[str, Dict[str, Any]], dev
                         mine.seconds, v.referee_seconds, f"{detail}. {v.detail}", notes)
 
 
-def verify_log(path: str, device: str = "cpu", requests: Optional[Sequence[str]] = None) -> List[VerifyResult]:
+def verify_log(path: str, device: str = "cpu", requests: Optional[Sequence[str]] = None,
+               replay_tamper: Optional[Callable[[int, Any], Any]] = None) -> List[VerifyResult]:
     """Verify every request of a log (or the ones named), replaying on ``device``. Raises LogError
     when the file is not a readable request log; each request gets its own verdict otherwise.
 
@@ -192,6 +199,7 @@ def verify_log(path: str, device: str = "cpu", requests: Optional[Sequence[str]]
         path: the request log.
         device: "cpu" or "cuda[:i]".
         requests: request ids to verify, default all.
+        replay_tamper: as ``verify_request``.
     """
     log: LogContents = read_log(path)
     reqs = log.requests
@@ -206,5 +214,5 @@ def verify_log(path: str, device: str = "cpu", requests: Optional[Sequence[str]]
         _BUILT.clear()
     out = []
     for r in reqs:
-        out.append(verify_request(r, log.programs, device, log.base_dir, _BUILT))
+        out.append(verify_request(r, log.programs, device, log.base_dir, _BUILT, replay_tamper))
     return out

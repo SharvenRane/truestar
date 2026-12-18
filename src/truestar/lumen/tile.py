@@ -216,7 +216,8 @@ class Program:
 # ============================================================ lowering from the kernel IR
 
 
-_UNSUPPORTED_UNARY = {"log", "tanh", "erf", "cos", "sin", "expm1", "rnd_bfloat16", "rnd_float16"}
+_UNSUPPORTED_UNARY = {"log", "tanh", "erf", "cos", "sin", "expm1", "rnd_bfloat16", "rnd_float16",
+                      "rnd_float8_e4m3fn"}
 
 
 class _Lower:

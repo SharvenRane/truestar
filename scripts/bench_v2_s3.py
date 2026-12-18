@@ -37,11 +37,20 @@ ops is process wide, so the ts deterministic sides run in one (``--det 1``), the
 the pt and jx rows in the other (``--det 0``). The framework child that starts them never imports JAX,
 so each phase is alone on the GPU.
 
+Memory and processes, the same for every framework: each framework child (each JAX phase) runs its short
+rows in one process and every long row (S 8192 and 16384) in a process of its own, so a long row starts
+on a fresh allocator with nothing of an earlier row alive. JAX preallocates 75% of the card by default;
+its child takes XLA_PYTHON_CLIENT_MEM_FRACTION 0.95 (bench_v2_common.jax_memory_env, a caller's value
+wins), as a JAX user whose row needs more than the default pool would. Donation is not used: the timed
+step reads the same q, k, v, do every call, for every framework. The JAX sides' flags carry the settings
+and the process.
+
 Inputs come from one numpy seed per shape (the same values in every framework). Every side returns o,
 dq, dk, dv for a cotangent do; the check is float64 o and dq of the last 256 query rows of head 0 of
 batch 0, from the float32 inputs.
 
 CLI: --framework torch|jax|truestar --sets ts,pt,jx --out FILE [--rows substr] [--det 1|0 (jax)]
+     [--span all|short] [--row-key KEY]
 Gate pass (all three frameworks, one result): bench_run.py --result R -- bench_v2_s3.py --sets ts,pt,jx --out R
 """
 
@@ -194,6 +203,73 @@ def emit(out, labs, cls, side, **kw):
     return recs
 
 
+# ------------------------------------------------------------------------ rows and their processes
+LONG_S = 8192     # S 8192 and 16384: the rows whose working set nears the card; each runs in its own process
+
+
+def ptjx_labels(lab, sets):
+    return [(s_, p_ + lab) for s_, p_ in (("pt", "pt sdpa "), ("jx", "jx dpa ")) if s_ in sets]
+
+
+def row_plan(sets, rows=None):
+    """[(key, S)] of every row a child visits for ``sets``, in its order, after the ``--rows`` filter.
+    The key names one row for ``--row-key``: "ts <label>", "ptjx <label>" or the flex row's label."""
+    plan = []
+    if "ts" in sets:
+        for dt, B, S, H, D, c in ts_shapes():
+            lab = label(dt, B, S, H, D, c)
+            if not rows or rows in lab:
+                plan.append(("ts " + lab, S))
+    if "pt" in sets or "jx" in sets:
+        for dt, B, S, H, D, c in pt_shapes():
+            lab = label(dt, B, S, H, D, c)
+            if not rows or any(rows in r_ for _, r_ in ptjx_labels(lab, sets)):
+                plan.append(("ptjx " + lab, S))
+    if "pt" in sets:
+        for dt, B, S, H, D in FLEX_SHAPES:
+            for kind in ("swa", "doc"):
+                lab = flex_label(kind, dt, B, S, H, D)
+                if not rows or rows in lab:
+                    plan.append((lab, S))
+    return plan
+
+
+def wanted(a, key, S):
+    """Whether this process takes the row (its --span / --row-key; the --rows filter is applied apart)."""
+    return C.row_wanted(getattr(a, "span", None), getattr(a, "row_key", None), key, S >= LONG_S)
+
+
+def process_note(a):
+    return C.LONG_ROW_NOTE if getattr(a, "row_key", None) else (
+        C.SHORT_ROWS_NOTE if getattr(a, "span", None) == "short" else "one process for every row")
+
+
+def framework_commands(python, script, framework, sets, out, rows=None, det=None):
+    """Every process of one framework child: for JAX its phases (jax_phase_commands, or the one ``det``
+    asked), each split into a short rows process and one process per long row; for torch and Truestar the
+    same split of one child. The same isolation for every framework."""
+    if framework == "jax":
+        bases = jax_phase_commands(python, script, sets, out, rows)
+        if det is not None:
+            bases = [b for b in bases if b[b.index("--det") + 1] == str(det)]
+    else:
+        bases = [[python, script, "--framework", framework, "--sets", ",".join(sets), "--out", out]
+                 + (["--rows", rows] if rows else [])]
+    cmds = []
+    for b in bases:
+        plan = row_plan(b[b.index("--sets") + 1].split(","), rows)
+        cmds += C.row_process_commands(b, [k for k, S in plan if S >= LONG_S],
+                                       short=any(S < LONG_S for _, S in plan))
+    return cmds
+
+
+def run_framework_processes(a, run=subprocess.call):
+    """Runs one framework child's processes (framework_commands) with this interpreter, one after the
+    other; a refused one refuses the run. This process imports neither torch nor JAX."""
+    return C.run_row_processes(framework_commands(sys.executable, os.path.abspath(__file__), a.framework, a.sets,
+                                                  a.out, a.rows, getattr(a, "det", None)), run=run)
+
+
 def jax_phase_commands(python, script, sets, out, rows=None):
     """The JAX child's two processes: the ts deterministic sides (``--det 1``, when ts is asked), then
     the ts information side and the pt and jx rows (``--det 0``)."""
@@ -208,17 +284,9 @@ def jax_phase_commands(python, script, sets, out, rows=None):
 
 
 def run_jax_phases(a, run=subprocess.call):
-    """Runs the JAX phases one after the other with this interpreter; a refused phase refuses the run
-    (benchspec.check_child). This process never imports JAX, so each phase is alone on the GPU."""
-    bs = C.benchspec
-    if os.environ.get(bs.GATE_ENV) == "1":
-        bs.register_gate_process()
-    rc = 0
-    for cmd in jax_phase_commands(sys.executable, os.path.abspath(__file__), a.sets, a.out, a.rows):
-        r = run(cmd)
-        bs.check_child(r, "bench_v2_s3.py --framework jax --det " + cmd[cmd.index("--det") + 1])
-        rc = rc or r
-    return rc
+    """The JAX child's processes (framework_commands): each phase alone on the GPU, split by rows."""
+    a.framework = "jax"
+    return run_framework_processes(a, run=run)
 
 
 # ------------------------------------------------------------------------------------------- JAX
@@ -229,6 +297,8 @@ def jax_main(a, out):
     jdt = {"bfloat16": jnp.bfloat16, "float16": jnp.float16, "float32": jnp.float32}
     det = a.det == 1
     flags = os.environ.get("XLA_FLAGS", "")
+    memfl = {**C.jax_memory_flags(), "process": process_note(a)}
+    C.jax_on_gpu(jax)      # a CPU fallback writes no JAX row
     try:
         cc = str(getattr(jax.devices()[0], "compute_capability", "") or "")
     except Exception:  # noqa: BLE001 (recorded as unknown)
@@ -311,7 +381,7 @@ def jax_main(a, out):
     if "ts" in a.sets:
         for dt, B, S, H, D, c in ts_shapes():
             lab = label(dt, B, S, H, D, c)
-            if a.rows and a.rows not in lab:
+            if (a.rows and a.rows not in lab) or not wanted(a, "ts " + lab, S):
                 continue
             jax.config.update("jax_default_matmul_precision", "highest" if dt == "float32" else None)
             npx = inputs_np(B, S, H, D, seed_of(S, D))
@@ -319,7 +389,7 @@ def jax_main(a, out):
             xs = dev(npx, dt)
             del npx
             cross = {}
-            ef = {"XLA_FLAGS": flags, "layout": "BTNH",
+            ef = {"XLA_FLAGS": flags, "layout": "BTNH", **memfl,
                   "jax_default_matmul_precision": "highest" if dt == "float32" else "default"}
             for impl in (("cudnn", "xla") if det else ("cudnn",)):
                 side = f"jit_{impl}" + ("" if det else "_nondet")
@@ -337,15 +407,15 @@ def jax_main(a, out):
     if not det and ("pt" in a.sets or "jx" in a.sets):
         for dt, B, S, H, D, c in pt_shapes():
             lab = label(dt, B, S, H, D, c)
-            labs = [(s_, p_ + lab) for s_, p_ in (("pt", "pt sdpa "), ("jx", "jx dpa ")) if s_ in a.sets]
-            if a.rows and not any(a.rows in r_ for _, r_ in labs):
+            labs = ptjx_labels(lab, a.sets)
+            if (a.rows and not any(a.rows in r_ for _, r_ in labs)) or not wanted(a, "ptjx " + lab, S):
                 continue
             jax.config.update("jax_default_matmul_precision", None)
             npx = inputs_np(B, S, H, D, seed_of(S, D))
             refs = ref_check(*npx, "causal")
             xs = dev(npx, dt)
             del npx
-            ef = {"XLA_FLAGS": flags, "layout": "BTNH"}
+            ef = {"XLA_FLAGS": flags, "layout": "BTNH", **memfl}
             cross = {}
             for impl in ("cudnn", "xla"):
                 run_side(labs, "default", f"jit_{impl}", make(impl, c, D ** -0.5), xs, refs,
@@ -366,7 +436,7 @@ def jax_main(a, out):
         for dt, B, S, H, D in FLEX_SHAPES:
             for kind in ("swa", "doc"):
                 lab = flex_label(kind, dt, B, S, H, D)
-                if a.rows and a.rows not in lab:
+                if (a.rows and a.rows not in lab) or not wanted(a, lab, S):
                     continue
                 jax.config.update("jax_default_matmul_precision", None)
                 npx = inputs_np(B, S, H, D, seed_of(S, D) + 1)
@@ -379,12 +449,12 @@ def jax_main(a, out):
                     for impl in ("cudnn", "xla"):
                         run_side([("pt", lab)], "default", f"jit_{impl}_window",
                                  make(impl, True, D ** -0.5, window=(WINDOW - 1, 0)), xs, refs,
-                                 {"XLA_FLAGS": flags, "implementation": impl,
+                                 {"XLA_FLAGS": flags, **memfl, "implementation": impl,
                                   "local_window_size": [WINDOW - 1, 0], "is_causal": True}, cross=cross)
                         jax.clear_caches()
                 for impl in ("cudnn", "xla"):
                     run_side([("pt", lab)], "default", f"jit_{impl}_mask", make(impl, True, D ** -0.5, mask=mk),
-                             xs, refs, {"XLA_FLAGS": flags, "implementation": impl, "mask": "bool [1,1,S,S]"},
+                             xs, refs, {"XLA_FLAGS": flags, **memfl, "implementation": impl, "mask": "bool [1,1,S,S]"},
                              cross=cross)
                     jax.clear_caches()
                 del xs, mk
@@ -566,7 +636,7 @@ def torch_main(a, out):
                          "mode), sdpa_det is torch.use_deterministic_algorithms(True)"} if fw == "torch" else {}
         for dt, B, S, H, D, c in ts_shapes():
             lab = label(dt, B, S, H, D, c)
-            if a.rows and a.rows not in lab:
+            if (a.rows and a.rows not in lab) or not wanted(a, "ts " + lab, S):
                 continue
             OB._fresh_compile()
             npx = inputs_np(B, S, H, D, seed_of(S, D))
@@ -580,8 +650,8 @@ def torch_main(a, out):
         names = PT_TORCH if fw == "torch" else TRUESTAR
         for dt, B, S, H, D, c in pt_shapes():
             lab = label(dt, B, S, H, D, c)
-            labs = [(s_, p_ + lab) for s_, p_ in (("pt", "pt sdpa "), ("jx", "jx dpa ")) if s_ in a.sets]
-            if a.rows and not any(a.rows in r_ for _, r_ in labs):
+            labs = ptjx_labels(lab, a.sets)
+            if (a.rows and not any(a.rows in r_ for _, r_ in labs)) or not wanted(a, "ptjx " + lab, S):
                 continue
             OB._fresh_compile()
             npx = inputs_np(B, S, H, D, seed_of(S, D))
@@ -595,7 +665,7 @@ def torch_main(a, out):
         for dt, B, S, H, D in FLEX_SHAPES:
             for kind in ("swa", "doc"):
                 lab = flex_label(kind, dt, B, S, H, D)
-                if a.rows and a.rows not in lab:
+                if (a.rows and a.rows not in lab) or not wanted(a, lab, S):
                     continue
                 OB._fresh_compile()
                 npx = inputs_np(B, S, H, D, seed_of(S, D) + 1)
@@ -621,10 +691,18 @@ def main():
     ap.add_argument("--det", type=int, default=None, choices=(0, 1),
                     help="jax: 1 = XLA_FLAGS deterministic ops (the ts sides), 0 = JAX default (info side, pt, "
                          "jx); unset: both, each in its own process")
+    ap.add_argument("--span", default=None, choices=C.SPANS,
+                    help="short = only the rows below S %d in this process, all = every row in this process; "
+                         "unset (and no --row-key): the short rows process, then one process per long row" % LONG_S)
+    ap.add_argument("--row-key", default=None, help="run only this row (a row_plan key) in this process")
     a = ap.parse_args()
     a.sets = a.sets.split(",")
+    if a.span is None and a.row_key is None:
+        sys.exit(run_framework_processes(a))
     if a.framework == "jax" and a.det is None:
-        sys.exit(run_jax_phases(a))
+        ap.error("a JAX row process needs --det")
+    if a.framework == "jax":
+        C.jax_memory_env()          # the pool, before jax is imported
     if a.framework == "jax" and a.det == 1:
         f = os.environ.get("XLA_FLAGS", "")
         if "xla_gpu_deterministic_ops" not in f:

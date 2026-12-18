@@ -972,7 +972,8 @@ def assemble(ptx_text: str, arch: str) -> Tuple[bytes, Dict]:
     return image, info
 
 
-def _assemble(ptx_text: str, arch: str, pa) -> Tuple[bytes, Dict]:
+def _ptxas_run(ptx_text: str, arch: str, pa) -> Tuple[bytes, str]:
+    """(cubin image, ptxas -v log) of the pinned ptxas with ASSEMBLE_FLAGS; TS1605 when it fails."""
     with tempfile.TemporaryDirectory(prefix="lumen_") as d:
         src, dst = os.path.join(d, "k.ptx"), os.path.join(d, "k.cubin")
         with open(src, "w") as f:
@@ -983,13 +984,22 @@ def _assemble(ptx_text: str, arch: str, pa) -> Tuple[bytes, Dict]:
             raise LumenError("TS1605", f"ptxas failed: {r.stderr.strip()[-2000:]}")
         with open(dst, "rb") as f:
             image = f.read()
-    log = r.stderr + r.stdout
+    return image, r.stderr + r.stdout
+
+
+def _assemble(ptx_text: str, arch: str, pa) -> Tuple[bytes, Dict]:
+    image, log = _ptxas_run(ptx_text, arch, pa)
     regs = re.search(r"Used (\d+) registers", log)
     spill = re.search(r"(\d+) bytes spill stores, (\d+) bytes spill loads", log)
     info = {"ptxas": pa[1], "flags": " ".join(ASSEMBLE_FLAGS), "regs": int(regs.group(1)) if regs else None,
             "spill_stores": int(spill.group(1)) if spill else 0}
     if info["spill_stores"]:
         raise LumenError("TS1605", f"ptxas spilled {info['spill_stores']} bytes of registers")
+    from . import fuseaudit                 # 05-35: the machine code keeps the PTX's fused ops only
+    rec = fuseaudit.check(ptx_text, image, f"{arch} kernel",
+                          reassemble=lambda text: _ptxas_run(text, arch, pa)[0])
+    info["fma_audit"] = rec["status"] if rec["status"] != "checked" else ",".join(
+        f"{k}:{v}" for k, v in rec["verdict"].items())
     return image, info
 
 

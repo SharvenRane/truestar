@@ -30,10 +30,10 @@ ROWS = {
                [("truestar", "ts_graphs_off"), ("truestar", "ts_auto_graph"), ("torch", "eager"),
                 ("torch", "compile_reduce_overhead"), ("jax", "jit_aot")]),
     "optloop": ("pt", "pt optloop100 adamw cuda_graph mlp256 B64",
-                [("truestar", "ts_graph_step_x100"), ("torch", "cuda_graph_100"), ("torch", "eager_loop_100"),
+                [("truestar", "ts_graph_step_x100"), ("truestar", "ts_graph_repeat100"), ("torch", "cuda_graph_100"), ("torch", "eager_loop_100"),
                  ("torch", "compile_reduce_overhead"), ("jax", "jit_fori_loop")]),
     "fori": ("jx", "jx fori100 sgd mlp256 B64",
-             [("truestar", "ts_graph_step_x100"), ("torch", "cuda_graph_100"), ("torch", "eager_loop_100"),
+             [("truestar", "ts_graph_step_x100"), ("truestar", "ts_graph_repeat100"), ("torch", "cuda_graph_100"), ("torch", "eager_loop_100"),
               ("torch", "compile_reduce_overhead"), ("jax", "jit_fori_loop")]),
 }
 
@@ -102,3 +102,17 @@ def test_default_sets_and_the_source_reuses_the_v1_builders():
     assert "H.graphed_variants(" in src and "H.decode_program(" in src and "LP.small_mlp" in src
     assert 'side_us(out, set_, row, "compile_reduce_overhead"' in src
     assert "except BaseException" not in src
+
+
+def test_the_loop_rows_carry_the_repeat_side():
+    """Both loop rows time CompiledTrainStep(repeat=100) (100 steps in one captured graph, as the torch
+    cuda_graph_100 and the JAX fori_loop sides run them), beside the 100 calls side."""
+    assert S6.TS_REPEAT_SIDE == f"ts_graph_repeat{S6.STEPS}"
+    with open(S6.__file__, encoding="utf-8") as f:
+        src = f.read()
+    assert "repeat=STEPS" in src and "side_us(out, set_, row, TS_REPEAT_SIDE, build_rep" in src
+
+
+@pytest.mark.parametrize("key", ["optloop", "fori"])
+def test_a_loop_row_with_only_the_repeat_side_is_quotable(key):
+    assert B.validate(_doc(_lines(key, drop=[("truestar", "ts_graph_step_x100")]))) == []

@@ -1331,17 +1331,15 @@ def test_a_portable_mixed_precision_conv_train_step_keeps_the_kernel_rules(monke
 def test_rows_last_follows_the_triton_version(version, on, monkeypatch):
     """Fails before (no rows_last): the conv gradient kernels turn their tie broken loads and stores
     around from Triton 3.9 (its layout tie rule runs a tile's last axis fastest, 3.6 its first);
-    TRUESTAR_CONV_ROWS_LAST forces either way, and ROWS_LAST pins it."""
+    ROWS_LAST pins either way."""
     import types
-    monkeypatch.delenv("TRUESTAR_CONV_ROWS_LAST", raising=False)
     monkeypatch.setattr(CB, "ROWS_LAST", None)
     monkeypatch.setattr(CB, "triton", types.SimpleNamespace(__version__=version))
     assert CB.rows_last() is on
-    monkeypatch.setenv("TRUESTAR_CONV_ROWS_LAST", "0")
+    monkeypatch.setattr(CB, "ROWS_LAST", False)
     assert CB.rows_last() is False
-    monkeypatch.setenv("TRUESTAR_CONV_ROWS_LAST", "1")
+    monkeypatch.setattr(CB, "ROWS_LAST", True)
     assert CB.rows_last() is True
-    monkeypatch.delenv("TRUESTAR_CONV_ROWS_LAST")
     monkeypatch.setattr(CB, "ROWS_LAST", not on)
     assert CB.rows_last() is (not on)
 
@@ -1376,7 +1374,6 @@ def test_rows_last_kernels_keep_the_bits(case, mode, monkeypatch):
     w = torch.randn(O, C, k, k, device="cuda", generator=gen).to(dtype)
     OH = (H + 2 * p - k) // s + 1
     g = torch.randn(N, O, OH, OH, device="cuda", generator=gen).to(dtype)
-    monkeypatch.delenv("TRUESTAR_CONV_ROWS_LAST", raising=False)
     cl_kernel = C >= CB.WGRAD_CL_MIN_C
     outs = {}
     for rl in (False, True):

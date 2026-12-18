@@ -111,7 +111,7 @@ stored too, the top of the elementwise chain above the nearest reduction that st
 that reduction's epilogue (`linear`, `gelu`, `linear` becomes `[linear + gelu]` and `[linear]`). A convolution
 takes its bias, a folded inference batch norm, the activation and a residual add as its epilogue: one kernel,
 one store. Layout ops are read inside the kernel that uses them (view fusion) on CUDA by default:
-`TRUESTAR_VIEW_FUSION=0` turns that off, and sentinels turn it off, since a check sits on the store it removes.
+`compiler.lower.VIEW_FUSION = "0"` (a test hook) turns that off, and sentinels turn it off, since a check sits on the store it removes.
 
 ### Kernels with several outputs
 
@@ -167,20 +167,20 @@ computes it once, stores it and uses it. It is stored in the dtype the kernel co
 number used is the number stored: on every optimizer of the tests (SGD with momentum, Nesterov
 with weight decay, Adam, AdamW, float32 and mixed precision in bfloat16 and float16) the fused
 step gives the same bits as one kernel per value, for every carried value and the loss
-(`tests/test_multi_output.py`). `TRUESTAR_MULTI_OUTPUT=0` turns the grouping off.
+(`tests/test_multi_output.py`). `compiler.lower.MULTI_OUTPUT = "0"` (a test hook) turns the grouping off.
 
-**On the CPU.** With the CPU loop nests on (`TRUESTAR_CPU_TILE`, the default) and no compiled in
+**On the CPU.** With the CPU loop nests on (`kernel.cpu_backend.TILE`, the default) and no compiled in
 checks the groups are formed for CPU programs too, and a group whose outputs are elementwise over
 one set of axes is one numba loop nest (`cpu_backend._Gen.emit_fused`): each element loads p, g, m
 and v once, computes the new moments, uses them for the new param and stores all three. Before it
 each output had its own loop nest and the param's nest computed both moments again, three passes
 over every parameter (no gain, measured in round 1 of the S7 work). A float32 member is held as
 `np.float32(expr)`, the number its store writes and its reader would load, and every value of an
-element is computed before any is stored. Same bits as `TRUESTAR_MULTI_OUTPUT=0` on AdamW steps
+element is computed before any is stored. Same bits as `MULTI_OUTPUT = "0"` on AdamW steps
 with weight decay at update 1 and later, zeros, huge, subnormal, infinite and NaN values
 (`tests/test_cpu_fused_update.py`); a numba kernel with several outputs carries
 `cpu_backend.MULTI_VERSION` in its cache key. `=all` also forms the groups with
-`TRUESTAR_CPU_TILE=0`, where each output keeps its own loop nest.
+`cpu_backend.TILE = False`, where each output keeps its own loop nest.
 
 **Verification, output by output.** The kernel layer checks every output against the float64
 reference with its own bound (`verify.output_tolerances`): the tolerance and the element floor of
@@ -204,7 +204,7 @@ The plan stays exact (`cp.memory_plan` against the allocator, kept and donated).
 `CompiledTrainStep(graph=True)` record like any other, and the replay is compared bit for bit with
 the plain call as before. A Triton kernel with several outputs carries `MULTI_OUTPUT_VERSION` in
 its cache key (its generated program changed: stores last), every output is part of the key, and
-the program record key (Compile cache, below) includes the `TRUESTAR_MULTI_OUTPUT` setting.
+the program record key (Compile cache, below) includes the `MULTI_OUTPUT` flag.
 
 Kernels of one training step (the test MLP, 6 parameter tensors, cross entropy; counted on an
 RTX 5070 Ti, 2026-11-28). Speed is not measured yet: the GPU was busy, the commands are queued.
@@ -265,9 +265,9 @@ A profile of the mixed precision Llama training step (docs/TRAINING.md) showed t
 extra ones a matrix product. Four rules of the compiler made them, and each has a counterpart now.
 It is on for CUDA programs, except the three pieces that compute a row reduction inside a kernel
 that also does other work (bits, below): those need `TRUESTAR_ROW_FUSION=1`.
-`TRUESTAR_VIEW_FUSION=0` turns off parts 1 and 2, `TRUESTAR_ROW_OUTPUTS=0` part 3; `=all` applies
+The `compiler.lower` test hooks `VIEW_FUSION = "0"` turn off parts 1 and 2, `ROW_OUTPUTS = "0"` part 3; `"all"` applies
 them on the CPU backend too (tests without a GPU; part 3 then also needs
-`TRUESTAR_MULTI_OUTPUT=all`).
+`MULTI_OUTPUT = "all"`).
 
 **1. A layout op needed a tensor.** `slice`, `reshape`, `permute` and `expand` are layout steps:
 views of a tensor that exists. Applied to a value kernels would compute inline, the view forced a
@@ -354,7 +354,7 @@ same bool; the norm adds the same per gradient sums in that fixed order (groups 
 shortest first, parameter order inside a group) instead of the parameter order.
 
 The owner's first choice for the monitoring was extra outputs of the optimizer update kernel.
-It is built (`TRUESTAR_ROW_OUTPUTS=update` with `TRUESTAR_ROW_FUSION=1`) and measured, and it is slower: the update must then
+It is built (`compiler.lower.ROW_OUTPUTS = "update"` with `TRUESTAR_ROW_FUSION=1`) and measured, and it is slower: the update must then
 run as a row program, 4096 elements per program instead of 512. AdamW over 1408 x 512 on an RTX
 5070 Ti: 12.7 us as one row program with the two row outputs against 6.7 us for the pointwise
 update plus 1.7 us for the row pair; over 512 x 1408 (rows padded to 2048 lanes) 19.1 us against
@@ -389,7 +389,7 @@ bfloat16, AdamW), counted from the plan:
 |---|---|---|
 | before (e9e9eae) | 232 | 135 |
 | monitoring grouped by row count (`monitor`), fusion off | 202 | 135 |
-| view fusion and inline rounding (`TRUESTAR_ROW_OUTPUTS=0`) | 179 | 115 |
+| view fusion and inline rounding (`ROW_OUTPUTS = "0"`) | 179 | 115 |
 | and row pairs, elementwise pairs: the default | 158 | 115 |
 | and `TRUESTAR_ROW_FUSION=1` (row outputs, row values inside, rounding into reductions) | 146 | 115 |
 
@@ -1357,8 +1357,8 @@ directory, tuned configs measured again. `truestar cache info` prints the direct
 kind and the cap as JSON (at 90% of the cap or more, `near_cap` is true and one line on stderr names
 `truestar cache trim`); `truestar cache clear` empties it; `truestar cache trim` applies the cap.
 When a process generates its first kernel that is not on disk, one line on stderr says that new kernels
-are being compiled and where later runs find them (on when stderr is a terminal; `TRUESTAR_PROGRESS=1`
-prints it into logs too, `0` never); stdout is never written.
+are being compiled and where later runs find them (on when stderr is a terminal; `TRUESTAR_LOG=info`
+prints it into logs too, `off` never); stdout is never written.
 
 **Measured** (`scripts/bench_compile_cache.py`, RTX 5070 Ti shared with other jobs, torch 2.11.0,
 Triton 3.7.1, float32, one run each: small versions of the fair benchmark's models: MLP
@@ -1426,6 +1426,57 @@ it), loading the `.tstar` (it checks the weights' sha256: 0.1 to 0.2 s for 100 M
 lowering and fusion, the canary (a few ms of device work) and the first launch of each binary.
 `scripts/bench_warm_start.py` measures it against torch.compile and JAX (results below).
 
+## Program images (2026-12-16)
+
+A new process that reuses a check receipt still rebuilt the plan: lowering, fusion, every kernel's
+launcher, the Lumen modules, before its first launch (0.2 to 0.65 s on the fair benchmark's warm
+rows, L40S). A program image (`compiler/image.py`) is the launch list of one verified call in one
+mapped file, so a later process launches it without building anything.
+
+**Writing.** After a call whose check was stored or whose receipt was reused, the plan runs once more
+with a recorder: every launch, its binary (Triton cubin or Lumen image), entry, grid, block, shared
+memory and parameter bytes. A pointer parameter is named by the buffer it points into: an input, a
+buffer that held a value before the call (its bytes are stored: weights, folded constants, tables)
+or scratch the call allocated (taken from the allocator's history). The recording checks itself:
+two replays on copies of the inputs, with the scratch filled with 0xFF and then 0x5A, must return
+the plan's bits and leave the stored bytes unchanged. An index check whose verdict a kernel of the
+call writes (the KV cache write of a decode step) is kept: the replay reads each verdict byte after
+its launches and raises the plan's bounds error. A launch the recorder cannot describe (a torch or
+cuDNN kernel inside a step, a launcher with scratch memory, a cooperative or clustered
+launch), a host read, a step that decides on the host (random keys, control flow) or a replay with
+other bits writes no image; `cp.compile_cache["image"]` says why. One file per record key, under
+`images/<program key>/` in the cache directory; the program key covers the environment, the program
+digest, the options and the verify mode. The header is sealed with the receipt key.
+
+**Reading.** `compile_program` that finds the program key's directory defers the plan build. The first
+call uses the image only under the receipt rule (Verification, "Check receipts"): the record's
+receipt must stand (seal, program, GPU, driver, stack), the binaries its kernel steps launch must be
+exactly the receipt's (sha256 of the bytes it loads; a launch outside a kernel step, such as a native
+index_copy, is kept by its digest, as the plan replay of a receipt runs it too), its kernels the
+record's, and its replay must give the
+recorded bits (the canary's, for a signature keyed record; the call's own digest for an inputs keyed
+one, whose updated inputs are restored on a miss). The result then says `"reused"` (TS1356) with
+`"image": "used"`. Anything else builds the plan and takes the ordinary path, unchanged.
+`TRUESTAR_RECHECK=1` never uses an image. The image answers the first call only: the second call
+builds the plan and runs as calls always did (the automatic CUDA graph from the next one), as do a
+first call with `donate=` or a hook, and reading `cp.plan` or `cp.report`.
+`TRUESTAR_IMAGES=0` turns images off.
+The recording is off the first call's clock: the call queues copies of its inputs
+(`"image": "at exit"`) and the image is written as the process ends (an exit hook). A queued program
+stays alive until then, so at most 4 wait and a fifth records the oldest at once;
+`TRUESTAR_IMAGE_RECORD=now` records right after the call instead.
+
+The same change made the warm path's hashing cheaper with the same digests: tensors are encoded as
+views of their bytes and large ones hashed on threads, `serialize.load` reads the file into one
+buffer its tensors view (no copy per tensor) with the file checksum on a thread, and the canary
+inputs and fingerprints of small tensors are made on the host (`tests/test_warm_hashing.py`).
+A file `serialize.load` checked in full (file checksum and program hash) leaves a stat memo under
+`artifacts/` in the cache root (device, inode, size, modification and change time; only for a file
+unchanged for 2 s), and a later load of the unchanged file skips both hashes
+(`TRUESTAR_ARTIFACT_MEMO=0` always hashes). The source digest memo keys the change time too and is
+written only for a tree unchanged for 2 s. The record flags read Lumen's small M split switch
+without importing Lumen.
+
 ## Cold compile (2026-11-25)
 
 `scripts/bench_compile_cold.py` measures the first result of a fresh process with an empty cache
@@ -1456,7 +1507,7 @@ What changed:
   tensors. The call then runs as before, except that a kernel first waits for its own compiles and
   finds them in Triton's cache; a binary shared by several kernels is compiled once. Results cannot
   change: nothing is launched, timed or written by the dry run, and a binary is the same whoever
-  compiles it. `TRUESTAR_PREFETCH=0` turns it off.
+  compiles it. `kernel.compiler.PREFETCH = False` turns it off (a measurement hook).
 * **One search per convolution shape** (`CompiledKernel.tune_shape_key`): the layers of a network
   repeat a convolution with another epilogue (batch norm and ReLU, or a residual add as well); the
   search is keyed on the operand expressions, their dtypes and the sizes, so the other layers read

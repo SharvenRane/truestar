@@ -102,6 +102,47 @@ def test_same_batches_for_every_worker_count_and_mode():
     assert Loader(ArraySource(x, y), 8, transform=aug)._job.batched
 
 
+@pytest.mark.parametrize("pad,dtype,n", [(4, np.uint8, 257), (2, np.float32, 33), (1, np.int16, 1), (0, np.uint8, 9)])
+def test_batch_crop_flip_equals_the_per_sample_call(pad, dtype, n):
+    g = np.random.default_rng(pad)
+    imgs = (g.integers(0, 250, (n, 3, 7, 5)) + 1).astype(dtype)
+    keys = g.integers(-2 ** 62, 2 ** 62, n, dtype=np.int64)
+    aug = RandomCropFlip(pad)
+    got = aug.batch(imgs, keys)
+    want = np.stack([aug(imgs[j], int(keys[j])) for j in range(n)])
+    assert got.dtype == imgs.dtype and got.flags.c_contiguous and got.tobytes() == want.tobytes()
+    lab = np.arange(n)
+    got2 = aug.batch((imgs, lab), keys)
+    assert got2[0].tobytes() == want.tobytes() and got2[1] is lab
+
+
+@pytest.mark.parametrize("dtype", [np.uint8, np.int8, np.int16])
+def test_scale_to_float32_batch_equals_the_per_sample_call_and_the_float_dataset(dtype):
+    from truestar.data import ScaleToFloat32
+    info = np.iinfo(dtype)
+    g = np.random.default_rng(3)
+    x = g.integers(info.min, info.max + 1, (70, 3, 4, 4)).astype(dtype)
+    x[0].reshape(-1)[:2] = (info.min, info.max)
+    y = np.arange(70, dtype=np.int64)
+    t = ScaleToFloat32()
+    got = t.batch((x, y), np.zeros(70, np.int64))
+    want = np.stack([t((x[j], y[j]), 0)[0] for j in range(70)])
+    assert got[0].dtype == np.float32 and got[0].tobytes() == want.tobytes() and got[1] is y
+    assert want.tobytes() == np.multiply(x, np.float32(1 / 255), dtype=np.float32).tobytes()
+    # through the loader: the batched path (ArraySource + batch transform), any worker setting, the same
+    # batches as a map style dataset that scales each sample
+    class PerSample:
+        def __len__(self):
+            return len(x)
+
+        def __getitem__(self, i):
+            return np.multiply(x[i], np.float32(1 / 255), dtype=np.float32), int(y[i])
+    ref = _digest(list(Loader(PerSample(), 16, seed=4)))
+    for kw in ({}, {"workers": 2, "mode": "process"}):
+        with Loader(ArraySource(x, y), 16, seed=4, transform=ScaleToFloat32(), **kw) as ld:
+            assert ld._job.batched and _digest(list(ld)) == ref, kw
+
+
 def test_augmentation_depends_on_the_sample_not_the_position():
     x, y = _images(40)
     one = {int(l): im for im, l in zip(*[t.numpy() for t in next(iter(Loader(ArraySource(x, np.arange(40)), 40, seed=1,

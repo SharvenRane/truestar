@@ -216,10 +216,50 @@ def _type_from_json(j: Dict[str, Any], what: str) -> TensorType:
 # ----------------------------------------------------------------------------- encoder
 
 
+_PARALLEL_BYTES = 1 << 22
+
+
+def _sha256_all(views: List[Any]) -> List[str]:
+    """sha256 hex digest of each buffer; several large ones hashed on threads at once (hashlib releases
+    the interpreter lock while it hashes a large buffer)."""
+    if len(views) < 2 or sum(len(v) for v in views) < _PARALLEL_BYTES:
+        return [hashlib.sha256(v).hexdigest() for v in views]
+    jobs = [_Hash(v) for v in views[1:]]
+    first = hashlib.sha256(views[0]).hexdigest()
+    return [first] + [j.result().hex() for j in jobs]
+
+
+class _Hash:
+    """sha256 of one buffer on a thread of its own, started at once (no pool: nothing outlives the
+    call, so a process that forks later has no idle threads to lose)."""
+
+    def __init__(self, view):
+        import threading
+        self.view, self.out = view, None
+        self.t = threading.Thread(target=self._run, daemon=True)
+        self.t.start()
+
+    def _run(self):
+        self.out = hashlib.sha256(self.view).digest()
+
+    def result(self) -> bytes:
+        self.t.join()
+        return self.out
+
+
 class _Encoder:
     def __init__(self):
-        self.chunks: List[bytes] = []
+        self.chunks: List[Any] = []     # bytes or memoryviews of the tensors' own bytes (no copy)
         self.size = 0
+        self._pending: List[Tuple[Dict[str, Any], Any]] = []   # tensor refs whose sha256 finish() fills in
+
+    def finish(self) -> None:
+        """Fill in the sha256 of every tensor encoded so far (before the header is made canonical)."""
+        if self._pending:
+            refs, views = zip(*self._pending)
+            for r, d in zip(refs, _sha256_all(list(views))):
+                r["sha256"] = d
+            self._pending = []
 
     def tensor(self, t: torch.Tensor, what: str) -> Dict[str, Any]:
         if not isinstance(t, torch.Tensor):
@@ -230,13 +270,15 @@ class _Encoder:
             raise SerializeError("writing artifacts on a big endian host is not supported")
         dtype = _dtype_name(t.dtype, what)
         t = t.detach().cpu().contiguous()
-        raw = t.reshape(-1).view(torch.uint8).numpy().tobytes() if t.numel() else b""
+        # a view of the bytes, not a copy (the numpy array keeps the tensor alive); hashed in finish()
+        raw = memoryview(t.reshape(-1).view(torch.uint8).numpy()) if t.numel() else b""
         pad = (-self.size) % ALIGN
         if pad:
             self.chunks.append(b"\0" * pad)
             self.size += pad
         ref = {"dtype": dtype, "shape": [int(s) for s in t.shape], "offset": self.size,
-               "nbytes": len(raw), "sha256": hashlib.sha256(raw).hexdigest()}
+               "nbytes": len(raw), "sha256": ""}
+        self._pending.append((ref, raw))
         self.chunks.append(raw)
         self.size += len(raw)
         return ref
@@ -364,8 +406,9 @@ def _short(v: Any) -> str:
 
 
 class _Decoder:
-    def __init__(self, data: memoryview):
+    def __init__(self, data: memoryview, buf: Optional[bytearray] = None, base: int = 0):
         self.data = data
+        self.buf, self.base = buf, base     # a writable buffer the tensors may view (data = buf[base:...])
         self.renamed = False   # a node was read under a newer op name (_OP_RENAMED)
 
     def tensor(self, j: Dict[str, Any], what: str) -> torch.Tensor:
@@ -381,6 +424,9 @@ class _Decoder:
                                 f"inside a data section of {len(self.data)} bytes")
         if numel == 0:
             return torch.empty(shape, dtype=dtype)
+        if self.buf is not None and (self.base + off) % itemsize == 0:
+            # a view of the loaded file's own writable buffer: no copy per tensor
+            return torch.frombuffer(self.buf, dtype=dtype, count=numel, offset=self.base + off).reshape(shape)
         raw = bytearray(self.data[off:off + n])
         return torch.frombuffer(raw, dtype=torch.uint8).view(dtype).reshape(shape)
 
@@ -498,6 +544,7 @@ def _ops_in_attr(a: Any, acc: set) -> None:
 def _encode(program: Program) -> Tuple[Dict[str, Any], bytes, str]:
     enc = _Encoder()
     pj = enc.program(program, [])
+    enc.finish()
     data = b"".join(enc.chunks)
     phash = hashlib.sha256(_canonical(pj) + b"\0" + data).hexdigest()
     return pj, data, phash
@@ -509,6 +556,7 @@ def program_hash(program: Program) -> str:
     behind the metadata first."""
     enc = _Encoder()
     pj = enc.program(program, [])
+    enc.finish()
     h = hashlib.sha256(_canonical(pj))
     h.update(b"\0")
     for c in enc.chunks:
@@ -565,6 +613,7 @@ def _holds_float8(j: Any) -> bool:
 def _encode_probes(program: Program, probes: List[Dict[str, Any]]):
     enc = _Encoder()
     pj = enc.program(program, [])
+    enc.finish()
     program_nbytes = enc.size
     phash = hashlib.sha256(_canonical(pj) + b"\0" + b"".join(enc.chunks)).hexdigest()
     refs = []
@@ -574,6 +623,7 @@ def _encode_probes(program: Program, probes: List[Dict[str, Any]]):
         refs.append({"name": str(pr["name"]),
                      "inputs": [enc.tensor(t, f"probe {pr['name']} input {j}") for j, t in enumerate(pr["inputs"])],
                      "outputs": [enc.tensor(t, f"probe {pr['name']} output {j}") for j, t in enumerate(pr["outputs"])]})
+    enc.finish()
     return pj, b"".join(enc.chunks), refs, program_nbytes, phash
 
 
@@ -603,9 +653,13 @@ def dumps(program: Program, metadata: Optional[Dict[str, Any]] = None,
     return body + hashlib.sha256(body).digest()
 
 
-def loads(blob: bytes, verify: bool = True) -> Artifact:
-    """Parse an artifact. Raises ArtifactError on any problem (see the module docstring for the order)."""
-    blob = bytes(blob)
+def loads(blob: bytes, verify: bool = True, _own: bool = False, _trusted: Optional[str] = None) -> Artifact:
+    """Parse an artifact. Raises ArtifactError on any problem (see the module docstring for the order).
+
+    The tensors of the program view one writable copy of the bytes (``blob`` itself when ``load``
+    read it into a buffer of its own), not one copy each."""
+    if not (_own and isinstance(blob, bytearray)):
+        blob = bytearray(blob)
     if len(blob) < _PREFIX.size + _DIGEST:
         raise ArtifactError(f"not a truestar artifact: only {len(blob)} bytes")
     magic, version, reserved, hlen = _PREFIX.unpack_from(blob, 0)
@@ -619,56 +673,80 @@ def loads(blob: bytes, verify: bool = True) -> Artifact:
                                if newer else ""))
     if reserved != 0:
         raise ArtifactError(f"artifact header reserved field is {reserved}, expected 0 (corrupted file?)")
-    body, digest = blob[:-_DIGEST], blob[-_DIGEST:]
+    whole = memoryview(blob)
+    body, digest = whole[:-_DIGEST], bytes(whole[-_DIGEST:])
     header_end = _PREFIX.size + hlen
     data_start = header_end + ((-header_end) % ALIGN)
-    if hashlib.sha256(body).digest() != digest:
-        raise ArtifactError("artifact is corrupted: the file checksum does not match"
-                            + _locate_damage(blob, header_end, data_start))
-    try:
-        header = json.loads(blob[_PREFIX.size:header_end].decode("utf-8"))
-    except (UnicodeDecodeError, json.JSONDecodeError) as e:
-        raise ArtifactError(f"artifact header is not valid JSON: {e}") from None
-    if header.get("format") != FORMAT or header.get("format_version") != version:
-        raise ArtifactError(f"artifact header says format {header.get('format')!r} version "
-                            f"{header.get('format_version')!r}, expected {FORMAT!r} version {version}")
-    data = memoryview(body)[data_start:]
-    if len(data) != header["data_nbytes"]:
-        raise ArtifactError(f"artifact data section is {len(data)} bytes, header says {header['data_nbytes']}")
-    pj = header["program"]
-    if verify:
-        from .shapes import RULES
-        unknown = sorted(_ops_in(pj, set()) - set(RULES))
-        if unknown:
-            raise ArtifactError(f"artifact uses IR op(s) {unknown} that this truestar does not define; it was "
-                                "written by a newer truestar or by hand")
-    pn = len(data)
-    if version >= 2:
-        pn = header.get("program_nbytes")
-        if not isinstance(pn, int) or isinstance(pn, bool) or not 0 <= pn <= len(data):
-            raise ArtifactError(f"artifact header program_nbytes is {pn!r}, expected 0 to {len(data)}")
-    try:
-        dec = _Decoder(data)
-        prog = dec.program(pj, [])
-        probes = []
+    # the file checksum runs on a thread while the header is parsed and the program hash computed
+    check = None
+    if len(body) >= _PARALLEL_BYTES and _trusted is None:
+        check = _Hash(body)
+    def corrupted():
+        return ArtifactError("artifact is corrupted: the file checksum does not match"
+                             + _locate_damage(bytes(blob), header_end, data_start))
+
+    def parse():
+        try:
+            header = json.loads(blob[_PREFIX.size:header_end].decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError) as e:
+            raise ArtifactError(f"artifact header is not valid JSON: {e}") from None
+        if header.get("format") != FORMAT or header.get("format_version") != version:
+            raise ArtifactError(f"artifact header says format {header.get('format')!r} version "
+                                f"{header.get('format_version')!r}, expected {FORMAT!r} version {version}")
+        data = body[data_start:]
+        if len(data) != header["data_nbytes"]:
+            raise ArtifactError(f"artifact data section is {len(data)} bytes, header says {header['data_nbytes']}")
+        pj = header["program"]
+        if verify:
+            from .shapes import RULES
+            unknown = sorted(_ops_in(pj, set()) - set(RULES))
+            if unknown:
+                raise ArtifactError(f"artifact uses IR op(s) {unknown} that this truestar does not define; it was "
+                                    "written by a newer truestar or by hand")
+        pn = len(data)
         if version >= 2:
-            for i, pr in enumerate(header.get("probes", [])):
-                where = f"probe {i}"
-                if not isinstance(pr, dict) or set(pr) != {"name", "inputs", "outputs"}:
-                    raise ArtifactError(f"{where} is malformed")
-                one: Dict[str, Any] = {"name": pr["name"]}
-                for side in ("inputs", "outputs"):
-                    one[side] = [dec.tensor(j, f"{where} {side[:-1]} {k}") for k, j in enumerate(pr[side])]
-                    for j, t in zip(pr[side], one[side]):
-                        raw = t.reshape(-1).view(torch.uint8).numpy().tobytes() if t.numel() else b""
-                        if hashlib.sha256(raw).hexdigest() != j["sha256"]:
-                            raise ArtifactError(f"{where} {side[:-1]} fails its sha256")
-                        if int(j["offset"]) < pn:
-                            raise ArtifactError(f"{where} {side[:-1]} overlaps the program's data")
-                probes.append(one)
-    except (KeyError, TypeError, ValueError) as e:
-        raise ArtifactError(f"artifact program is malformed: {type(e).__name__}: {e}") from None
-    phash = hashlib.sha256(_canonical(pj) + b"\0" + bytes(data[:pn])).hexdigest()
+            pn = header.get("program_nbytes")
+            if not isinstance(pn, int) or isinstance(pn, bool) or not 0 <= pn <= len(data):
+                raise ArtifactError(f"artifact header program_nbytes is {pn!r}, expected 0 to {len(data)}")
+        try:
+            dec = _Decoder(data, blob, data_start)
+            prog = dec.program(pj, [])
+            probes = []
+            if version >= 2:
+                for i, pr in enumerate(header.get("probes", [])):
+                    where = f"probe {i}"
+                    if not isinstance(pr, dict) or set(pr) != {"name", "inputs", "outputs"}:
+                        raise ArtifactError(f"{where} is malformed")
+                    one: Dict[str, Any] = {"name": pr["name"]}
+                    for side in ("inputs", "outputs"):
+                        one[side] = [dec.tensor(j, f"{where} {side[:-1]} {k}") for k, j in enumerate(pr[side])]
+                        for j, t in zip(pr[side], one[side]):
+                            raw = t.reshape(-1).view(torch.uint8).numpy().tobytes() if t.numel() else b""
+                            if hashlib.sha256(raw).hexdigest() != j["sha256"]:
+                                raise ArtifactError(f"{where} {side[:-1]} fails its sha256")
+                            if int(j["offset"]) < pn:
+                                raise ArtifactError(f"{where} {side[:-1]} overlaps the program's data")
+                    probes.append(one)
+        except (KeyError, TypeError, ValueError) as e:
+            raise ArtifactError(f"artifact program is malformed: {type(e).__name__}: {e}") from None
+        if _trusted is not None:       # this unchanged file's program hash, from its stat memo (load)
+            return header, prog, probes, _trusted, dec
+        h = hashlib.sha256(_canonical(pj))
+        h.update(b"\0")
+        h.update(data[:pn])
+        phash = h.hexdigest()
+        return header, prog, probes, phash, dec
+
+    if check is None and _trusted is None and hashlib.sha256(body).digest() != digest:
+        raise corrupted()
+    try:
+        header, prog, probes, phash, dec = parse()
+    except Exception:
+        if check is not None and check.result() != digest:     # a damaged file says so first
+            raise corrupted() from None
+        raise
+    if check is not None and check.result() != digest:
+        raise corrupted()
     if phash != header["program_hash"]:
         raise ArtifactError(f"artifact program hash {phash} does not match the recorded {header['program_hash']}")
     if verify:
@@ -733,10 +811,64 @@ def write_bytes(blob: bytes, path: str) -> str:
     return json.loads(blob[_PREFIX.size:_PREFIX.size + hlen].decode("utf-8"))["program_hash"]
 
 
+_CHECK_SETTLE_NS = 2_000_000_000
+
+
+def _check_memo(st) -> Optional[str]:
+    """The memo file of a fully checked artifact file, named by its stat (device, inode, size,
+    modification and change times in ns), under ``artifacts/`` in the compile cache root; None when
+    memos are off (TRUESTAR_ARTIFACT_MEMO=0 or the compile cache off)."""
+    if os.environ.get("TRUESTAR_ARTIFACT_MEMO", "1").strip().lower() in ("0", "off", "false", "no"):
+        return None
+    from .. import compile_cache
+    if not compile_cache.enabled():
+        return None
+    line = f"truestar artifact stat v1\0{st.st_dev}\0{st.st_ino}\0{st.st_size}\0{st.st_mtime_ns}\0{st.st_ctime_ns}"
+    return str(compile_cache.root() / "artifacts" / (hashlib.sha256(line.encode()).hexdigest()[:40] + ".txt"))
+
+
 def load(path: str, verify: bool = True) -> Artifact:
-    """Read an artifact file. See ``loads``."""
+    """Read an artifact file. See ``loads``.
+
+    A file this process or an earlier one checked in full (file checksum and program hash) and that
+    has not changed since, by its stat (device, inode, size, modification and change time), skips
+    both hashes: the stat memo under the compile cache root gives them, the same trust Python gives
+    a compiled module. Only a file unchanged for 2 s gets a memo. ``TRUESTAR_ARTIFACT_MEMO=0`` always
+    hashes."""
     with open(path, "rb") as f:
-        return loads(f.read(), verify=verify)
+        st = os.fstat(f.fileno())
+        buf = bytearray(st.st_size)
+        n = f.readinto(buf)
+        rest = f.read()
+    if n != len(buf) or rest:          # the file changed size while it was read
+        return loads(bytes(buf[:n]) + rest, verify=verify)
+    memo = trusted = None
+    if verify:
+        try:
+            memo = _check_memo(st)
+            if memo is not None:
+                with open(memo, "r", encoding="ascii") as f:
+                    d, ph = f.read().split()
+                if len(d) == 64 and len(ph) == 64 and bytes.fromhex(d) == bytes(buf[-_DIGEST:]):
+                    trusted = ph
+        except (OSError, ValueError):
+            pass
+    art = loads(buf, verify=verify, _own=True, _trusted=trusted)
+    if memo is not None and trusted is None and max(st.st_mtime_ns, st.st_ctime_ns) < _time_ns() - _CHECK_SETTLE_NS:
+        try:                           # checked in full just now: later loads of the unchanged file skip it
+            os.makedirs(os.path.dirname(memo), exist_ok=True)
+            tmp = f"{memo}.{os.getpid()}.tmp"
+            with open(tmp, "w", encoding="ascii") as f:
+                f.write(f"{bytes(buf[-_DIGEST:]).hex()} {art.program_hash}")
+            os.replace(tmp, memo)
+        except OSError:
+            pass
+    return art
+
+
+def _time_ns() -> int:
+    import time
+    return time.time_ns()
 
 
 __all__ = ["Artifact", "ArtifactError", "SerializeError", "FORMAT_VERSION", "MIN_FORMAT_VERSION", "dumps", "loads", "save", "load",

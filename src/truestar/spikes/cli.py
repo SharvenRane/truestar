@@ -11,6 +11,7 @@ from __future__ import annotations
 import contextlib
 import json
 import sys
+from ..outflags import add_json_out as _add_json_out
 
 
 def add_parser(sub) -> None:
@@ -24,7 +25,7 @@ def add_parser(sub) -> None:
     r.add_argument("run", help="run directory written by truestar.spikes.SpikeWatch")
     r.add_argument("--step", type=int, required=True, help="the step to explain")
     r.add_argument("--spec", default=None, help="spec file (default: the one recorded in the run)")
-    r.add_argument("--json", dest="json_path", help="also write the agent JSON here")
+    _add_json_out(r, help="also write the agent JSON here")
     r.add_argument("--format", choices=("text", "agent"), default="text",
                    help="text: a report for people; agent: one JSON document on stdout (docs/AGENT_INTERFACE.md)")
     r.add_argument("--allow-pickle", action="store_true",

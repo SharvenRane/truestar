@@ -743,3 +743,115 @@ def test_small_m_split_order_is_off_by_default_and_follows_the_shape_only(monkey
     monkeypatch.setenv(g32.SPLIT_SMALL_SWITCH, "maybe")
     with pytest.raises(Unsupported):
         g32.split_count(64, 2048, 2048, "mk")
+
+
+@pytest.mark.parametrize("cfg", [g32.SgemmConfig(32, 32, 32, 4, 4, 2, body="v2"),
+                                 g32.SgemmConfig(32, 32, 16, 4, 4, 2)], ids=str)
+@pytest.mark.parametrize("bl", ["kn", "nk"])
+def test_register_chunk_kernels_validate_and_reject_another_order(cfg, bl):
+    """generate(rchunk=R): the split order summed in registers. check32(rchunk=R) passes it at K below
+    one chunk, at one chunk and at two chunks plus a ragged third, with and without an epilogue, and
+    refuses the same kernel with the last add's operands swapped (p[S - 1] + rest), with a chunk not
+    restarted at +0.0 (one chain across the boundary), or read as the plain chain."""
+    R = 64
+    for epi in (g32.PLAIN, g32.Epilogue(bias=True, relu=True)):
+        ptx = g32.generate(cfg, "fma", bl, epi, "sm_120", "mk", 0, R)
+        for K in (2 * R + 12, R, R - 4):
+            gemm_validate.check32(ptx, cfg, "fma", bl, epi, sizes=(cfg.BM - 1, cfg.BN, K), rchunk=R)
+    ptx = g32.generate(cfg, "fma", bl, g32.PLAIN, "sm_120", "mk", 0, R)
+    sz = (cfg.BM - 1, cfg.BN, 2 * R + 12)
+    with pytest.raises(ValidationError):           # not the plain chain
+        gemm_validate.check32(ptx, cfg, "fma", bl, g32.PLAIN, sizes=sz)
+    i0, i1 = ptx.index("LUMEN_EPI:"), ptx.index("LUMEN_FINMOV:")
+    seg = re.sub(r"add\.rn\.f32 (%f\d+), (%f\d+), \1;", r"add.rn.f32 \1, \1, \2;", ptx[i0:i1], count=1)
+    bad = ptx[:i0] + seg + ptx[i1:]
+    assert bad != ptx
+    with pytest.raises(ValidationError):
+        gemm_validate.check32(bad, cfg, "fma", bl, g32.PLAIN, sizes=sz, rchunk=R)
+    zero = ptx.split("LUMEN_FOLDZERO:")[1].split("LUMEN_NOFOLD:")[0]
+    first = zero.strip().splitlines()[0]
+    bad = ptx.replace("LUMEN_FOLDZERO:" + zero, "LUMEN_FOLDZERO:" + zero.replace(first, "", 1), 1)
+    assert bad != ptx
+    with pytest.raises(ValidationError):
+        gemm_validate.check32(bad, cfg, "fma", bl, g32.PLAIN, sizes=sz, rchunk=R)
+    with pytest.raises(Unsupported):
+        g32.generate(cfg, "fma", bl, g32.PLAIN, "sm_120", "mk", 0, R + 4)
+
+
+@pytest.mark.parametrize("cfg", [g32.SgemmConfig(32, 32, 32, 4, 4, 2, body="v2", fold="loc"),
+                                 g32.SgemmConfig(32, 32, 16, 4, 4, 2, fold="loc"),
+                                 g32.SgemmConfig(32, 32, 64, 2, 1, 2, fold="loc")], ids=str)
+@pytest.mark.parametrize("bl", ["nk", "kn"])
+def test_local_chunk_kernels_validate_and_reject_another_order(cfg, bl):
+    """fold "loc": the split order with the running chunk total in per thread memory. check32 passes it
+    at K below one chunk, at one chunk and at two chunks plus a ragged third, with and without an
+    epilogue, and refuses the same kernel with the last add's operands swapped, with a chunk not
+    restarted at +0.0, with a fold that stores one word to the wrong place, or read as the plain chain;
+    run refuses per thread memory in a kernel that does not declare chunk adds."""
+    if bl == "kn" and cfg.TN % 4 and cfg.body == "v2":
+        pytest.skip("the v2 kn body reads B in groups of 4 columns")
+    R = 64
+    for epi in (g32.PLAIN, g32.Epilogue(bias=True, relu=True)):
+        ptx = g32.generate(cfg, "fma", bl, epi, "sm_120", "mk", 0, R)
+        assert ".local .align 16 .b8 lumen_tot[" in ptx and "st.local" in ptx
+        for K in (2 * R + 12, R, R - 4):
+            gemm_validate.check32(ptx, cfg, "fma", bl, epi, sizes=(cfg.BM - 1, cfg.BN, K), rchunk=R)
+    ptx = g32.generate(cfg, "fma", bl, g32.PLAIN, "sm_120", "mk", 0, R)
+    sz = (cfg.BM - 1, cfg.BN, 2 * R + 12)
+    with pytest.raises(ValidationError):           # not the plain chain
+        gemm_validate.check32(ptx, cfg, "fma", bl, g32.PLAIN, sizes=sz)
+    with pytest.raises(ValidationError):           # per thread memory without declared chunk adds
+        gemm_validate.run(ptx, cfg.threads, {"M": sz[0], "N": sz[1], "K": sz[2]}, 1 << 16, bl, "f32",
+                          kind="fma", epi=g32.PLAIN)
+    i0, i1 = ptx.index("LUMEN_EPI:"), ptx.index("LUMEN_FINMOV:")
+    seg = re.sub(r"add\.rn\.f32 (%f\d+), (%f\d+), (%f\d+);", r"add.rn.f32 \1, \3, \2;", ptx[i0:i1], count=1)
+    bad = ptx[:i0] + seg + ptx[i1:]
+    assert bad != ptx
+    with pytest.raises(ValidationError):
+        gemm_validate.check32(bad, cfg, "fma", bl, g32.PLAIN, sizes=sz, rchunk=R)
+    zero = ptx.split("LUMEN_FOLDZERO:")[1].split("LUMEN_NOFOLD:")[0]
+    first = zero.strip().splitlines()[0]
+    bad = ptx.replace("LUMEN_FOLDZERO:" + zero, "LUMEN_FOLDZERO:" + zero.replace(first, "", 1), 1)
+    assert bad != ptx
+    with pytest.raises(ValidationError):
+        gemm_validate.check32(bad, cfg, "fma", bl, g32.PLAIN, sizes=sz, rchunk=R)
+    add = ptx.split("LUMEN_FOLDADD:")[1].split("LUMEN_FOLDZERO:")[0]
+    st = [ln for ln in add.splitlines() if "st.local" in ln][-1]
+    moved = re.sub(r"\[lumen_tot\+(\d+)\]", lambda mm: f"[lumen_tot+{int(mm.group(1)) ^ 4 * (4 if '.v4.' in st else 1)}]", st)
+    bad = ptx.replace("LUMEN_FOLDADD:" + add, "LUMEN_FOLDADD:" + add.replace(st, moved, 1), 1)
+    assert bad != ptx
+    with pytest.raises(ValidationError):
+        gemm_validate.check32(bad, cfg, "fma", bl, g32.PLAIN, sizes=sz, rchunk=R)
+
+
+def test_split_all_m_is_off_by_default_and_splits_every_row_count(monkeypatch):
+    """TRUESTAR_LUMEN_SPLIT_ALL_M: off keeps ORDER_FMA; on, every product with K > SPLIT_KM takes the
+    split order whatever M and N (batch invariant), an ordinary launch in registers, a small product
+    in a graph capture in parallel; the workspace covers the parallel form only where it can run."""
+    monkeypatch.delenv(g32.SPLIT_ALL_SWITCH, raising=False)
+    monkeypatch.delenv(g32.SPLIT_SMALL_SWITCH, raising=False)
+    assert g32.split_count(4096, 4096, 4096, "mk") == 1 and g32.order_of("mk", 4096) == str(g32.ORDER_FMA)
+    monkeypatch.setenv(g32.SPLIT_ALL_SWITCH, "on")
+    assert [g32.split_count(m, 11008, 4096, "mk") for m in (1, 8, 16, 64, 4096)] == [16] * 5
+    assert g32.split_count(64, 64, 256, "mk") == 1
+    assert g32.order_of("mk", 4096) == g32.order_of("km", 4096)
+    c = g32.SgemmConfig(32, 32, 64, 4, 4, 2, body="v2")
+    # the form follows the schedule's fold (no fold: registers); km and plain products as before
+    assert g32.split_form(c, 64, 2048, 2048, "mk") == "reg"
+    assert [g32.split_form(g32.replace(c, fold=f), 64, 2048, 2048, "mk") for f in ("par", "reg", "loc")] == \
+        ["par", "reg", "loc"]
+    assert g32.split_form(g32.replace(c, fold="loc"), 64, 2048, 2048, "km") == "par"
+    assert g32.split_form(c, 64, 2048, 256, "mk") == "" and g32.with_form(c, 64, 2048, 256, "mk") is c
+    assert g32.with_form(c, 64, 2048, 2048, "mk").fold == "reg"
+    assert g32._forms_timed(64, 2048, "mk") == ("reg", "loc", "par")
+    assert g32._forms_timed(4096, 4096, "mk") == ("reg", "loc")
+    timed = g32._timed_list(64, 2048, 2048, "mk")
+    assert {x.fold for x in timed} == {"reg", "loc", "par"} and all(isinstance(x, g32.SgemmConfig) for x in timed)
+    assert g32.split_workspace_elems(64, 2048, 2048, "mk") == 8 * 64 * 2048
+    assert g32.split_workspace_elems(4096, 4096, 4096, "mk") == 0
+    assert g32._tune_key(64, 2048, 2048, "nk", "mk", g32.PLAIN)[-1] == ("split", 8, "forms")
+    assert repr(g32.replace(c, fold="loc")).endswith("fold='loc')") and "fold" not in repr(c)
+    rng = np.random.default_rng(10)
+    a = rng.standard_normal((3, 600)).astype(np.float32)
+    b = rng.standard_normal((600, 5)).astype(np.float32)
+    assert np.array_equal(g32.spec(a, b).view(np.int32), g32.spec(a, b, a_layout="km").view(np.int32))

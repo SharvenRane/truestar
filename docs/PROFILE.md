@@ -13,7 +13,7 @@ kernel); P6 and P8 work uses it to see where time goes.
 truestar profile model.py                         # text table
 truestar profile model.py --format agent          # one JSON document on stdout
 truestar profile model.py --crosscheck            # also compare with torch.profiler
-truestar profile model.py --dtype float16 --tf32 --sentinels nan,div --iters 50 --json out.json
+truestar profile model.py --dtype float16 --tf32 --sentinels nan,div --iters 50 --json-out out.json
 truestar profile model.py --device cpu            # the CPU program, steps timed with the host clock
 ```
 

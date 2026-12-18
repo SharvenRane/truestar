@@ -178,6 +178,19 @@ The 94M step itself on the PC (RTX 5070 Ti 16 GB, under the GPU lock, GPU idle, 
 | peak GPU memory | out of memory on 16 GB | 13.0 GB |
 | verdict | pass | pass |
 
+On the L40S (dev record, 2026-12-16, 1500 MHz lock, `TRUESTAR_VERIFY=first+project`,
+`--device cuda --max-rss-gb 28`, [data/owed07/](data/owed07/verify_94m_l40s.json)), the first call and
+how many projected kernels the first call accepts or defers to later calls (row 04-04):
+
+| step, batch 8 | first call | derivation | peak host | projection: accepted / deferred | verdict |
+|---|---|---|---|---|---|
+| 94M Llama, AdamW | 317 s | 179 s (33 derives) | 11.1 GB (6.1 GB GPU) | 5 / 43 (48 later checks) | pass |
+| resnet18, AdamW | 47 s | none | 3.5 GB (0.5 GB GPU) | 15 / 4 | pass |
+
+A kernel is deferred when its largest residual on the first call is over the projection threshold
+(on the 94M step every deferred linear sat at 3.6e-05 to 5.0e-05 against thresholds near 3.0e-05;
+on resnet18 four late convolutions, 1.2x to 1.7x over); a deferred kernel is checked on later calls.
+
 The live peak of torch's CPU allocator during the derivation of the small MLP step of
 `tests/test_verifymem.py` (allocation and free events from the profiler, the same every run;
 the resident set depends on the C heap): 12.1 float64 copies of the outputs before, 7.9 after.

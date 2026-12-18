@@ -3,7 +3,6 @@ one, with dtype derived tolerances, on tensors and as checks compiled into a pro
 (the FP8 attention backward fault) is named by TS1048 (docs/TRAIN_NUMERICS.md)."""
 
 import importlib.util
-import os
 
 import pytest
 import torch
@@ -29,15 +28,13 @@ def _program():
     # the attention backward lowered to its parts (score matmul, softmax backward, matmuls): the sites
     # these checks instrument. The default fused attention_grad is one kernel, region checked
     # against its float64 definition instead, with no delta of its own to go stale.
-    old = os.environ.get("TRUESTAR_FUSED_ATTENTION_GRAD")
-    os.environ["TRUESTAR_FUSED_ATTENTION_GRAD"] = "0"
+    from truestar.ir import attention_grad
+    old = attention_grad.ENABLED
+    attention_grad.ENABLED = False
     try:
         return truestar.grad(attn_loss, wrt=("q", "k")).program()
     finally:
-        if old is None:
-            del os.environ["TRUESTAR_FUSED_ATTENTION_GRAD"]
-        else:
-            os.environ["TRUESTAR_FUSED_ATTENTION_GRAD"] = old
+        attention_grad.ENABLED = old
 
 
 def _inputs(seed=0):

@@ -297,7 +297,7 @@ def compile_available() -> Tuple[bool, str]:
     return True, ""
 
 
-_PTR = {"float16": "*fp16", "bfloat16": "*bf16", "float32": "*fp32", "float64": "*fp64"}
+_PTR = {"float16": "*fp16", "bfloat16": "*bf16", "float32": "*fp32", "float64": "*fp64", "uint8": "*u8", "int32": "*i32"}
 _OPTION_KEYS = ("num_warps", "num_stages", "enable_fp_fusion")  # fusion pinned off by tb.prepare
 
 

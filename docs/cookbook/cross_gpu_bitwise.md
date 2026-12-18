@@ -2,7 +2,7 @@
 
 Script: [examples/cookbook/cross_gpu_bitwise.py](https://github.com/SharvenRane/truestar/blob/main/examples/cookbook/cross_gpu_bitwise.py)
 
-`truestar fingerprint --json fp.json`, run on a GPU, hashes the raw output bytes of a few fixed
+`truestar fingerprint --json-out fp.json`, run on a GPU, hashes the raw output bytes of a few fixed
 models (the same weight and input hashes on every machine) for Truestar's compiled executor in
 deterministic mode, with eager PyTorch recorded as the baseline. Comparing two files needs no GPU.
 The script reads the two committed in `docs/cross_chip/`; pass your own as arguments.
@@ -31,7 +31,7 @@ transformer    256  b17c8f0e / b17c8f0e          True   False
 float32, 12 rows: Truestar compiled bitwise equal on 12, eager PyTorch on 0
 ```
 
-To add a machine: `truestar fingerprint --json mine.json` on it, then
+To add a machine: `truestar fingerprint --json-out mine.json` on it, then
 `truestar fingerprint compare mine.json docs/cross_chip/fp2_rtx5070ti.json`, or this script with
 both paths.
 

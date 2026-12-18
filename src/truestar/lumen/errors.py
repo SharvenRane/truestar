@@ -15,6 +15,8 @@ CODES = {
     "TS1609": "invalid reduction tree",
     "TS1610": "Lumen requested but the kernel fell back to Triton",
     "TS1611": "device bits differ from the spec emulator",
+    "TS1612": "AMD ISA sieve: the code object holds an instruction or a mode the program did not ask for",
+    "TS1613": "pinned ROCm LLVM for Kiln missing, a different version, or a compile step failed",
 }
 
 
@@ -28,7 +30,7 @@ class LumenError(Exception):
 
     def __init__(self, code: str, msg: str):
         if code not in CODES:  # a real check: asserts vanish under python -O
-            raise ValueError(f"unknown Lumen code {code!r} (known: TS1600 to TS1611)")
+            raise ValueError(f"unknown Lumen code {code!r} (known: TS1600 to TS1613)")
         self.code = code
         super().__init__(f"[{code}] {msg}")
 

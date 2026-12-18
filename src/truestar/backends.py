@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import os
 from dataclasses import dataclass, field
-from typing import Dict, List, Optional, Tuple
+from typing import Any, ContextManager, Dict, List, Optional, Tuple
 
 import torch
 
@@ -81,7 +81,7 @@ class Backend:
             d["simulated"] = True
         return d
 
-    def context(self, notes=None):
+    def context(self, notes: Optional[List[str]] = None) -> ContextManager[Any]:
         """Context manager to run this backend's ops in: the profile's numerics for a simulated
         backend, nothing for a real one.
 
@@ -99,7 +99,7 @@ class Backend:
 
         return simulate(self.sim, notes)
 
-    def calibration_context(self):
+    def calibration_context(self) -> Optional[ContextManager[Any]]:
         """Correct arithmetic in this backend's precision (the noise floor), or None for a real
         backend, which is calibrated on the CPU in the model dtype."""
         if not self.sim:
@@ -108,7 +108,7 @@ class Backend:
 
         return simulate(get_profile(self.sim).ideal())
 
-    def floor_dtype(self, dtype):
+    def floor_dtype(self, dtype: torch.dtype) -> torch.dtype:
         """The dtype whose tolerance floor applies on this backend.
 
         Args:

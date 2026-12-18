@@ -561,6 +561,11 @@ def _quantized(cfg: DecoderConfig, ck, qc: Dict[str, Any], info_issues: List[Any
     specs = sorted({w.fmt.spec for w in imp.weights.values()})
     if len(specs) > 1:
         problems.append(f"mixed formats {specs}: one format per model")
+    fp4 = [s for s in specs if s in QN.FP4]
+    if fp4 and not _fp4_w4a4(qc):
+        problems.append(f"{fp4[0]} weights with activations not declared 4 bit: the native {fp4[0]} linear "
+                        "quantizes its activations too (W4A4); load this weights only folder with "
+                        "dequantize=True")
     if problems:
         raise ModelLoadError(QC.CODE_UNSUPPORTED, f"{ck.source}: this quantized folder does not load as native "
                              f"quantized layers ({len(problems)} problem(s)):", problems,
@@ -584,7 +589,36 @@ def _quantized(cfg: DecoderConfig, ck, qc: Dict[str, Any], info_issues: List[Any
     info_issues.extend(imp.issues)
     drop = [n for n in imp.consumed if not (n.endswith(".bias") and n[: -len(".bias")] in bias)]
     qcfg = dataclasses.replace(cfg, quant=quant)
-    return qcfg, _QuantView(ck, held, drop, _zero_biases(qcfg, ck, got, nameset))
+    ignored = _zero_biases(qcfg, ck, got, nameset)
+    if fp4:
+        # a W4A4 FP4 folder's KV cache scales (ModelOpt kv_cache_scheme FP8): the native model keeps
+        # its KV cache in the activation dtype, so they are listed as not used, as dequantize=True does
+        dropped = set(drop)
+        kv = [n for n in names if n.endswith(_RUNTIME_SCALES) and n not in dropped]
+        if kv:
+            from ..codes import Issue
+            ignored = ignored + kv
+            info_issues.append(Issue(QC.CODE_STATIC_INPUT, f"{len(kv)} activation or KV cache scales are not "
+                                     "used: the native FP4 linear quantizes activations per call, and the KV "
+                                     "cache stays in the activation dtype"))
+    return qcfg, _QuantView(ck, held, drop, ignored)
+
+
+def _fp4_w4a4(qc: Dict[str, Any]) -> bool:
+    """True when a quantized folder's config declares 4 bit activations as well as 4 bit weights:
+    ModelOpt ``quant_algo: NVFP4``, or compressed tensors whose every config group has 4 bit
+    ``input_activations``. A weights only FP4 folder (NVFP4A16, gpt-oss MXFP4) is False: its model
+    keeps 16 bit activations, which the native FP4 linear (W4A4) would change."""
+    if str(qc.get("quant_method", "")).lower() == "modelopt":
+        return str(qc.get("quant_algo", "")).upper() == "NVFP4"
+    groups = qc.get("config_groups")
+    if not isinstance(groups, dict) or not groups:
+        return False
+    for g in groups.values():
+        ia = g.get("input_activations") if isinstance(g, dict) else None
+        if not isinstance(ia, dict) or ia.get("num_bits") != 4:
+            return False
+    return True
 
 
 def _quant_keys(ck, qc: Dict[str, Any]) -> List[str]:

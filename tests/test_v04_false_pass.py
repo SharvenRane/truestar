@@ -545,6 +545,27 @@ def test_ir6_compiled_cpu_fully_masked_row_is_zero_like_torch():
     _check_compiled_masked("cpu")
 
 
+def test_ir6_compiled_cpu_dead_row_select_reads_the_softmax_scores():
+    # Fails before 2026-12-16: on the CPU the dead row select computed and stored every score a second
+    # time, a kernel of its own. The select now reads the scores the softmax reads: with the masked_rows
+    # attribute the plan has at most one kernel more than without it (the select), the same bits again
+    from truestar import ir
+    from truestar.compiler import compile_program
+    for name, m, args, dead in _compiled_masked_cases():
+        f32 = tuple(a.float() if a.dtype == torch.float64 else a for a in args)
+        counts = []
+        for keep_attr in (True, False):
+            p = ir.import_module(m, f32)
+            if not keep_attr:
+                for n in p.nodes:
+                    if n.op == "attention":
+                        n.attrs.pop("masked_rows", None)
+            cp = compile_program(p, "cpu", "float32")
+            cp(list(f32))
+            counts.append(sum(1 for s in cp.plan.steps if s.kind == "kernel"))
+        assert counts[0] <= counts[1] + 1, (name, counts)
+
+
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")
 def test_ir6_compiled_cuda_fully_masked_row_is_zero_like_torch():
     # the compiled kernel gave NaN on such a row and its first call check refused it (TS010)

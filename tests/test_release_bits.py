@@ -169,6 +169,18 @@ def test_the_recorded_file_holds_0_3_0_and_the_tree_with_every_cpu_case():
             assert set(r["hashes"]) | set(r.get("errors", {})) >= cpu, (e["label"], rb.platform_key(r["env"]))
 
 
+def test_the_recorded_file_holds_0_5_0_and_the_0_6_tree_on_linux():
+    """05-08: the 0.5.0 release and the 0.6 tree are recorded, and their CPU set keeps 0.4.0's bits."""
+    doc = rb.load_recorded()
+    labels = {e["label"]: e for e in doc["entries"]}
+    assert labels["0.5.0"]["kind"] == "release" and "c826d827" in labels["0.5.0"]["source"]
+    assert "59a1238e4" in labels["tree"]["source"]
+    linux = {lab: [r for r in labels[lab]["runs"] if r["env"]["os"] == "Linux"] for lab in ("0.4.0", "0.5.0", "tree")}
+    assert all(linux.values()), linux.keys()
+    assert linux["0.5.0"][-1]["hashes"] == linux["0.4.0"][-1]["hashes"] == linux["tree"][-1]["hashes"]
+    assert [r["env"]["os"] for r in labels["tree"]["runs"]] == ["Linux"]
+
+
 def test_every_cpu_difference_from_a_recorded_release_is_declared():
     """The recorded runs against each other, through the CHANGELOG of this tree (no corpus run)."""
     doc = rb.load_recorded()

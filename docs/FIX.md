@@ -33,7 +33,7 @@ handle.remove()                                     # handle.remove()
 ```
 truestar fix model.py --backends cuda                  # text
 truestar fix model.py --format agent                   # agent JSON on stdout
-truestar fix model.py --format json --json full.json   # full JSON
+truestar fix model.py --format json --json-out full.json   # full JSON
 truestar fix model.py --mechanism library              # kernel override instead of a mode
 truestar fix --list                                    # the remedy table as JSON
 ```

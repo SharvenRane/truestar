@@ -71,7 +71,7 @@ def _pointwise_groups_only(monkeypatch):
     Since 2026-11-28 an update kernel may also store its gradient's row sums and row flags
     (``_row_groups``, tests/test_view_fusion.py); that is off here so the counts stay about the
     groups this file is about."""
-    monkeypatch.setenv("TRUESTAR_ROW_OUTPUTS", "0")
+    monkeypatch.setattr("truestar.compiler.lower.ROW_OUTPUTS", "0")
 
 
 # ----------------------------------------------------------------------------- the kernel layer
@@ -275,9 +275,9 @@ def _multi_steps(cp):
 
 @pytest.mark.parametrize("device", ["cpu"] + (["cuda"] if CUDA else []))
 def test_a_stored_value_joins_the_kernel_of_its_reader(device, monkeypatch):
-    """One kernel writes m2 and p2 (on the CPU backend only when asked: TRUESTAR_MULTI_OUTPUT=all);
+    """One kernel writes m2 and p2 (on the CPU backend only when asked: lower.MULTI_OUTPUT "all");
     the results are the float64 reference's within float32 and every call's checks pass."""
-    monkeypatch.setenv("TRUESTAR_MULTI_OUTPUT", "all")
+    monkeypatch.setattr("truestar.compiler.lower.MULTI_OUTPUT", "all")
     prog = _momentum_program()
     cp = compile_program(prog, device, "float32", verify="all")
     steps = _multi_steps(cp)
@@ -293,7 +293,7 @@ def test_a_stored_value_joins_the_kernel_of_its_reader(device, monkeypatch):
         for o, w in zip(outs, want):
             assert torch.allclose(o.double().cpu(), w.double(), rtol=2e-6, atol=1e-6)
     # off: one kernel per stored value, the same bits
-    monkeypatch.setenv("TRUESTAR_MULTI_OUTPUT", "0")
+    monkeypatch.setattr("truestar.compiler.lower.MULTI_OUTPUT", "0")
     off = compile_program(prog, device, "float32")
     assert _multi_steps(off) == [] and off.num_kernels == 2
     ins = _inputs(device=device, seed=2)
@@ -302,14 +302,14 @@ def test_a_stored_value_joins_the_kernel_of_its_reader(device, monkeypatch):
 
 def test_the_cpu_default_fuses_only_with_its_loop_nests_on(monkeypatch):
     """On the CPU the group is one loop nest (cpu_backend.emit_fused), formed by default; with
-    TRUESTAR_CPU_TILE=0 or compiled in checks each value keeps its own kernel, as before."""
-    monkeypatch.delenv("TRUESTAR_MULTI_OUTPUT", raising=False)
+    cpu_backend.TILE off or compiled in checks each value keeps its own kernel, as before."""
+    monkeypatch.setattr("truestar.compiler.lower.MULTI_OUTPUT", "1")
     cp = compile_program(_momentum_program(), "cpu", "float32")
     assert len(_multi_steps(cp)) == 1 and cp.num_kernels == 1
-    monkeypatch.setenv("TRUESTAR_CPU_TILE", "0")
+    monkeypatch.setattr("truestar.kernel.cpu_backend.TILE", False)
     cp = compile_program(_momentum_program(), "cpu", "float32")
     assert _multi_steps(cp) == [] and cp.num_kernels == 2
-    monkeypatch.delenv("TRUESTAR_CPU_TILE")
+    monkeypatch.setattr("truestar.kernel.cpu_backend.TILE", True)
     cp = compile_program(_momentum_program(), "cpu", "float32", sentinels="nan")
     assert _multi_steps(cp) == [] and cp.num_kernels == 2
 
@@ -318,7 +318,7 @@ def test_the_cpu_default_fuses_only_with_its_loop_nests_on(monkeypatch):
 def test_a_value_something_else_reads_first_keeps_its_own_kernel(device, monkeypatch):
     """A sum reads m2 before p2 is computed: delaying m2 to p2's kernel would starve the sum, so
     nothing is joined."""
-    monkeypatch.setenv("TRUESTAR_MULTI_OUTPUT", "all")
+    monkeypatch.setattr("truestar.compiler.lower.MULTI_OUTPUT", "all")
     prog = _momentum_program(reader_between=True)
     cp = compile_program(prog, device, "float32")
     assert _multi_steps(cp) == [] and cp.num_kernels == 3
@@ -343,7 +343,7 @@ def test_outputs_that_share_an_input_join_across_other_steps_when_nothing_linger
     """Not adjacent (a sum runs in between), so the lifetime rule decides. Everything a reads, the
     head reads too: joined. With one more input only a reads, a's own delayed buffer covers it:
     joined. With two, more would be held while the sum runs: a keeps its kernel."""
-    monkeypatch.setenv("TRUESTAR_MULTI_OUTPUT", "all")
+    monkeypatch.setattr("truestar.compiler.lower.MULTI_OUTPUT", "all")
     g0 = torch.Generator().manual_seed(3)
     for extra, fused in ((0, True), (1, True), (2, False)):
         prog = _sibling_program(extra)
@@ -363,7 +363,7 @@ def test_outputs_that_share_an_input_join_across_other_steps_when_nothing_linger
 def test_a_16_bit_value_is_never_joined(monkeypatch):
     """A float16 value read back is rounded to 16 bits first; inside one kernel its reader would
     use the float32 number. Such values keep their kernels."""
-    monkeypatch.setenv("TRUESTAR_MULTI_OUTPUT", "all")
+    monkeypatch.setattr("truestar.compiler.lower.MULTI_OUTPUT", "all")
     cp = compile_program(_momentum_program(), "cpu", "float16")
     assert _multi_steps(cp) == [] and cp.num_kernels == 2
 
@@ -372,7 +372,7 @@ def test_a_16_bit_value_is_never_joined(monkeypatch):
 def test_each_output_of_a_fused_step_is_checked_and_named(device, monkeypatch):
     """A lowering rule that is wrong for the second value only: the first output passes its check,
     the second is refused by name."""
-    monkeypatch.setenv("TRUESTAR_MULTI_OUTPUT", "all")
+    monkeypatch.setattr("truestar.compiler.lower.MULTI_OUTPUT", "all")
     real = lower.RULES["sub"]
 
     def bad_sub(L, node):
@@ -391,7 +391,7 @@ def test_each_output_of_a_fused_step_is_checked_and_named(device, monkeypatch):
 
 
 def test_region_check_uses_each_outputs_own_tolerance(monkeypatch):
-    monkeypatch.setenv("TRUESTAR_MULTI_OUTPUT", "all")
+    monkeypatch.setattr("truestar.compiler.lower.MULTI_OUTPUT", "all")
     cp = compile_program(_momentum_program(), "cpu", "float32")
     (st,) = _multi_steps(cp)
     assert set(st.check.tols) == {id(v) for v in cp.program.outputs}
@@ -400,9 +400,9 @@ def test_region_check_uses_each_outputs_own_tolerance(monkeypatch):
 
 def test_program_record_key_follows_the_switch(monkeypatch):
     from truestar import compile_cache
-    monkeypatch.setenv("TRUESTAR_MULTI_OUTPUT", "0")
+    monkeypatch.setattr("truestar.compiler.lower.MULTI_OUTPUT", "0")
     off = compile_cache._flags()
-    monkeypatch.delenv("TRUESTAR_MULTI_OUTPUT")
+    monkeypatch.setattr("truestar.compiler.lower.MULTI_OUTPUT", "1")
     assert off["multi_output"] == "0" and compile_cache._flags()["multi_output"] is None
 
 
@@ -501,10 +501,10 @@ def test_mixed_precision_update_is_one_kernel_per_param_with_the_same_bits(opt, 
     amp = T.AutocastPolicy.cuda(getattr(torch, dtype))
     # the update alone (a weight's update in its gradient product's epilogue writes the gradient as
     # well: test_wgrad_fused_update_keeps_the_bits_of_one_kernel_per_value below)
-    monkeypatch.setenv("TRUESTAR_WGRAD_UPDATE", "0")
-    monkeypatch.setenv("TRUESTAR_MULTI_OUTPUT", "0")
+    monkeypatch.setattr("truestar.compiler.lower.WGRAD_UPDATE", "0")
+    monkeypatch.setattr("truestar.compiler.lower.MULTI_OUTPUT", "0")
     off = CompiledTrainStep(_step(opt, amp=amp), "cuda")
-    monkeypatch.delenv("TRUESTAR_MULTI_OUTPUT")
+    monkeypatch.setattr("truestar.compiler.lower.MULTI_OUTPUT", "1")
     on = CompiledTrainStep(_step(opt, amp=amp), "cuda")
     multi = _multi_steps(on.cp)
     assert len(multi) == 6 and all(len(s.outs) == slots for s in multi) and _multi_steps(off.cp) == []
@@ -535,10 +535,10 @@ def test_optimizer_update_is_one_kernel_per_param_with_the_same_bits(opt, monkey
     update keeps its buffer."""
     torch.backends.cuda.matmul.allow_tf32 = False
     slots = OPTS[opt][1]
-    monkeypatch.setenv("TRUESTAR_WGRAD_UPDATE", "0")   # the update alone (see the test below)
-    monkeypatch.setenv("TRUESTAR_MULTI_OUTPUT", "0")
+    monkeypatch.setattr("truestar.compiler.lower.WGRAD_UPDATE", "0")   # the update alone (see the test below)
+    monkeypatch.setattr("truestar.compiler.lower.MULTI_OUTPUT", "0")
     off = CompiledTrainStep(_step(opt), "cuda", "float32")
-    monkeypatch.delenv("TRUESTAR_MULTI_OUTPUT")
+    monkeypatch.setattr("truestar.compiler.lower.MULTI_OUTPUT", "1")
     on = CompiledTrainStep(_step(opt), "cuda", "float32")
     multi = _multi_steps(on.cp)
     assert len(multi) == 6 and all(len(s.outs) == slots for s in multi)      # 3 weights, 3 biases
@@ -581,9 +581,9 @@ def test_wgrad_fused_update_keeps_the_bits_of_one_kernel_per_value(opt, amp, mon
     # the update outputs; a copy is one more output of the same kernels (tests/test_wgrad_update.py)
     kw = {"amp": T.AutocastPolicy.cuda(torch.bfloat16), "weight_copies": False} if amp else {}
     dt = "float32" if amp is None else None
-    monkeypatch.setenv("TRUESTAR_MULTI_OUTPUT", "0")
+    monkeypatch.setattr("truestar.compiler.lower.MULTI_OUTPUT", "0")
     off = CompiledTrainStep(_step(opt, **kw), "cuda", *([dt] if dt else []))
-    monkeypatch.delenv("TRUESTAR_MULTI_OUTPUT")
+    monkeypatch.setattr("truestar.compiler.lower.MULTI_OUTPUT", "1")
     on = CompiledTrainStep(_step(opt, **kw), "cuda", *([dt] if dt else []))
     multi = _multi_steps(on.cp)
     updates = [s for s in multi if s.name.endswith("_new")]       # one per parameter
@@ -621,9 +621,9 @@ def test_fused_update_replays_from_a_cuda_graph_bit_for_bit(opt, monkeypatch):
     torch.backends.cuda.matmul.allow_tf32 = False
     plain = CompiledTrainStep(_step(opt), "cuda", "float32")
     graph = CompiledTrainStep(_step(opt), "cuda", "float32", graph=True, warmup=2)
-    monkeypatch.setenv("TRUESTAR_MULTI_OUTPUT", "0")
+    monkeypatch.setattr("truestar.compiler.lower.MULTI_OUTPUT", "0")
     unfused = CompiledTrainStep(_step(opt), "cuda", "float32", graph=True, warmup=2)
-    monkeypatch.delenv("TRUESTAR_MULTI_OUTPUT")
+    monkeypatch.setattr("truestar.compiler.lower.MULTI_OUTPUT", "1")
     assert len(_multi_steps(graph.cp)) == 6 and _multi_steps(unfused.cp) == []
     for k in range(6):
         x, y = _batch(seed=k)

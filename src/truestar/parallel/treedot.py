@@ -30,9 +30,15 @@ on N. So tp = 1, 2, 4, ... up to B give bitwise the same outputs (and tp = 1 is 
 layer on this tree), checked against a float64 reference within a derived bound (``check_linear``).
 
 Entries per rank: with a float32 exchange a rank merges its groups into one root (``parts`` 1); with a
-16 bit exchange it sends one rounded root per block it holds. ``split`` (small outputs, decode) sends
+16 bit exchange it sends one rounded root per block it holds while it holds 2 blocks or fewer, and from
+4 blocks up the float32 root of its blocks (the canonical tree's own intermediate: 4 bytes per output
+instead of 2 per block). ``split`` (small outputs, decode) sends
 one float32 sum per group instead so the GEMM grid has G / tp times more programs; the finish then
 walks the in block levels and the rounding itself. Every choice gives the same bits.
+
+A whole layer at many rows (``pieces``) runs as G / 2 entries of two groups each and the finish kernel,
+which is the tree a tp = G / 2 row layer walks on one GPU: a program that holds 4 or more partial sums
+needs a slower tile, one that holds 2 does not. Same bits again.
 
 The gate and up projections of a gated MLP run as one column GEMM over an interleaved weight (columns
 in runs of ``HALF`` gate then ``HALF`` up features) whose epilogue applies silu(gate) * up in float32
@@ -60,6 +66,17 @@ DTYPES = {torch.bfloat16: "bf16", torch.float16: "fp16", torch.float32: "fp32"}
 TL = {"bf16": "tl.bfloat16", "fp16": "tl.float16", "fp32": "tl.float32"}
 # tile configs (BM, BN, warps, stages): only the speed changes with them, never a bit (tested)
 TILES = {"small": (16, 64, 4, 4), "mid": (64, 128, 4, 4), "large": (128, 128, 8, 3), "deep": (64, 128, 8, 3)}
+# Study tiles (never picked by default): a wider K step per loop iteration, for 16 bit inputs (float32
+# keeps its own K step). One tl.dot over BK = 64 is the tensor core's k16 steps chained into the same
+# accumulator in the same order as two BK = 32 dots, so the bits are expected to stay; tests/test_treedot.py and scripts/tree_tile_study.py check every
+# one against the default before any is used (BK_TILE gives a tile's own K step).
+TILES.update({"large_k64": (128, 128, 8, 3), "mid_k64": (64, 128, 4, 3), "deep_k64": (64, 128, 8, 3),
+              "wide_k64": (128, 256, 8, 3)})
+# Study tiles for many rows (never picked by default): deeper pipeline, taller, smaller.
+TILES.update({"deep_s4": (64, 128, 8, 4), "tall": (128, 64, 8, 3), "sq64": (64, 64, 4, 4),
+              "mid_s3": (64, 128, 4, 3)})
+PIECES_MIN_M = 256   # a whole layer from this many rows runs in pieces (see the module text)
+BK_TILE = {"large_k64": 64, "mid_k64": 64, "deep_k64": 64, "wide_k64": 64}
 
 
 class TreeDotError(ValueError):
@@ -285,7 +302,7 @@ def _tile(m: int, eg: int, tile: Optional[str]) -> Tuple[int, int, int, int]:
 def gemm(a: torch.Tensor, w: torch.Tensor, canon: Canon, *, local_groups: Optional[int] = None,
          parts: int = 1, bias: Optional[torch.Tensor] = None, gated: bool = False,
          out_dtype: Optional[torch.dtype] = None, scatter: int = 0, tile: Optional[str] = None,
-         out: Optional[torch.Tensor] = None) -> torch.Tensor:
+         out: Optional[torch.Tensor] = None, pieces: Optional[int] = None) -> torch.Tensor:
     """a [M, Kl] times w [N, Kl]^T on the canonical tree, Kl = local_groups * group size.
 
     With ``local_groups`` equal to canon.groups (the default) this is a whole layer: every group, the
@@ -293,6 +310,8 @@ def gemm(a: torch.Tensor, w: torch.Tensor, canon: Canon, *, local_groups: Option
     is a row rank's piece: ``parts`` entries, each the tree root of local_groups / parts consecutive
     groups, float32 unless an entry is exactly one block of a 16 bit exchange (then rounded to it),
     as [parts, M, N]; with ``scatter`` = tp in the all to all send layout [tp, parts, ceil(M / tp), N].
+    ``pieces`` (whole layers only): the layer as that many entries and the finish kernel, the same bits;
+    None picks G / 2 from PIECES_MIN_M rows when no tile is named, else 1.
     """
     m, kl = a.shape
     n = w.shape[0]
@@ -313,10 +332,22 @@ def gemm(a: torch.Tensor, w: torch.Tensor, canon: Canon, *, local_groups: Option
         store = torch.float32
     if gated and (not whole or n % (2 * HALF)):
         raise TreeDotError(f"[TS1102] a gated GEMM needs the whole tree and a width divisible by {2 * HALF}")
+    if pieces is None:
+        pieces = lg // 2 if (whole and not gated and tile is None and lg >= 4 and m >= PIECES_MIN_M) else 1
+    if pieces > 1:
+        if not whole or gated or not (_pow2(pieces) and lg % pieces == 0):
+            raise TreeDotError(f"[TS1102] pieces {pieces}: a whole, not gated layer, a power of two dividing {lg} groups")
+        ents = gemm(a, w, canon, local_groups=lg, parts=pieces, tile=tile)
+        return finish(ents, pieces, canon, lg // pieces, ncols=n, bias=bias, out_dtype=store, out=out)
     bm, bn, warps, stages = _tile(m, eg, tile)
+    tk = BK_TILE.get(tile or "")
     if gated and bn % (2 * HALF):
         bn = 2 * HALF
     bk = BK[a.dtype]
+    if tk and gs % tk == 0 and a.dtype != torch.float32:
+        # 16 bit inputs only: a float32 dot runs in ieee mode, where one wide dot is not the narrow
+        # dots chained (a 4x A10G run of the tile test differed at float32, (1, 256, 128))
+        bk = tk
     cfg = (eg, canon.per_block, rnd, TL[DTYPES[a.dtype]], TL[DTYPES[store]], bias is not None, gated,
            gs % bk == 0, scatter > 0, bm, bn, bk, a.dtype == torch.float32)
     k = _load("gemm", cfg, lambda: _gemm_source(cfg), "tdot")
@@ -421,15 +452,19 @@ def row_entries(canon: Canon, tp: int, split: bool) -> Tuple[int, int]:
     lg = canon.groups // tp
     if split:
         return lg, 1
-    parts = 1 if not canon.rounds else max(1, canon.blocks // tp)
+    held = canon.blocks // tp
+    # a 16 bit exchange sends one rounded root per block up to 2 blocks (2 or 4 bytes per output); from
+    # 4 blocks up the float32 root of them (4 bytes, the tree's own intermediate) is fewer bytes
+    parts = 1 if (not canon.rounds or held >= 4) else held
     return parts, lg // parts
 
 
 def row_forward(x: torch.Tensor, w: torch.Tensor, bias: Optional[torch.Tensor], canon: Canon, mover: Optional[Mover],
                 *, split: Optional[bool] = None, scatter: Optional[bool] = None, out_dtype=None,
-                tile: Optional[str] = None) -> torch.Tensor:
+                tile: Optional[str] = None, chunks: Optional[int] = None) -> torch.Tensor:
     """A row parallel layer: x [M, K / tp] (this rank's features) and w [N, K / tp]; returns the
-    full [M, N] on every rank, bitwise the one GPU layer's output."""
+    full [M, N] on every rank, bitwise the one GPU layer's output. ``chunks`` row pieces overlap one
+    piece's GEMM with the last piece's exchange (default 4 from 1024 rows when they divide)."""
     tp = 1 if mover is None else mover.tp
     m = x.shape[0]
     n = w.shape[0]
@@ -448,6 +483,10 @@ def row_forward(x: torch.Tensor, w: torch.Tensor, bias: Optional[torch.Tensor], 
         allent = torch.empty((tp * parts, m, n), dtype=ent.dtype, device=x.device)
         mover.gather(ent, allent)
         return finish(allent, tp * parts, canon, eg, ncols=n, bias=bias, out_dtype=out_dtype)
+    if chunks is None:
+        chunks = 4 if (m >= 1024 and m % (4 * tp) == 0) else 1
+    if chunks > 1 and m % (chunks * tp) == 0:
+        return _row_pipelined(x, w, bias, canon, mover, chunks, out_dtype, tile)
     rows = -(-m // tp)
     send = gemm(x, w, canon, local_groups=lg, parts=parts, scatter=tp, tile=tile)
     recv = torch.empty_like(send)
@@ -456,6 +495,40 @@ def row_forward(x: torch.Tensor, w: torch.Tensor, bias: Optional[torch.Tensor], 
     full = torch.empty((tp * rows, n), dtype=out_dtype, device=x.device)
     mover.gather(mine, full)
     return full[:m]
+
+
+def _row_pipelined(x, w, bias, canon: Canon, mover: Mover, chunks: int, out_dtype, tile) -> torch.Tensor:
+    """The row layer in ``chunks`` row pieces: piece c's GEMM runs while piece c - 1's all to all does,
+    then piece c - 1 is finished and its all gather starts. A row's bits do not depend on the other
+    rows, so the output is bitwise the one call's."""
+    tp = mover.tp
+    m, n = x.shape[0], w.shape[0]
+    mc = m // chunks
+    rows = mc // tp
+    lg = canon.groups // tp
+    parts, eg = row_entries(canon, tp, False)
+    y = torch.empty((m, n), dtype=out_dtype, device=x.device)
+    keep, gathers = [], []
+
+    def land(c, work, recv):
+        work.wait()
+        mine = finish(recv.view(tp * parts, rows, n), tp * parts, canon, eg, ncols=n, bias=bias, out_dtype=out_dtype)
+        keep.append(mine)
+        gathers.append(mover.gather(mine, y[c * mc:(c + 1) * mc], async_op=True))
+
+    prev = None
+    for c in range(chunks):
+        send = gemm(x[c * mc:(c + 1) * mc], w, canon, local_groups=lg, parts=parts, scatter=tp, tile=tile)
+        recv = torch.empty_like(send)
+        keep.append(send)
+        work = mover.exchange(send, recv, async_op=True)
+        if prev is not None:
+            land(*prev)
+        prev = (c, work, recv)
+    land(*prev)
+    for g in gathers:
+        g.wait()
+    return y
 
 
 def simulate_row(x_full: torch.Tensor, w_full: torch.Tensor, bias, canon: Canon, tp: int, *, split: bool = False,
@@ -546,6 +619,82 @@ class TreeMLP(torch.nn.Module):
         for g in gathers:
             g.wait()
         return y
+
+
+class TreeLinear(torch.nn.Module):
+    """One rank's piece of one tensor parallel linear layer on the canonical tree, built from the full
+    weight [N, K] (and bias [N]).
+
+    ``kind="row"``: the rank holds input features r K / tp to (r + 1) K / tp - 1, takes x [..., K / tp]
+    and returns the full [..., N] on every rank, bitwise the one GPU layer (``row_forward``).
+    ``kind="column"``: the rank holds output features r N / tp to (r + 1) N / tp - 1, takes the full
+    x [..., K] and returns its own columns [..., N / tp], bitwise those columns of the one GPU layer
+    (no bytes move). The pair is the attention projections' layout (q, k, v column, the output row)
+    and the plain MLP's (up column, down row)."""
+
+    def __init__(self, weight: torch.Tensor, bias: Optional[torch.Tensor] = None, *, kind: str = "row",
+                 tp: int = 1, rank: int = 0, mover: Optional[Mover] = None, canon: Canon = Canon()) -> None:
+        super().__init__()
+        n, k = weight.shape
+        if kind not in ("row", "column"):
+            raise TreeDotError(f"[TS1102] kind {kind!r}: a tree layer is 'row' or 'column'")
+        if kind == "row" and tp > 1 and (mover is None or mover.tp != tp):
+            raise TreeDotError(f"[TS1102] a row layer at tp {tp} needs a mover with {tp} ranks")
+        if kind == "row":
+            canon.validate(k, tp, "row layer")
+            kl = k // tp
+            self.weight = weight[:, rank * kl:(rank + 1) * kl].contiguous()
+            self.bias = bias
+        else:
+            canon.validate(k, 1, "column layer")
+            if n % tp:
+                raise TreeDotError(f"[TS1102] {n} output features do not split into {tp} column pieces")
+            nl = n // tp
+            self.weight = weight[rank * nl:(rank + 1) * nl].contiguous()
+            self.bias = None if bias is None else bias[rank * nl:(rank + 1) * nl].contiguous()
+        self.kind, self.tp, self.rank, self.mover, self.canon = kind, tp, rank, mover, canon
+
+    def forward(self, x: torch.Tensor, **kw) -> torch.Tensor:
+        """The row layer's full output, or the column layer's own columns (see the class)."""
+        shape = x.shape
+        x2 = x.reshape(-1, shape[-1])
+        if self.kind == "row":
+            y = row_forward(x2, self.weight, self.bias, self.canon, self.mover if self.tp > 1 else None, **kw)
+        else:
+            y = gemm(x2, self.weight, self.canon, bias=self.bias, tile=kw.get("tile"))
+        return y.reshape(*shape[:-1], y.shape[-1])
+
+
+def capture(fn, x: torch.Tensor, *, warm: int = 3):
+    """``fn`` (a tree layer or ``TreeMLP`` call, collectives included) recorded once as a CUDA graph for
+    inputs shaped like ``x``; returns ``run(inp)``, which copies inp into the graph's input and replays
+    it. The replay launches the same kernels with the same arguments, so its bits are those of
+    ``fn(inp)``; it removes the host cost of the Python layers (at 16 rows most of a call).
+
+    The output tensor is the graph's own and is overwritten by the next replay: copy it to keep it.
+    Every rank of a tensor parallel group captures together (the collectives are recorded on each)."""
+    if x.device.type != "cuda":
+        raise TreeDotError("[TS1102] capture records a CUDA graph: the input must be on a CUDA device")
+    static_x = x.detach().clone()
+    side = torch.cuda.Stream(device=x.device)
+    side.wait_stream(torch.cuda.current_stream(x.device))
+    with torch.cuda.stream(side):
+        for _ in range(warm):          # compile and load every kernel outside the capture
+            fn(static_x)
+    torch.cuda.current_stream(x.device).wait_stream(side)
+    torch.cuda.synchronize(x.device)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        static_y = fn(static_x)
+
+    def run(inp: torch.Tensor) -> torch.Tensor:
+        if inp.data_ptr() != static_x.data_ptr():
+            static_x.copy_(inp)
+        graph.replay()
+        return static_y
+
+    run.graph, run.static_x, run.static_y = graph, static_x, static_y
+    return run
 
 
 # ----------------------------------------------------------------------------- float64 check

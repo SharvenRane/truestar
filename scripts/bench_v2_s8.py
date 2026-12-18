@@ -37,9 +37,11 @@ Sides:
   the no CUDA graph mode there (as moe_routed_bench.py's hf_compile), named in the notes, not an error.
 * JAX: ``jit`` (jax.lax.ragged_dot routed MoE) and ``jit_dense_gated`` (all experts, top k gate weighted
   einsum: the same output); float32 rows time both under precision "highest" and under "tensorfloat32"
-  (``jit_tf32``, ``jit_tf32_dense_gated``). The JAX child takes XLA_PYTHON_CLIENT_MEM_FRACTION 0.92 (JAX
+  (``jit_tf32``, ``jit_tf32_dense_gated``). The JAX child takes XLA_PYTHON_CLIENT_MEM_FRACTION 0.95 (JAX
   alone on the GPU in its own process; the default 0.75 pool left a quarter of the card unused), unless
-  the caller set it. On sm_89 ragged_dot lowers to one dense GEMM per group over all rows (it gathers an
+  the caller set it (bench_v2_common.jax_memory_env). Every framework child runs its short rows in one
+  process and each long row (T 4096 and above) in a process of its own (bench_v2_common
+  row_process_commands), so a long row starts on a fresh allocator. On sm_89 ragged_dot lowers to one dense GEMM per group over all rows (it gathers an
   [E, T*k, H] input: 32 GiB for Qwen3 T8192 float32), so the largest Qwen3 rows can still run out of
   memory: that is JAX's own limit and stays an error row.
 
@@ -62,7 +64,8 @@ sys.path.insert(0, HERE)
 import bench_v2_common as C  # noqa: E402  (Out.row writes each side's "raw" round values and its preflight)
 
 FAMILIES = {"mixtral": (8, 2, 1024, 3584), "qwen3": (64, 8, 2048, 768)}   # E, k, H, I
-JAX_MEM_FRACTION = "0.92"
+JAX_MEM_FRACTION = C.JAX_MEM_FRACTION
+LONG_T = 4096     # the rows whose working set nears the card; each runs in its own process
 COMPILE_MODES = ("max-autotune", "max-autotune + cudagraph_mark_step_begin", "max-autotune-no-cudagraphs")
 
 # ----------------------------------------------------------------------------- row lists
@@ -90,8 +93,21 @@ def all_rows(sets):
     return rows
 
 
-def selected(rows, rows_filter):
-    return [r for r in rows if not rows_filter or rows_filter in r[4]]
+def selected(rows, rows_filter, span=None, row_key=None):
+    """The rows one process takes: the ``--rows`` filter, then its ``--span`` / ``--row-key`` (the key of
+    a row is its label)."""
+    return [r for r in rows if (not rows_filter or rows_filter in r[4])
+            and C.row_wanted(span, row_key, r[4], r[2] >= LONG_T)]
+
+
+def framework_commands(python, script, framework, sets, out, rows=""):
+    """Every process of one framework child: the short rows in one, then one per long row; the same split
+    for every framework."""
+    base = [python, script, "--framework", framework, "--sets", ",".join(sorted(sets)), "--out", out]
+    base += ["--rows", rows] if rows else []
+    plan = selected(all_rows(sets), rows)
+    return C.row_process_commands(base, [r[4] for r in plan if r[2] >= LONG_T],
+                                  short=any(r[2] < LONG_T for r in plan))
 
 
 # ----------------------------------------------------------------------------- inputs (numpy, shared)
@@ -151,18 +167,20 @@ def row_err(got, ref):
 def jax_env():
     """The JAX child's memory pool: XLA_PYTHON_CLIENT_MEM_FRACTION JAX_MEM_FRACTION unless set by the
     caller. Returns the value in force (set before jax is imported)."""
-    os.environ.setdefault("XLA_PYTHON_CLIENT_MEM_FRACTION", JAX_MEM_FRACTION)
-    return os.environ["XLA_PYTHON_CLIENT_MEM_FRACTION"]
+    return C.jax_memory_env(JAX_MEM_FRACTION)
 
 
 # ----------------------------------------------------------------------------- JAX
 
 
-def run_jax(out, sets, rows_filter):
+def run_jax(out, sets, rows_filter, span=None, row_key=None):
     memfrac = jax_env()
+    proc = C.LONG_ROW_NOTE if row_key else (C.SHORT_ROWS_NOTE if span == "short" else "one process for every row")
+    memfl = "; ".join(f"{k}={v}" for k, v in C.jax_memory_flags().items() if k != "XLA_PYTHON_CLIENT_MEM_FRACTION")
     import jax
     import jax.numpy as jnp
     from jax import lax
+    C.jax_on_gpu(jax)      # a CPU fallback writes no JAX row
 
     def make(fam, T, jdt, mode="ragged"):
         E, k, H, I = FAMILIES[fam]
@@ -211,7 +229,7 @@ def run_jax(out, sets, rows_filter):
     smallest = {}
     for set_, fam, T, dt, lab in rows:
         smallest.setdefault((set_, fam, dt), T)
-    for set_, fam, T, dt, lab in selected(rows, rows_filter):
+    for set_, fam, T, dt, lab in selected(rows, rows_filter, span, row_key):
         E, k, H, I = FAMILIES[fam]
         wr, gu, dn = np_weights(fam)
         x_np, cot_np = np_inputs(T, H)
@@ -229,7 +247,8 @@ def run_jax(out, sets, rows_filter):
             flags = ((f"jax.lax.ragged_dot routed MoE (stable argsort by expert, bincount group sizes), jit; "
                       if mode == "ragged" else
                       "dense gated MoE (all experts, top k gate weights, jnp.einsum), jit; ")
-                     + f"default_matmul_precision={prec}; XLA_PYTHON_CLIENT_MEM_FRACTION={memfrac}")
+                     + f"default_matmul_precision={prec}; XLA_PYTHON_CLIENT_MEM_FRACTION={memfrac}"
+                     + (f"; {memfl}" if memfl else "") + f"; {proc}")
             chk = {}
             try:
                 o = jax.block_until_ready(f_f(x, jwr, w1, w2))
@@ -372,14 +391,14 @@ def segments(f):
     return g
 
 
-def run_torch_like(out, fw, sets, rows_filter):
+def run_torch_like(out, fw, sets, rows_filter, span=None, row_key=None):
     import torch
     torch.backends.cuda.matmul.allow_tf32 = False
     torch.backends.cudnn.allow_tf32 = False
     torch.set_float32_matmul_precision("highest")
     import moe_routed_bench as MB      # sibling script: transformers block builder, compiled_side, Truestar sides
     dev = "cuda"
-    for set_, fam, T, dt, lab in selected(all_rows(sets), rows_filter):
+    for set_, fam, T, dt, lab in selected(all_rows(sets), rows_filter, span, row_key):
         MB._fresh_compile()
         E, k, H, I = FAMILIES[fam]
         tdt = getattr(torch, dt)
@@ -561,13 +580,20 @@ def main():
     ap.add_argument("--sets", default="ts,pt,jx")
     ap.add_argument("--out", required=True)
     ap.add_argument("--rows", default="")
+    ap.add_argument("--span", default=None, choices=C.SPANS,
+                    help="short = only the rows below T %d in this process, all = every row in this process; "
+                         "unset (and no --row-key): the short rows process, then one process per long row" % LONG_T)
+    ap.add_argument("--row-key", default=None, help="run only this row (its label) in this process")
     a = ap.parse_args()
     sets = set(a.sets.split(","))
+    if a.span is None and a.row_key is None:
+        sys.exit(C.run_row_processes(framework_commands(sys.executable, os.path.abspath(__file__), a.framework,
+                                                        sets, a.out, a.rows)))
     out = C.Out(a.out, "S8", a.framework)
     if a.framework == "jax":
-        run_jax(out, sets, a.rows)
+        run_jax(out, sets, a.rows, a.span, a.row_key)
     else:
-        run_torch_like(out, a.framework, sets, a.rows)
+        run_torch_like(out, a.framework, sets, a.rows, a.span, a.row_key)
 
 
 if __name__ == "__main__":

@@ -64,8 +64,11 @@ the outputs are at least OWN_POOL_MIN bytes (below that the copy takes microseco
 slot would cost a segment each), a slot is recorded in a CUDA graph memory pool of its own instead,
 with no copy: it returns the graph's own output memory. No other recording uses that pool, so only
 this slot's own replays write it, and a slot is replayed only while it is free (as above). An
-output that is not memory of that pool (an input buffer or a constant returned as it is), or that
-shares its storage with an earlier output, is still copied, into memory of that pool. The slot is
+output that is not memory of that pool (an input buffer or a constant returned as it is) is still
+copied, into memory of that pool. Outputs that are views of one storage of the pool (the dq, dk and
+dv of a stacked attention gradient) are returned as those views, as the call without a graph returns
+them: a reference to any one counts on the shared storage, so the slot is busy (until 2026-12-16
+they were copied, 0.14 ms of a 1.8 ms attention step on an L40S). The slot is
 checked bitwise against the first recording as before. A program whose whole working set is at most
 OWN_POOL_SMALL bytes takes slots of their own too, whatever its outputs (a decode step returns a few
 KiB, and the copy into a slot's buffers was a launch of 1.7 to 3.5 us per call on an L40S; each such
@@ -344,6 +347,8 @@ class GraphedProgram:
                 raise CaptureError(f"[TS802] graphed(): input {i} is bound by address and must already be "
                                    f"{str(want).replace('torch.', '')} (the dtype the program stores it in), "
                                    f"got {str(inputs[i].dtype).replace('torch.', '')}", code="TS802")
+        if cp.__dict__.get("_deferred") or cp.__dict__.get("_image") is not None:
+            cp._image_off()     # a graph records the plan: no program image answers its first call
         before = self._keep_updated(inputs, None)
         outs = cp(list(inputs), update=self.update or None)
         after = self._keep_updated(inputs, outs)
@@ -434,6 +439,9 @@ class GraphedProgram:
         rt.pending, rt.checked = [], {}
         from .runtime import update_targets
         rt.update = update_targets(cp.plan, self.update)
+        # a fresh flag arena for this run: its one byte index verdicts then sit side by side from
+        # the arena's start (runtime._flag_slot), not split where an earlier call's run left off
+        rt.flag_arena = None
         try:
             outs = cp.plan.run(list(static_in), rt, own=False)
             # an update the plan could not alias in place ends, in the ordinary call, with a copy into
@@ -448,6 +456,7 @@ class GraphedProgram:
         finally:
             rt.update = {}
             rt.chk = None
+            rt.flag_arena = None      # the run's arena (maybe graph memory) is never handed to a later call
         pending, rt.pending, rt.checked = rt.pending, [], {}
         return outs, pending
 
@@ -504,7 +513,8 @@ class GraphedProgram:
         own_pool = share is not None and self._own_pool_fits(share, outs1, upd_outs)
         slot = ({j: torch.empty_like(o) for j, o in enumerate(outs1) if j not in upd_outs}
                 if share is not None and not own_pool else None)
-        rt = cp._bound[tuple([t.shape for t in inputs])]
+        bkey = tuple([t.shape for t in inputs])
+        rt = cp._bound.get(bkey) or cp._bind(inputs, bkey)   # a program image answered the first call unbound
         mode = rt.mode
         rt.mode = "off"
 
@@ -547,21 +557,20 @@ class GraphedProgram:
                     finally:
                         rt.after_step = None
                     if own_pool:
-                        # outputs that are this pool's own memory are returned as they are; any other
-                        # (an input buffer, a constant, a storage an earlier output already has) is
-                        # copied, into memory of this pool
+                        # outputs that are this pool's own memory are returned as they are, also views
+                        # of one storage (the dq, dk and dv of a stacked attention gradient): the call
+                        # without a graph returns them as the same views, and a reference to any of
+                        # them counts on the shared storage, so every hand of the slot sees it (_free).
+                        # Any other output (an input buffer, a constant) is copied, into this pool
                         mine = _pool_ranges(pool)
-                        seen = set()
                         for j in sorted(j for j in range(len(outs_g)) if j not in upd_outs):
                             o = outs_g[j]
                             sp = o.untyped_storage().data_ptr()
-                            if sp in seen or not any(a <= sp < b for a, b in mine):
+                            if not any(a <= sp < b for a, b in mine):
                                 c = torch.empty_like(o)
                                 c.copy_(o)
                                 outs_g[j] = c
-                                sp = c.untyped_storage().data_ptr()
                                 self.slot_copied += 1
-                            seen.add(sp)
                     elif slot:
                         js = sorted(slot)
                         _copy_all([slot[j] for j in js], [outs_g[j] for j in js])
@@ -648,7 +657,9 @@ class GraphedProgram:
         ws = share.ws
         if ws is None:
             return False
-        out = sum(o.untyped_storage().nbytes() for j, o in enumerate(outs1) if j not in upd_outs)
+        sts = {o.untyped_storage().data_ptr(): o.untyped_storage().nbytes()
+               for j, o in enumerate(outs1) if j not in upd_outs}     # views of one storage count once
+        out = sum(sts.values())
         if out >= OWN_POOL_MIN and ws - out <= OWN_POOL_SLACK * out:
             return True
         return out > 0 and ws <= OWN_POOL_SMALL     # a small working set: a pool per slot costs little
@@ -890,7 +901,8 @@ class GraphedProgram:
     def _located(self, e, inputs):
         """A sentinel fired in a replay: the ordinary locate run on these inputs names the op."""
         cp = self.cp
-        rt = cp._bound[tuple([t.shape for t in inputs])]
+        bkey = tuple([t.shape for t in inputs])
+        rt = cp._bound.get(bkey) or cp._bind(inputs, bkey)   # a program image answered the first call unbound
         rt.chk = e.chk
         e.chk.flags = e.flags[0]
         try:

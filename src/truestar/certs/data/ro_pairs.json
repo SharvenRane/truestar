@@ -1,0 +1,51 @@
+{
+  "schema": "truestar.errcert",
+  "version": 1,
+  "id": "ro_pairs",
+  "title": "Certificate constants of the round once float32 pairs (exp, log, erf, tanh, rsqrt, sigmoid): the derived pair bound D is covered by the constant _ro_sure charges",
+  "claim": "A fast pair returns h + l with |h + l - f| <= D |f| on its certified range (D proven by kernel/pairbound.py for the generated pair source on record). When _ro_sure(h, l, B) passes, |l| < 2^-24 |h|, so |f - (h + l)| <= D (1 + u) / (1 - D) |h|; the certificate proves this is at most B (1 - 2^-24) |h|, the part of the half spacing the test leaves after |l|, with B the constant the generated source charges (the smaller of FAST_BOUND and DERIVED_CERT, so both TRUESTAR_RO_BOUNDS modes). Then f lies strictly inside the rounding interval of h on l's side, and on the other side within B |h| <= 2^-26 |h|, below the smaller half spacing 2^-25 |h|: RN32(f) = h. For rsqrt and sigmoid, f is the value at the reduced argument (rsqrt(m), sigmoid(x) 2^k) and the result h 2^-j, h 2^-k is an exact power of two scaling.",
+  "assumptions": [
+    "D is the bound kernel/pairbound.py derives in exact rational arithmetic for the pair source whose SHA256 pairbound.RECORDED holds (the link refuses another source; the slow tests of tests/test_pairbound.py rerun the derivation and compare)",
+    "h is a normal float32 with |h| >= 2^-101 (the certificate's exponent test) and |h| B is normal, so RN(|h| B) >= B (1 - 2^-24) |h| (the link's slack)",
+    "float32 additions and multiplications of _ro_sure round to nearest; RN is monotone and keeps the power of two hs"
+  ],
+  "basis": ["src/truestar/kernel/roundonce.py _SURE_TRITON and the _fast_triton_<f> wrappers", "src/truestar/kernel/pairbound.py certificate_covers (the same lemma, in Python)"],
+  "grid": {"case": ["exp", "log", "erf", "tanh", "rsqrt", "sigmoid"]},
+  "code": {
+    "D_exp": "truestar.kernel.pairbound:RECORDED.exp.bound",
+    "D_log": "truestar.kernel.pairbound:RECORDED.log.bound",
+    "D_erf": "truestar.kernel.pairbound:RECORDED.erf.bound",
+    "D_tanh": "truestar.kernel.pairbound:RECORDED.tanh.bound",
+    "D_rsqrt": "truestar.kernel.pairbound:RECORDED.rsqrt.bound",
+    "D_sigmoid": "truestar.kernel.pairbound:RECORDED.sigmoid.bound"
+  },
+  "cases": {
+    "exp": {"D": "D_exp"},
+    "log": {"D": "D_log"},
+    "erf": {"D": "D_erf"},
+    "tanh": {"D": "D_tanh"},
+    "rsqrt": {"D": "D_rsqrt"},
+    "sigmoid": {"D": "D_sigmoid"}
+  },
+  "let": [["u", "pow2(-24)"]],
+  "scales": {"H": "|h|"},
+  "model": [
+    {"name": "h", "op": "exact", "note": "the pair's float32 head"},
+    {"name": "l", "op": "exact", "note": "the pair's float32 tail"},
+    {"name": "s", "op": "add", "args": ["h", "l"], "note": "the pair's value h + l"},
+    {"name": "f", "op": "exact", "note": "the exact function value (at the reduced argument for rsqrt and sigmoid)"}
+  ],
+  "hypotheses": [
+    {"id": "h_pair", "fact": ["rel", "s", "f"], "bound": {"1": "D"},
+     "why": "the derived pair bound: pairbound.derive over every piece of the certified range, recorded in pairbound.RECORDED for this pair source"},
+    {"id": "h_h", "fact": ["abs", "h"], "bound": {"H": 1}, "why": "H is |h|"},
+    {"id": "h_l", "fact": ["abs", "l"], "bound": {"H": "u"},
+     "why": "the certified path: _ro_sure passes only if RN(|l| + RN(|h| B)) < hs, and |l| is at most that sum while hs, a half spacing of h, is at most 2^-24 |h|"}
+  ],
+  "steps": [
+    {"id": "a_s", "rule": "abs_add", "uses": ["h_h", "h_l"], "args": {"a": "s"}, "fact": ["abs", "s"], "bound": {"H": "1 + u"}},
+    {"id": "r_inv", "rule": "rel_invert", "uses": ["h_pair"], "fact": ["rel", "f", "s"], "bound": {"1": "D / (1 - D)"}},
+    {"id": "e_fs", "rule": "rel_dist", "uses": ["r_inv", "a_s"], "fact": ["dist", "f", "s"], "bound": {"H": "D * (1 + u) / (1 - D)"}}
+  ],
+  "conclusion": {"fact": ["dist", "f", "s"], "link": "roundonce.pair_cert", "cover": "dominate"}
+}

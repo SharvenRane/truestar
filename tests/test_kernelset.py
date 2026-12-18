@@ -56,6 +56,65 @@ def test_id_moves_with_bit_code_only(tmp_path):
     assert kernelset_id(str(root)) != base
 
 
+class _FrozenStat:
+    """os for kernelset with stat frozen at given mtime and ctime: a filesystem whose timestamps do
+    not move between two writes (E2B's ext4 kept st_mtime_ns over 194 of 200 same size rewrites)."""
+
+    def __init__(self, at_ns):
+        self.at_ns = at_ns
+
+    def __getattr__(self, name):
+        return getattr(os, name)
+
+    def stat(self, path, *a, **k):
+        import types
+        s = os.stat(path, *a, **k)
+        return types.SimpleNamespace(st_size=s.st_size, st_mtime_ns=self.at_ns, st_ctime_ns=self.at_ns,
+                                     st_ino=s.st_ino, st_dev=s.st_dev, st_mode=s.st_mode)
+
+
+def test_a_rewrite_that_keeps_the_stat_still_moves_the_id(tmp_path, monkeypatch):
+    """Fail before (12-16, E2B): the digest cache was keyed on (size, mtime), so a same size rewrite
+    inside one timestamp tick served the old digest and the ID did not move
+    (test_id_moves_with_bit_code_only failed on E2B alone). A file changed within SETTLE_NS of its read
+    is now hashed again on every call."""
+    import time
+    from truestar import kernelset
+    monkeypatch.setattr(kernelset, "os", _FrozenStat(time.time_ns()))
+    root = _fake_package(tmp_path)
+    base = kernelset.kernelset_id(str(root))
+    (root / "kernel" / "gemm.py").write_text('"""GEMM."""\nBLOCK = 32\n', encoding="utf-8")     # same size
+    assert kernelset.kernelset_id(str(root)) != base
+    (root / "kernel" / "aotlib" / "k.json").write_text('{"cubin": "01"}', encoding="utf-8")
+    moved = kernelset.kernelset_id(str(root))
+    (root / "kernel" / "aotlib" / "k.json").write_text('{"cubin": "00"}', encoding="utf-8")
+    assert kernelset.kernelset_id(str(root)) not in (base, moved)
+
+
+def test_a_settled_stat_is_not_read_again(tmp_path, monkeypatch):
+    """The speedup stays: a file last changed long before it was read is hashed once per stat."""
+    import builtins
+    import time
+    from truestar import kernelset
+    monkeypatch.setattr(kernelset, "os", _FrozenStat(time.time_ns() - 3600 * 10 ** 9))
+    root = _fake_package(tmp_path)
+    first = kernelset.kernelset_id(str(root))
+    opened = []
+    monkeypatch.setattr(kernelset, "open", lambda p, *a, **k: opened.append(p) or builtins.open(p, *a, **k),
+                        raising=False)
+    assert kernelset.kernelset_id(str(root)) == first and not opened
+
+
+def test_a_same_size_rewrite_on_this_filesystem_moves_the_id(tmp_path):
+    """The same without any stand in: write, rewrite at once with the same size, as fast as possible."""
+    from truestar.kernelset import kernelset_id
+    root = _fake_package(tmp_path)
+    for k in range(20):
+        a = kernelset_id(str(root))
+        (root / "kernel" / "gemm.py").write_text(f'"""GEMM."""\nBLOCK = {10 + k}\n', encoding="utf-8")
+        assert kernelset_id(str(root)) != a, k
+
+
 def test_id_is_the_same_for_crlf_and_lf_data_files(tmp_path):
     """A Windows checkout (git autocrlf) writes text data files with CRLF; the wheel has LF. Both are one
     kernel set. A binary file (a NUL byte) is hashed as it is. Fail before: windows CI, the CLI run from the

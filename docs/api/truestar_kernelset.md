@@ -37,7 +37,7 @@ same Python minor version (the record names it). Scope: the tuning cache's conte
 installed torch, Triton and driver are not in the ID; the run manifest records those separately.
 ```
 
-11 public names, 11 with a docstring.
+13 public names, 13 with a docstring.
 
 | name | kind | first line |
 |---|---|---|
@@ -45,6 +45,8 @@ installed torch, Triton and driver are not in the ID; the run manifest records t
 | [`source_digest`](#source_digest) | function | sha256 of a Python source's syntax tree, docstrings dropped (comments and layout never count). |
 | [`package_root`](#package_root) | function | The directory of the installed ``truestar`` package. |
 | [`is_bit_path`](#is_bit_path) | function | Whether a path relative to the package (forward slashes) is bit deciding code. |
+| [`stat_key`](#stat_key) | function | The stat fields a cached digest is keyed on: size, mtime, ctime, inode, device (in ns where |
+| [`stat_settled`](#stat_settled) | function | True when the file's last change (mtime and ctime) is more than SETTLE_NS before |
 | [`parts`](#parts) | function | {path relative to the package: digest} of every bit deciding file, sorted by path. |
 | [`kernelset_id`](#kernelset_id) | function | The kernel set ID: sha256 of the canonical list of the bit deciding files and their digests. |
 | [`bit_settings`](#bit_settings) | function | The gate: which settings of this process can change the bits. |
@@ -106,6 +108,32 @@ Returns:
     False for a path under :data:`NOT_BITS`, True otherwise.
 ```
 
+## stat_key
+
+function: `stat_key(st)`
+
+```text
+The stat fields a cached digest is keyed on: size, mtime, ctime, inode, device (in ns where
+the field has them). ctime catches a rewrite whose mtime was set back (utime moves ctime).
+
+Args:
+    st: the os.stat result of the file.
+```
+
+## stat_settled
+
+function: `stat_settled(st, read_at_ns)`
+
+```text
+True when the file's last change (mtime and ctime) is more than SETTLE_NS before
+``read_at_ns`` (a time.time_ns() taken before the file was read): any later write then gives
+another stat, so the stat may stand for the content read.
+
+Args:
+    st: the os.stat result of the file.
+    read_at_ns: time.time_ns() taken before the file was read.
+```
+
 ## parts
 
 function: `parts(root=None)`
@@ -148,7 +176,8 @@ Args:
 Returns:
     ``{"settings": {name: value}, "unknown": [names]}``: the set TRUESTAR_ switches whose table row
     says they change the outputs (``other`` or ``unproven``) and whose value is not the default,
-    and the TRUESTAR_ names no table row knows.
+    and the TRUESTAR_ names no table row knows. The benchmark harness's names
+    (switches.harness) are neither: they are its bookkeeping, not switches.
 ```
 
 ## effective_id

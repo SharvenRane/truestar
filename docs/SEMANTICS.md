@@ -678,7 +678,7 @@ setting.
   where the correctly rounded value is `1 + 2^-10`.
 - **[SEM-MATMUL-7]** Compiled CPU special values: a NaN product, `inf * 0`, or `+inf` and `-inf`
   in one sum give NaN (stored as the canonical quiet NaN 0x7FC00000 by the row forms; the plain loop
-  nests of `TRUESTAR_CPU_TILE=0` keep the hardware's NaN). A sum whose products are all ±0 is +0,
+  nests of `kernel.cpu_backend.TILE = False` keep the hardware's NaN). A sum whose products are all ±0 is +0,
   never -0. A partial sum beyond the float32 range is ±inf and stays so (`max + max - max` gives
   `+inf`; under `TRUESTAR_CPU_ACC=float64` partial sums stay finite in float64 and it gives `max`).
   A final sum beyond the float32 range rounds to ±inf, which the first call check passes

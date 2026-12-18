@@ -705,11 +705,13 @@ def one_pass() -> bool:
     return ONE_PASS
 
 
+CE_SCALARS = True
+
+
 def fold_scalars() -> bool:
-    """TRUESTAR_CE_SCALARS=0 computes a mean loss's count and scales with torch ops (seven small
+    """CE_SCALARS False computes a mean loss's count and scales with torch ops (seven small
     launches) instead of one _ce_count launch; the same bits either way."""
-    import os
-    return os.environ.get("TRUESTAR_CE_SCALARS", "1") != "0"
+    return bool(CE_SCALARS)
 
 
 def _lumen_path(x, grads: bool, tf32: bool, out_dtype, logits_dtype, cublas: bool) -> bool:

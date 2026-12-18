@@ -2,9 +2,9 @@
 ``choose_source_orders`` and compiler/lower.py ``Lowering._view_ends_copy``).
 
 * The attention backward's stacked dq, dk and dv are stored in the dim order their layout readers
-  view without a copy (an encoder layer: [3, S, B, H, D]); TRUESTAR_SOURCE_ORDER=0 keeps [3, B, H, S, D].
+  view without a copy (an encoder layer: [3, S, B, H, D]); layout_chain.SOURCE_ORDER off keeps [3, B, H, S, D].
 * A permute and reshape chain over an inlined elementwise value whose last reshape torch cannot view
-  is stored at that reshape by the value's own kernel; TRUESTAR_VIEW_STORE=0 stores the value and copies.
+  is stored at that reshape by the value's own kernel; lower.VIEW_STORE off stores the value and copies.
 
 Every kernel and library step sees the tensors it saw before (shapes and strides), so the losses and
 every carried value are the same bits; only copies of entries are gone."""
@@ -64,11 +64,12 @@ def test_attention_grad_of_an_encoder_layer_is_stored_sequence_first():
     at = [n for n in got.nodes if n.op == "attention"]
     assert len(at) == 1 and at[0].attrs.get("out_order") == [2, 0, 1, 3], [n.attrs for n in at]
     assert all("out_order" not in n.attrs for n in prog.nodes)      # the input program is not edited
-    os.environ["TRUESTAR_SOURCE_ORDER"] = "0"
+    from truestar.compiler import layout_chain
+    layout_chain.SOURCE_ORDER = False
     try:
         assert choose_source_orders(prog) is prog
     finally:
-        del os.environ["TRUESTAR_SOURCE_ORDER"]
+        layout_chain.SOURCE_ORDER = True
 
 
 @gpu
@@ -110,19 +111,19 @@ def _count_copies(cs, monkeypatch, run):
 @gpu
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
 def test_encoder_layer_step_copies_less_with_the_same_bits(dtype, monkeypatch):
-    """Fails before: TRUESTAR_SOURCE_ORDER and TRUESTAR_VIEW_STORE are not read, so the step makes the
+    """Fails before: layout_chain.SOURCE_ORDER and lower.VIEW_STORE are not read, so the step makes the
     same copies either way. After: the three dq, dk, dv copies, the in_proj gradient's copy and the
     attention output's copy are gone, and 3 AdamW steps (every kernel checked against float64 on every call) give the same
     losses and carried values bit for bit. The zero padded sum of dq, dk and dv stays a sum here
-    (TRUESTAR_ZERO_CAT_VIEW=0): as a view it would take those copies away in both builds."""
-    monkeypatch.setenv("TRUESTAR_ZERO_CAT_VIEW", "0")
+    (layout_chain.ZERO_CAT_VIEW off): as a view it would take those copies away in both builds."""
+    monkeypatch.setattr("truestar.compiler.layout_chain.ZERO_CAT_VIEW", False)
     model = _tel()
     g = torch.Generator().manual_seed(1)
     data = [(torch.randn(4, 16, 64, generator=g), torch.randn(4, 16, 64, generator=g)) for _ in range(3)]
     res = {}
     for on in (False, True):
-        for k in ("TRUESTAR_SOURCE_ORDER", "TRUESTAR_VIEW_STORE"):
-            monkeypatch.setenv(k, "1" if on else "0")
+        monkeypatch.setattr("truestar.compiler.layout_chain.SOURCE_ORDER", on)
+        monkeypatch.setattr("truestar.compiler.lower.VIEW_STORE", on)
         cs = CompiledTrainStep(_step(model, dtype), "cuda", verify="all")
         losses = []
 
@@ -174,7 +175,7 @@ def _launches(fn):
 def test_linear_cross_entropy_scalars_in_one_launch_same_bits(dtype, monkeypatch):
     """Fails before: fused_ce has no _ce_count. After: a mean loss's count, reciprocal, gradient
     coefficient and scale are one launch (at least 5 launches fewer) and the loss and gradients are
-    the bits of the torch ops (TRUESTAR_CE_SCALARS=0), with ignored rows and counts that do not
+    the bits of the torch ops (fused_ce.CE_SCALARS off), with ignored rows and counts that do not
     divide evenly."""
     from truestar.compiler import fused_ce as FC
     assert FC._ce_count is not None
@@ -186,7 +187,7 @@ def test_linear_cross_entropy_scalars_in_one_launch_same_bits(dtype, monkeypatch
         t[::3] = -100
         res, count = {}, {}
         for on in ("0", "1"):
-            monkeypatch.setenv("TRUESTAR_CE_SCALARS", on)
+            monkeypatch.setattr("truestar.compiler.fused_ce.CE_SCALARS", on != "0")
             res[on] = FC.linear_cross_entropy(x, w, None, t, "mean", -100, grads=True)
             count[on] = _launches(lambda: FC.linear_cross_entropy(x, w, None, t, "mean", -100, grads=True))
         for a, b in zip(res["0"], res["1"]):
@@ -222,18 +223,18 @@ def _cast_orders(prog):
 def test_layer_norm_backward_cast_is_stored_in_its_permuted_order(monkeypatch):
     """Fails before: only attention sources take an order. After: in a batch first encoder layer's
     step, the 16 bit cast of a LayerNorm backward's output, read only by the permute to [S, B, E] and
-    the merge of S with B, is stored in order (1, 0, 2); TRUESTAR_CAST_ORDER=0 keeps every cast plain."""
+    the merge of S with B, is stored in order (1, 0, 2); layout_chain.CAST_ORDER off keeps every cast plain."""
     prog = compose_layout_chains(_step(_tel(), opt=T.SGD(1e-3, momentum=0.9)).program)
     got = _cast_orders(choose_source_orders(prog))
     assert [1, 0, 2] in got.values(), got
-    monkeypatch.setenv("TRUESTAR_CAST_ORDER", "0")
+    monkeypatch.setattr("truestar.compiler.layout_chain.CAST_ORDER", False)
     assert _cast_orders(choose_source_orders(prog)) == {}
 
 
 @gpu
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
 def test_cast_stored_in_order_drops_the_permute_kernel_same_bits(dtype, monkeypatch):
-    """Fails before: TRUESTAR_CAST_ORDER is not read, so both builds have the same kernels. After: the
+    """Fails before: layout_chain.CAST_ORDER is not read, so both builds have the same kernels. After: the
     cast's kernel stores in the permuted order, the permute kernel is gone, and 3 SGD steps (every
     kernel checked against float64 on every call) give the same losses and carried values bit for bit."""
     model = _tel()
@@ -241,7 +242,7 @@ def test_cast_stored_in_order_drops_the_permute_kernel_same_bits(dtype, monkeypa
     data = [(torch.randn(4, 16, 64, generator=g), torch.randn(4, 16, 64, generator=g)) for _ in range(3)]
     res = {}
     for on in ("0", "1"):
-        monkeypatch.setenv("TRUESTAR_CAST_ORDER", on)
+        monkeypatch.setattr("truestar.compiler.layout_chain.CAST_ORDER", on != "0")
         cs = CompiledTrainStep(_step(model, dtype, T.SGD(1e-3, momentum=0.9)), "cuda", verify="all")
         losses = [cs(x.cuda(), y.cuda(), lr=1e-3)[0].item() for x, y in data]
         res[on] = (cs.cp.num_kernels, losses, {n: t.clone() for n, t in cs.carried_state().items()})

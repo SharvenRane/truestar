@@ -50,6 +50,7 @@ NOT_TRITON = {
     ("runtime/graphs.py", "spec"): "a pytree spec's sequence constructor",
     ("kvquant/__init__.py", "IMPLS"): "implementation table",
     ("tpu/same_bits.py", "CASES"): "JAX case table of the TPU same_bits path (the module names triton only in comments)",
+    ("certs/links.py", "LINKS"): "certificate link table of Python functions (the module names triton only in a helper name)",
 }
 
 
@@ -156,10 +157,10 @@ def test_fingerprint_records_the_fpstrict_hook_state(monkeypatch):
 def test_the_native_index_copy_launches_carry_the_pin(rows, fused, n, monkeypatch):
     """The PINNED entry for gather_native's ``**meta``: every launch of a native index_copy passes
     enable_fp_fusion=False, the fused check and copy kernel (one launch, the default) and the two
-    launch path (TRUESTAR_INDEX_COPY_FUSED=0: the one row check, or the many row one, and the copy)."""
+    launch path (gather_native.INDEX_COPY_FUSED off: the one row check, or the many row one, and the copy)."""
     pytest.importorskip("triton")
     from truestar.compiler import gather_native as GN
-    monkeypatch.setenv("TRUESTAR_INDEX_COPY_FUSED", fused)
+    monkeypatch.setattr("truestar.compiler.gather_native.INDEX_COPY_FUSED", fused != "0")
     x = torch.zeros(64, 8, device="cuda")
     i = torch.arange(rows, device="cuda")
     _, launches = GN._index_copy_launches(x, 0, i, torch.ones(rows, 8, device="cuda"))

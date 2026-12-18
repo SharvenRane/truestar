@@ -142,7 +142,10 @@ def _run(tmp_path, row, tool, cap=0.0):
     script = tmp_path / "child.py"
     script.write_text(_CHILD)
     out = tmp_path / f"{row}_{tool}_{int(cap)}.json"
-    env = dict(os.environ, PYTHONPATH=SRC, TRUESTAR_CACHE_DIR=str(tmp_path / "cache"))
+    # TRUESTAR_IMAGES=0: the rows measure the plan path. With program images on, compile_program defers
+    # the plan build to the first call, after the base is read, so the planned buffers moved out of the
+    # base into the first call and the capped run lost them from its cap (L40S, 2026-12-17).
+    env = dict(os.environ, PYTHONPATH=SRC, TRUESTAR_CACHE_DIR=str(tmp_path / "cache"), TRUESTAR_IMAGES="0")
     p = subprocess.run([sys.executable, str(script), row, tool, str(cap), str(out)], env=env,
                        capture_output=True, text=True, timeout=1800)
     if not out.exists():

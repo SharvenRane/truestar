@@ -156,12 +156,15 @@ def _step_io(step, with_check: bool) -> Tuple[List[int], List[int]]:
             reads += [x for x in (getattr(s, "copy_slots", None) or {}).values() if x not in reads]
     elif isinstance(s, R.AdapterStep):
         reads, writes = [s.src], [s.dst]
+    elif isinstance(s, R.MaskScanStep):
+        reads, writes = [s.src], list(s.outs)
     elif isinstance(s, (R.ImplStep, R.CreateStep, R.LibraryStep, R.IntStep, R.RandomStep, R.ConvGradStep)):
         reads, writes = [x for x in s.in_slots if x is not None], [s.out]
     elif isinstance(s, (R.HostStep, R.IndexStep)):     # FallbackStep is a HostStep
         reads, writes = [x for x in s.in_slots if x is not None], list(s.outs)
         if getattr(s, "lse_slot", None) is not None:    # attention_grad reading the forward's log sum exp
             reads.append(s.lse_slot)
+        reads += list(getattr(s, "ranges_slots", None) or ())    # and its mask's ranges (MaskScanStep)
     elif isinstance(s, R.DimScalarStep):
         reads, writes = [], [s.out]
     elif isinstance(s, R.CondStep):
@@ -782,6 +785,9 @@ def dry_run(plan, dims: List[int], bindings: Dict[str, int], metas: List[torch.T
             _kernel_workspace(st, env, dev, f, loose)
         elif isinstance(st, R.AdapterStep):
             f.writes.append(fresh(st.dst, torch.empty(env[st.src].shape, dtype=st.dtype, device="meta")))
+        elif isinstance(st, R.MaskScanStep):
+            for s_ in st.outs:
+                f.writes.append(fresh(s_, _meta(tuple(env[st.src].shape[:-1]), torch.int32)))
         elif isinstance(st, R.ImplStep):
             node = st.nodes[0]
             shape = st.static_shape if st.static_shape is not None else shape_of(st.shape_idx)

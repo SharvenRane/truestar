@@ -68,7 +68,7 @@ def test_self_attention_is_kept_whole_and_matches_the_lowering(causal, monkeypat
     _, g = _grad_prog(_Attn(causal), shapes)
     ops = g.op_counts()
     assert ops.get("attention_grad") == 1 and ops.get("attention") == 1 and "softmax" not in ops
-    monkeypatch.setenv("TRUESTAR_FUSED_ATTENTION_GRAD", "0")
+    monkeypatch.setattr("truestar.ir.attention_grad.ENABLED", False)
     _, g0 = _grad_prog(_Attn(causal), shapes)
     assert "attention_grad" not in g0.op_counts() and "softmax" in g0.op_counts()
     xs = _qkvd((2, 2, 9, 4), seed=3)[:3]
@@ -83,9 +83,9 @@ def test_masked_self_attention_is_whole_and_cross_attention_keeps_the_lowering(m
     # lowering's (the check of the unmasked case above)
     _, g = _grad_prog(_Attn(mask=True), [(1, 2, 6, 4)] * 3)
     assert g.op_counts().get("attention_grad") == 1
-    monkeypatch.setenv("TRUESTAR_FUSED_ATTENTION_GRAD", "0")
+    monkeypatch.setattr("truestar.ir.attention_grad.ENABLED", False)
     _, g0 = _grad_prog(_Attn(mask=True), [(1, 2, 6, 4)] * 3)
-    monkeypatch.delenv("TRUESTAR_FUSED_ATTENTION_GRAD")
+    monkeypatch.setattr("truestar.ir.attention_grad.ENABLED", True)
     assert "attention_grad" not in g0.op_counts()
     xs = _qkvd((1, 2, 6, 4), seed=5)[:3]
     for x, y in zip(ir.run(g, *xs), ir.run(g0, *xs)):
@@ -488,7 +488,7 @@ def test_grouped_query_attention_is_kept_whole_and_matches_the_lowering(causal, 
     _, g = _grad_prog(_GQA(causal), shapes)
     ops = g.op_counts()
     assert ops.get("attention_grad") == 1 and ops.get("attention") == 1 and "softmax" not in ops
-    monkeypatch.setenv("TRUESTAR_FUSED_ATTENTION_GRAD", "0")
+    monkeypatch.setattr("truestar.ir.attention_grad.ENABLED", False)
     _, g0 = _grad_prog(_GQA(causal), shapes)
     assert "attention_grad" not in g0.op_counts() and "softmax" in g0.op_counts()
     gen = torch.Generator().manual_seed(5)

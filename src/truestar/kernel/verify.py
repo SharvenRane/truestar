@@ -368,7 +368,8 @@ def _grid_terms(body, tf32: bool = False) -> bool:
     (a selection between a load and a constant: the term is one of them)."""
     if not _unrounded_terms(body, tf32):
         return False
-    loads = [n for n in ir.walk(body) if isinstance(n, ir.Load)]
+    # a boolean mask read as its bytes (uint8: 0 or 1, on every grid) only selects, as its float copy did
+    loads = [n for n in ir.walk(body) if isinstance(n, ir.Load) and n.buffer.dtype != "uint8"]
     dts = {n.buffer.dtype for n in loads}
     if not loads or len(dts) != 1 or not dts <= set(GRID_DTYPES):
         return False
@@ -1328,6 +1329,12 @@ class _TermError:
             from .reference import U16
             tiny = 2.0 ** -14 if ir.ROUND_OPS[n.op] == "float16" else _TINY
             return _sum(ex, _mul(U16[ir.ROUND_OPS[n.op]], _sum(ir.Unary("abs", n), ex)), ir.Const(tiny))
+        if n.op in ir.EXACT_ROUND_OPS:
+            # the reference rounds too (reference.round_to_f8e4m3): exact on an exact operand; an operand
+            # off by ex can land on the next float8 value, one spacing (2**-3 relative, 2**-9 subnormal)
+            if ex is None:
+                return None
+            return _sum(ex, _mul(2.0 ** -3, _sum(ir.Unary("abs", n), ex)), ir.Const(2.0 ** -9))
         if n.op in _TERM_MONOTONE:
             prop = None
             if ex is not None:

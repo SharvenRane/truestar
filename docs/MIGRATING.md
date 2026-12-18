@@ -15,7 +15,7 @@ model you want to keep as it is first and rewrite later, or never.
 | under torch.compile | under Truestar |
 |---|---|
 | with default settings, a graph break runs the code it cannot trace in regular Python and compiles the parts around it | an import captures the whole forward or is refused with a TS code that names the op and your source line ([IR.md](IR.md)) |
-| a new input shape may recompile | one compile per declared range of sizes ([DYNAMIC_SHAPES.md](DYNAMIC_SHAPES.md)); `compile_count` says how many |
+| a new input shape may recompile | one compile per declared range of sizes ([DYNAMIC_SHAPES.md](DYNAMIC_SHAPES.md)); `compile_count` says how many; `compile_growing` compiles a new range, shape or Python branch on first use, each bitwise its static compile ([tutorial](tutorials/any_shape.md)) |
 | the compiled result is trusted as it comes | the first call per shape signature is checked against a float64 reference interpreter before it returns ([cookbook](cookbook/verify_float64.md)) |
 | a device to compile for | a device that cannot run is refused by name; outputs come back on the executor's device and never move to another one quietly ([COMPILER.md](COMPILER.md)) |
 | an exception | a Truestar error carries a code such as `TS861` and ends with its fix and the full URL of that code's row in [ERRORS.md](ERRORS.md) |

@@ -2,7 +2,7 @@
 ``index_copy`` cache writes run into buffers of the tape, the embedding read launches its gather
 kernel directly, tiny kernels launch serial when that measures faster, the attention mask's
 arange is kept and its bool form cast once, and every replay keeps the bits of the ordinary loop
-and of TRUESTAR_CPU_TAPE=0 without writing the caller's cache."""
+and of cpu_tape.ENABLED off without writing the caller's cache."""
 
 import copy
 import os
@@ -49,19 +49,17 @@ def _bits(ts):
 @pytest.fixture(scope="module")
 def programs():
     prog = _prog()
-    old = os.environ.get("TRUESTAR_CPU_TAPE")
+    from truestar.compiler import cpu_tape
+    old = cpu_tape.ENABLED
     try:
-        os.environ["TRUESTAR_CPU_TAPE"] = "0"         # read on a plan's first call
+        cpu_tape.ENABLED = False         # read on a plan's first call
         plain = compile_program(prog, "cpu", "float32")
         plain(_calls(1)[0])
-        os.environ["TRUESTAR_CPU_TAPE"] = "1"
+        cpu_tape.ENABLED = True
         taped = compile_program(prog, "cpu", "float32")
         taped(_calls(1)[0])
     finally:
-        if old is None:
-            os.environ.pop("TRUESTAR_CPU_TAPE", None)
-        else:
-            os.environ["TRUESTAR_CPU_TAPE"] = old
+        cpu_tape.ENABLED = old
     return plain, taped
 
 
@@ -160,7 +158,7 @@ def test_serial_kernels_are_the_same_body_compiled_serial(programs):
 def test_decode_tape_reads_its_weights_as_arrays_found_once(programs, monkeypatch):
     """The lean ops (cpu_tape._lean_ops): the weights reach their kernels as numpy views found when
     the tape was made, every kernel whose arguments are all such arrays launches with one argument
-    tuple, the kept views are put before the first op; the bits are TRUESTAR_CPU_TAPE=0's. A weight
+    tuple, the kept views are put before the first op; the bits are those with cpu_tape.ENABLED off. A weight
     given new storage is seen: that call replays the recorded ops, as the ordinary loop reads it."""
     plain, taped = programs
     tape = _tape(taped)
@@ -209,7 +207,7 @@ def test_decode_tape_reads_its_weights_as_arrays_found_once(programs, monkeypatc
 def test_decode_tape_copies_the_cache_stack_end_to_end(programs):
     """The step's stacked K and V caches (a cat along dim 0 of the layers' kept cache buffers) are
     one op (11, ...) each, numpy.concatenate into the result (cpu_tape._flat_cat_op), with the
-    bits of TRUESTAR_CPU_TAPE=0 and a new result tensor on every call."""
+    bits with cpu_tape.ENABLED off and a new result tensor on every call."""
     plain, taped = programs
     tape = _tape(taped)
     cats = [op for op in tape.ops if op[0] == 11]
@@ -253,3 +251,116 @@ def test_flat_cat_op_refuses_equal_inputs_and_an_inner_dim():
     inner = np.concatenate([c, c + 100], axis=1)          # shape (2, 2, 4): rows interleave
     assert cpu_tape._flat_cat_op(_St(1, 2), [c, c + 100], [c, c + 100], inner, ospec) is None
     assert cpu_tape._flat_cat_op(_St(0, 2), [b, a], [b, a], out, ospec) is None   # wrong order
+
+
+def test_decode_tape_writes_each_cache_once_into_the_stack(programs):
+    """Fails before 2026-12-16 (cpu_tape._merge_cat_copies): each layer's cache was copied into a
+    kept buffer by its index_copy and copied again by the stack. The lean ops now make each stack's
+    result first (op 12) and the copies write their segments of it; the attention kernels read the
+    same bytes there. The bits are TRUESTAR_CPU_TAPE=0's, every call returns a new stack, and a
+    result an earlier call returned is never written again."""
+    plain, taped = programs
+    tape = _tape(taped)
+    kinds = [op[0] for op in tape.lean]
+    assert kinds.count(12) == 2 and kinds.count(13) == 2 and kinds.count(11) == 0
+    calls = _calls(4)
+    outs = [taped(list(a)) for a in calls]
+    held = [_bits(o) for o in outs]
+    for args, got in zip(calls, outs):
+        for a, b in zip(_bits(plain(list(args))), _bits(got)):
+            assert torch.equal(a, b)
+    for x, y in zip(held, [_bits(o) for o in outs]):
+        for a, b in zip(x, y):
+            assert torch.equal(a, b)
+    cats = [op for op in tape.ops if op[0] == 11]
+    slots = [taped.plan.out_slots.index(op[7]) for op in cats]
+    for j in slots:
+        assert outs[0][j].data_ptr() != outs[1][j].data_ptr()
+    merged = [op[1] for op in tape.lean if op[0] == 12]
+    assert not any(h.merged for h in merged)          # the results are held: the recorded copies ran
+    # results dropped after each call: the copies write the tape's own stack (merged mode), the same bits
+    del outs
+    for args, want in zip(calls, held):
+        got = _bits(taped(list(args)))
+        assert all(h.merged for h in merged)
+        for a, b in zip(want, got):
+            assert torch.equal(a, b)
+    # a caller holding a view of a returned stack (no reference to the tensor itself) keeps its values
+    first = taped(list(calls[0]))
+    view = first[slots[0]][0]
+    keep = view.clone()
+    del first
+    taped(list(calls[1]))
+    assert not merged[0].merged and torch.equal(view, keep)
+    # the ordinary ops (the constants do not hold) still use the kept buffers: the same bits
+    monkey = cpu_tape.MERGE_CAT_COPIES
+    try:
+        cpu_tape.MERGE_CAT_COPIES = False
+        fresh = compile_program(_prog(), "cpu", "float32")
+        for args in calls:
+            fresh(list(args))
+        assert [op[0] for op in _tape(fresh).lean].count(12) == 0
+        for args, got in zip(calls, held):
+            for a, b in zip(_bits(fresh(list(args))), got):
+                assert torch.equal(a, b)
+    finally:
+        cpu_tape.MERGE_CAT_COPIES = monkey
+
+
+def test_consts_hold_reads_no_strides_while_the_versions_stand(programs, monkeypatch):
+    """Fails before 2026-12-16: every replay read the shape, the strides and the address of every
+    weight (18 to 24 us of the S7 decode step). Now a weight whose version counter and address stand
+    costs neither; an in place change of its shape or strides (which bumps the version) and an in
+    place write of its values are both still seen."""
+    plain, taped = programs
+    tape = _tape(taped)
+    env = taped.plan.template
+    assert cpu_tape.consts_hold(tape, env)
+    n = []
+    real = torch.Tensor.stride
+
+    def stride(self, *a):
+        n.append(1)
+        return real(self, *a)
+    monkeypatch.setattr(torch.Tensor, "stride", stride)
+    assert cpu_tape.consts_hold(tape, env)
+    assert not n, f"{len(n)} stride reads"
+    monkeypatch.setattr(torch.Tensor, "stride", real)
+    w = tape.consts[0][1]
+    with torch.no_grad():
+        w.unsqueeze_(0)
+        assert not cpu_tape.consts_hold(tape, env)        # another shape: the recorded ops run
+        w.squeeze_(0)
+        assert cpu_tape.consts_hold(tape, env)            # back as it was (a new version, checked)
+        old = w.clone()
+        w.mul_(1.0)                                       # the values written in place: still held
+        assert cpu_tape.consts_hold(tape, env)
+        w.copy_(old)
+    args = _calls(1)[0]
+    for a, b in zip(_bits(plain(list(args))), _bits(taped(list(args)))):
+        assert torch.equal(a, b)
+
+
+def test_small_tape_gathers_launch_the_serial_twin(programs):
+    """Fails before 2026-12-16: the embedding read of one row launched the parallel gather kernel
+    (about 20 us of waking threads). A small gather now launches ts_gather_cpu_serial, the same body
+    compiled without parallel=True: the same bits (the tests above compare every call)."""
+    from truestar.compiler import gather_native as GN
+    _, taped = programs
+    tape = _tape(taped)
+    ops = [op for op in tape.lean if op[0] == 4]
+    assert ops
+    ser = GN._numba_gather_serial()
+    entries = {ov.entry_point for ov in ser.overloads.values()}
+    assert all(op[3] in entries or op[3] is ser for op in ops)
+
+
+def test_flat_view_of_a_contiguous_tensor_is_the_strided_one():
+    import numpy as np
+    from truestar.compiler import gather_native as GN
+    base = torch.arange(40, dtype=torch.int64)
+    for t in (base, base[3:23].view(4, 5), base[5:6], base.view(8, 5)[:, 1:3]):
+        span = 1 + sum((s - 1) * st for s, st in zip(t.shape, t.stride()))
+        want = torch.as_strided(t, (span,), (1,), t.storage_offset()).numpy()
+        got = GN._flat(t)
+        assert got.shape == want.shape and got.ctypes.data == want.ctypes.data and np.array_equal(got, want)

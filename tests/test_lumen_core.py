@@ -256,3 +256,34 @@ def test_spec_and_reference_rowsum():
     np.testing.assert_array_equal(out["o0"], want)
     ref = spec.reference(P, {"b0": xv.astype(np.float64)}, {"s0": 5, "s1": 1000})
     np.testing.assert_allclose(ref["o0"], (2.0 * xv.astype(np.float64) + 1).sum(1), rtol=1e-12)
+
+
+def test_routed_binds_positional_inputs_in_the_kernel_order():
+    """A Routed kernel takes positional inputs as the Triton kernel does, in the declared input order
+    (a kernel declaring y before x); binding them by sorted name gave Lumen swapped operands."""
+    torch = pytest.importorskip("torch")
+    from types import SimpleNamespace
+    from truestar.lumen.backend import Routed
+    order = ["y", "x"]
+    seen = {}
+
+    class Tk:
+        def _gather(self, args, kwargs):
+            got = dict(zip(order, args))
+            got.update(kwargs)
+            return got
+
+        def __call__(self, *args, **kwargs):
+            return torch.zeros(2)
+
+    class Lk:
+        name = "stub"
+        kernel = SimpleNamespace(inputs=[SimpleNamespace(name=n) for n in order],
+                                 outputs=[SimpleNamespace(name="o")])
+
+        def __call__(self, **got):
+            seen.update({n: tuple(t.shape) for n, t in got.items()})
+            return {"o": torch.zeros(2)}
+
+    Routed(Tk(), Lk())(torch.zeros(2), torch.zeros(2, 3))
+    assert seen == {"y": (2,), "x": (2, 3)}

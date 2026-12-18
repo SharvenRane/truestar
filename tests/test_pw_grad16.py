@@ -1,4 +1,4 @@
-"""TRUESTAR_PW_GRAD16 (ir/autodiff.py _pw_grad16, PLAN_06 M9 fix b): off by default, the cotangent of a
+"""ir.autodiff.PW_GRAD16 (ir/autodiff.py _pw_grad16, PLAN_06 M9 fix b): off by default, the cotangent of a
 pointwise op keeps its value's dtype; with 1 the float32 cotangent of a pointwise op that reads a 16 bit
 operand is rounded to that dtype before the op's rule runs. The switch waits on the owner (bits change),
 so the default must stay off and give the program it gave before."""
@@ -24,9 +24,9 @@ class _Rope(nn.Module):
 
 def _grad(monkeypatch, value):
     if value is None:
-        monkeypatch.delenv("TRUESTAR_PW_GRAD16", raising=False)
+        monkeypatch.setattr("truestar.ir.autodiff.PW_GRAD16", False)
     else:
-        monkeypatch.setenv("TRUESTAR_PW_GRAD16", value)
+        monkeypatch.setattr("truestar.ir.autodiff.PW_GRAD16", value != "0")
     prog = ir.import_module(_Rope(), (torch.randn(4, 8),))
     return ir.grad(prog, [v.name for v in prog.inputs], seed="ones")
 

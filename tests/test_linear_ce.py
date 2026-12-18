@@ -118,7 +118,7 @@ def test_step_program_holds_no_logits(bias, tied, monkeypatch):
     assert node.attrs["grads"] is True and len(node.outputs) == (4 if bias else 3)
     assert _logit_sized(step.program, 10, 40) == []
     # the switch restores the logits (the program before this op)
-    monkeypatch.setenv("TRUESTAR_LINEAR_CROSS_ENTROPY", "0")
+    monkeypatch.setattr("truestar.ir.fused_ce.LINEAR", False)
     old = _step(m, idx)
     assert "linear_cross_entropy" not in old.program.op_counts() and _logit_sized(old.program, 10, 40)
 
@@ -253,9 +253,9 @@ def test_cuda_strided_operands_and_nan_logits():
 def test_mixed_precision_step(device, dtype, bias, tied, monkeypatch):
     """An autocast step: 16 bit x and w, a float32 loss and float32 gradients out of the op (the
     reverse pass casts them to the operands' dtype), the logits' 16 bit overflow kept. (The fused
-    head is opt in for 16 bit logits: TRUESTAR_LINEAR_CROSS_ENTROPY=1.)"""
+    head is opt in for 16 bit logits: fused_ce.LINEAR on.)"""
     from truestar.train.compiled import CompiledTrainStep
-    monkeypatch.setenv("TRUESTAR_LINEAR_CROSS_ENTROPY", "1")
+    monkeypatch.setattr("truestar.ir.fused_ce.LINEAR", True)
     torch.manual_seed(0)
     m = _Head(bias=bias, tied=tied)
     idx = torch.randint(0, 40, (4, 24))
@@ -359,8 +359,8 @@ def test_cuda_float32_products_on_lumen_when_the_program_follows_pytorch(bias, m
 def test_every_logits_dtype_fuses_the_head_by_default(dtype, monkeypatch):
     """Pinned default: a training step fuses its head and loss for 16 bit and float32 logits alike
     (16 bit logits were opt in while the mixed precision bar was unstable, TS1492, 2026-11-28);
-    TRUESTAR_LINEAR_CROSS_ENTROPY=0 fuses nothing."""
-    monkeypatch.delenv("TRUESTAR_LINEAR_CROSS_ENTROPY", raising=False)
+    fused_ce.LINEAR off fuses nothing."""
+    monkeypatch.setattr("truestar.ir.fused_ce.LINEAR", True)
     torch.manual_seed(0)
     m = _Head(bias=False, tied=False)
     idx = torch.randint(0, 40, (4, 24))
@@ -369,7 +369,7 @@ def test_every_logits_dtype_fuses_the_head_by_default(dtype, monkeypatch):
     def fused():
         return any(n.op == "linear_cross_entropy" for n in _step(m, idx, T.SGD(0.05), amp=amp).program.nodes)
     assert fused()
-    monkeypatch.setenv("TRUESTAR_LINEAR_CROSS_ENTROPY", "0")
+    monkeypatch.setattr("truestar.ir.fused_ce.LINEAR", False)
     assert not fused()
 
 
@@ -432,7 +432,7 @@ def test_grad_dtype_is_the_cast_of_the_float32_gradients_bit_for_bit(device, dty
 def test_the_head_gradients_casts_move_into_the_op():
     """merge_grad_casts (compiler/layout_chain.py): in an autocast step the casts of the op's float32
     dx and dw to 16 bits are the op's grad_dtype, the casts' values its results; nothing else changes.
-    TRUESTAR_CE_GRAD_CAST=0 keeps the program."""
+    layout_chain.CE_GRAD_CAST off keeps the program."""
     from truestar.compiler.layout_chain import merge_grad_casts
     torch.manual_seed(0)
     m = _Head(bias=True, tied=False)
@@ -449,17 +449,17 @@ def test_the_head_gradients_casts_move_into_the_op():
     # float16: the loss scale multiplies each gradient before its cast, so nothing moves
     fp16 = _step(m, idx, T.SGD(0.05), amp=T.AutocastPolicy(torch.float16)).program
     assert merge_grad_casts(fp16) is fp16
-    import os
-    os.environ["TRUESTAR_CE_GRAD_CAST"] = "0"
+    from truestar.compiler import layout_chain
+    layout_chain.CE_GRAD_CAST = False
     try:
         assert merge_grad_casts(prog) is prog
     finally:
-        del os.environ["TRUESTAR_CE_GRAD_CAST"]
+        layout_chain.CE_GRAD_CAST = True
 
 
 @gpu
 def test_mixed_precision_step_stores_the_head_gradients_in_16_bits_same_bits(monkeypatch):
-    """Fails before: TRUESTAR_CE_GRAD_CAST=0 changes nothing. After: the bfloat16 step's head dx, dw
+    """Fails before: layout_chain.CE_GRAD_CAST off changes nothing. After: the bfloat16 step's head dx, dw
     and db are stored in 16 bits by the op, three cast kernels fewer, and 3 SGD steps (every step
     checked against float64 on every call) give the same losses and carried values bit for bit."""
     dtype = torch.bfloat16
@@ -469,7 +469,7 @@ def test_mixed_precision_step_stores_the_head_gradients_in_16_bits_same_bits(mon
     idx = torch.randint(0, 40, (4, 24))
     res = {}
     for on in ("0", "1"):
-        monkeypatch.setenv("TRUESTAR_CE_GRAD_CAST", on)
+        monkeypatch.setattr("truestar.compiler.layout_chain.CE_GRAD_CAST", on != "0")
         step = _step(m, idx, T.SGD(0.05, momentum=0.9), amp=T.AutocastPolicy(dtype))
         cs = CompiledTrainStep(step, "cuda", verify="all")
         x = idx.cuda()

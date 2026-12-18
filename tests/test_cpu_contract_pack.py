@@ -196,7 +196,7 @@ def _direct32(src: str, acc: str) -> bool:
 @pytest.mark.parametrize("acc", ["float32", "float64"])
 def test_a_product_only_kernel_calls_contract32_with_the_loop_nest_bits(monkeypatch, acc):
     """The generated kernel of y = a^T b (dW) calls contract32 (under the float32 contract mm32
-    into the output) and gives the plain loop nest's bits (TRUESTAR_CPU_TILE=0) of its contract up
+    into the output) and gives the plain loop nest's bits (cpu_backend.TILE off) of its contract up
     to the canonical NaN; with an epilogue it keeps contract (mm32 into a buffer)."""
     import torch
     from truestar import kernel as K
@@ -208,9 +208,9 @@ def test_a_product_only_kernel_calls_contract32_with_the_loop_nest_bits(monkeypa
     kr = K.kernel("dwr", [K.output("y", (i, j), K.relu(K.reduce_sum(r, a[r, i] * b[r, j])))])
     fs = []
     for tile in ("0", "1"):
-        monkeypatch.setenv("TRUESTAR_CPU_TILE", tile)
+        monkeypatch.setattr("truestar.kernel.cpu_backend.TILE", tile != "0")
         fs.append(K.compile(k, "cpu"))
-    monkeypatch.delenv("TRUESTAR_CPU_TILE")
+    monkeypatch.setattr("truestar.kernel.cpu_backend.TILE", True)
     old, new = fs
     assert _direct32(new.art.source, acc) and not _direct32(old.art.source, acc)
     assert "_mm." not in old.art.source and "_sh." not in old.art.source
@@ -253,7 +253,7 @@ def test_contract32_refuses_non_float32_output(monkeypatch, acc):
     buffer overrun (E-1)."""
     import torch
     from truestar import kernel as K
-    monkeypatch.setenv("TRUESTAR_CPU_TILE", "1")
+    monkeypatch.setattr("truestar.kernel.cpu_backend.TILE", True)
     monkeypatch.setenv("TRUESTAR_CPU_ACC", acc)
     M, N, R = K.sym("M"), 32, K.sym("R")
     a, b = K.buffer("a", (R, M)), K.buffer("b", (R, N))
@@ -266,4 +266,4 @@ def test_contract32_refuses_non_float32_output(monkeypatch, acc):
     k32 = K.kernel("dw_f32", [K.output("y", (i, j), prod)])
     f32 = K.compile(k32, "cpu")
     assert _direct32(f32.art.source, acc), "float32 output should use contract32"
-    monkeypatch.delenv("TRUESTAR_CPU_TILE")
+    monkeypatch.setattr("truestar.kernel.cpu_backend.TILE", True)

@@ -17,9 +17,14 @@ import math
 from typing import Dict, Iterable, Iterator, List, Optional, Sequence, Tuple, Union
 
 DTYPES = ("float16", "bfloat16", "float32", "float64")
+# what an input buffer may hold besides, never an output: "uint8", a boolean tensor read as its bytes
+# (0 or 1), loaded by a kernel as a number and compared with 0 (compiler/lower.py Lowering.bool_bytes);
+# "int32", integers a library step made (the attention mask's ranges, compiler/lower.py
+# _shared_mask_scan), loaded as numbers (exact below 2^24 in float32)
+BUFFER_DTYPES = DTYPES + ("uint8", "int32")
 
 # Roughly how precise each dtype is; used to pick the compute dtype of a kernel.
-_PRECISION_RANK = {"bfloat16": 0, "float16": 1, "float32": 2, "float64": 3}
+_PRECISION_RANK = {"bfloat16": 0, "float16": 1, "float32": 2, "float64": 3, "uint8": 4, "int32": 5}   # exact
 
 
 def lowest_precision(dtypes: Iterable[str]) -> str:
@@ -351,7 +356,7 @@ IndexAtom = Union[Axis, int, Strided]
 
 
 UNARY_OPS = ("neg", "exp", "log", "sqrt", "rsqrt", "sigmoid", "tanh", "abs", "not", "erf", "cos", "sin", "expm1",
-             "round32", "rnd_bfloat16", "rnd_float16")
+             "round32", "rnd_bfloat16", "rnd_float16", "rnd_float8_e4m3fn")
 # round32: x rounded to float32 (to nearest, ties to even), the rounding a float32 store does. It marks
 # where a fused value would have been stored, for a backend whose registers are wider than float32
 # (numba computes float32 loads against Python float literals in float64). The float64 reference takes
@@ -362,6 +367,13 @@ UNARY_OPS = ("neg", "exp", "log", "sqrt", "rsqrt", "sigmoid", "tanh", "abs", "no
 # (compiler/lower.py, inline rounding). The float64 reference reads it as the identity: the
 # rounding is an error of the kernel there, covered by the 16 bit tolerance (verify.tolerance).
 ROUND_OPS = {"rnd_bfloat16": "bfloat16", "rnd_float16": "float16"}
+# rnd_float8_e4m3fn: the value rounded to float32, then to float8 E4M3 (FN: no infinity, max 448)
+# and widened again, by the IR's cast rule (ir/reference.py): round to nearest even on 3 mantissa
+# bits, a fixed spacing of 2**-9 below 2**-6, a finite value past 448 saturates to +-448, an
+# infinity or NaN gives NaN (torch's own cast agrees below 464). A model's own cast
+# (compiler/lower.py, the cast rule), not a storage rounding: the float64 references compute it
+# exactly (kernel/reference.py), so it is not in ROUND_OPS and takes none of the 16 bit tolerance.
+EXACT_ROUND_OPS = {"rnd_float8_e4m3fn": "float8_e4m3fn"}
 BINARY_OPS = ("add", "sub", "mul", "div", "maximum", "minimum",
               "lt", "le", "gt", "ge", "eq", "ne", "and", "or")
 COMPARE_OPS = ("lt", "le", "gt", "ge", "eq", "ne")
@@ -502,8 +514,8 @@ class Buffer:
         runtime.PermKernelStep): indexed as [N, C, H, W] like any other, but a pointwise Triton
         kernel then walks its rows with the channel fastest (triton_backend.plan, TilePlan.cl_rows),
         so its loads of the buffer are contiguous. Addresses only, never a value."""
-        if dtype not in DTYPES:
-            raise IRError(f"unsupported dtype {dtype!r}; supported: {', '.join(DTYPES)}")
+        if dtype not in BUFFER_DTYPES:
+            raise IRError(f"unsupported dtype {dtype!r}; supported: {', '.join(BUFFER_DTYPES)}")
         self.name = name
         self.shape = tuple(_check_size(s) for s in shape)
         self.dtype = dtype
@@ -829,9 +841,10 @@ def abs_(x):
 
 
 def rnd(x, dtype: str):
-    """x rounded to the 16 bit ``dtype`` as a store and a load would (ROUND_OPS)."""
-    if dtype not in ("bfloat16", "float16"):
-        raise IRError(f"rnd rounds to bfloat16 or float16, not {dtype!r}")
+    """x rounded to the 16 bit ``dtype`` as a store and a load would (ROUND_OPS), or to float8
+    E4M3 FN by the IR's cast rule (EXACT_ROUND_OPS)."""
+    if dtype not in ("bfloat16", "float16", "float8_e4m3fn"):
+        raise IRError(f"rnd rounds to bfloat16, float16 or float8_e4m3fn, not {dtype!r}")
     return Unary("rnd_" + dtype, x)
 def erf(x):
     """Elementwise error function of x.
@@ -847,6 +860,20 @@ def expm1(x):
         x: an Expr or a number.
     """
     return Unary("expm1", x)
+def cos(x):
+    """Elementwise cosine (radians).
+
+    Args:
+        x: an Expr or a number.
+    """
+    return Unary("cos", x)
+def sin(x):
+    """Elementwise sine (radians).
+
+    Args:
+        x: an Expr or a number.
+    """
+    return Unary("sin", x)
 def round32(x):
     """Elementwise rounding of x to float32 (round to nearest even).
 
@@ -1033,7 +1060,7 @@ class Output:
             raise IRError(f"output {name} uses axes {sorted(a.name for a in extra)} that are "
                           f"neither output axes nor reduced")
         if dtype is None:
-            loads = [n for n in walk(self.expr) if isinstance(n, Load)]
+            loads = [n for n in walk(self.expr) if isinstance(n, Load) and n.buffer.dtype in DTYPES]
             dtype = loads[0].buffer.dtype if loads else "float32"
         if dtype not in DTYPES:
             raise IRError(f"unsupported output dtype {dtype!r}")

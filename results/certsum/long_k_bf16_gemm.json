@@ -1,0 +1,309 @@
+{
+ "label": "CPU dev box only, not a ranking number",
+ "machine": "x86_64",
+ "numba_threads": "2",
+ "torch": "2.15.0+cpu",
+ "date": "2026-12-17",
+ "long_k_bf16_gemm": [
+  {
+   "k": 1024,
+   "rows": 4096,
+   "data": "gaussian",
+   "bits_equal_definition": true,
+   "fallback_rate": 0.003662109375,
+   "counts": {
+    "rows": 4096,
+    "certified": 4081,
+    "recounted": 98,
+    "fallback": 15,
+    "special": 0,
+    "zero": 0,
+    "fallback_rate": 0.003662109375
+   },
+   "ms": {
+    "exact numba": 2.455495000049268,
+    "certified": 0.6325399999695946
+   }
+  },
+  {
+   "k": 1024,
+   "rows": 4096,
+   "data": "relu x weights",
+   "bits_equal_definition": true,
+   "fallback_rate": 0.0224609375,
+   "counts": {
+    "rows": 4096,
+    "certified": 4004,
+    "recounted": 137,
+    "fallback": 92,
+    "special": 0,
+    "zero": 0,
+    "fallback_rate": 0.0224609375
+   },
+   "ms": {
+    "exact numba": 2.5842559998636716,
+    "certified": 0.7505630001105601
+   }
+  },
+  {
+   "k": 1024,
+   "rows": 4096,
+   "data": "layer outputs",
+   "bits_equal_definition": true,
+   "fallback_rate": 0.05224609375,
+   "counts": {
+    "rows": 4096,
+    "certified": 3882,
+    "recounted": 89,
+    "fallback": 214,
+    "special": 0,
+    "zero": 0,
+    "fallback_rate": 0.05224609375
+   },
+   "ms": {
+    "exact numba": 2.705088000084288,
+    "certified": 1.1743100001240236
+   }
+  },
+  {
+   "k": 4096,
+   "rows": 1024,
+   "data": "gaussian",
+   "bits_equal_definition": true,
+   "fallback_rate": 0.005859375,
+   "counts": {
+    "rows": 1024,
+    "certified": 1018,
+    "recounted": 64,
+    "fallback": 6,
+    "special": 0,
+    "zero": 0,
+    "fallback_rate": 0.005859375
+   },
+   "ms": {
+    "exact numba": 2.5327910000214615,
+    "certified": 0.6300539998846943
+   }
+  },
+  {
+   "k": 4096,
+   "rows": 1024,
+   "data": "relu x weights",
+   "bits_equal_definition": true,
+   "fallback_rate": 0.00390625,
+   "counts": {
+    "rows": 1024,
+    "certified": 1020,
+    "recounted": 39,
+    "fallback": 4,
+    "special": 0,
+    "zero": 0,
+    "fallback_rate": 0.00390625
+   },
+   "ms": {
+    "exact numba": 2.416901999822585,
+    "certified": 0.5521880000287638
+   }
+  },
+  {
+   "k": 4096,
+   "rows": 1024,
+   "data": "layer outputs",
+   "bits_equal_definition": true,
+   "fallback_rate": 0.033203125,
+   "counts": {
+    "rows": 1024,
+    "certified": 990,
+    "recounted": 77,
+    "fallback": 34,
+    "special": 0,
+    "zero": 0,
+    "fallback_rate": 0.033203125
+   },
+   "ms": {
+    "exact numba": 2.423777000103655,
+    "certified": 0.6748359999164677
+   }
+  },
+  {
+   "k": 16384,
+   "rows": 256,
+   "data": "gaussian",
+   "bits_equal_definition": true,
+   "fallback_rate": 0.01171875,
+   "counts": {
+    "rows": 256,
+    "certified": 253,
+    "recounted": 29,
+    "fallback": 3,
+    "special": 0,
+    "zero": 0,
+    "fallback_rate": 0.01171875
+   },
+   "ms": {
+    "exact numba": 2.406147000101555,
+    "certified": 0.6084780000037426
+   }
+  },
+  {
+   "k": 16384,
+   "rows": 256,
+   "data": "relu x weights",
+   "bits_equal_definition": true,
+   "fallback_rate": 0.01953125,
+   "counts": {
+    "rows": 256,
+    "certified": 251,
+    "recounted": 35,
+    "fallback": 5,
+    "special": 0,
+    "zero": 0,
+    "fallback_rate": 0.01953125
+   },
+   "ms": {
+    "exact numba": 2.3982790000900422,
+    "certified": 0.642297000013059
+   }
+  },
+  {
+   "k": 16384,
+   "rows": 256,
+   "data": "layer outputs",
+   "bits_equal_definition": true,
+   "fallback_rate": 0.05078125,
+   "counts": {
+    "rows": 256,
+    "certified": 243,
+    "recounted": 41,
+    "fallback": 13,
+    "special": 0,
+    "zero": 0,
+    "fallback_rate": 0.05078125
+   },
+   "ms": {
+    "exact numba": 2.411184000038702,
+    "certified": 0.7642870000381663
+   }
+  },
+  {
+   "k": 65536,
+   "rows": 64,
+   "data": "gaussian",
+   "bits_equal_definition": true,
+   "fallback_rate": 0.109375,
+   "counts": {
+    "rows": 64,
+    "certified": 57,
+    "recounted": 8,
+    "fallback": 7,
+    "special": 0,
+    "zero": 0,
+    "fallback_rate": 0.109375
+   },
+   "ms": {
+    "exact numba": 2.403999999842199,
+    "certified": 0.893593000000692
+   }
+  },
+  {
+   "k": 65536,
+   "rows": 64,
+   "data": "relu x weights",
+   "bits_equal_definition": true,
+   "fallback_rate": 0.09375,
+   "counts": {
+    "rows": 64,
+    "certified": 58,
+    "recounted": 10,
+    "fallback": 6,
+    "special": 0,
+    "zero": 0,
+    "fallback_rate": 0.09375
+   },
+   "ms": {
+    "exact numba": 2.3968989999048063,
+    "certified": 0.9097020001718192
+   }
+  },
+  {
+   "k": 65536,
+   "rows": 64,
+   "data": "layer outputs",
+   "bits_equal_definition": true,
+   "fallback_rate": 0.171875,
+   "counts": {
+    "rows": 64,
+    "certified": 53,
+    "recounted": 10,
+    "fallback": 11,
+    "special": 0,
+    "zero": 0,
+    "fallback_rate": 0.171875
+   },
+   "ms": {
+    "exact numba": 2.4060610001015448,
+    "certified": 1.236629000004541
+   }
+  },
+  {
+   "k": 262144,
+   "rows": 16,
+   "data": "gaussian",
+   "bits_equal_definition": true,
+   "fallback_rate": 0.375,
+   "counts": {
+    "rows": 16,
+    "certified": 10,
+    "recounted": 6,
+    "fallback": 6,
+    "special": 0,
+    "zero": 0,
+    "fallback_rate": 0.375
+   },
+   "ms": {
+    "exact numba": 2.4020420000852027,
+    "certified": 1.7259779999676539
+   }
+  },
+  {
+   "k": 262144,
+   "rows": 16,
+   "data": "relu x weights",
+   "bits_equal_definition": true,
+   "fallback_rate": 0.4375,
+   "counts": {
+    "rows": 16,
+    "certified": 9,
+    "recounted": 6,
+    "fallback": 7,
+    "special": 0,
+    "zero": 0,
+    "fallback_rate": 0.4375
+   },
+   "ms": {
+    "exact numba": 2.398602000084793,
+    "certified": 2.290765999987343
+   }
+  },
+  {
+   "k": 262144,
+   "rows": 16,
+   "data": "layer outputs",
+   "bits_equal_definition": true,
+   "fallback_rate": 0.375,
+   "counts": {
+    "rows": 16,
+    "certified": 10,
+    "recounted": 3,
+    "fallback": 6,
+    "special": 0,
+    "zero": 0,
+    "fallback_rate": 0.375
+   },
+   "ms": {
+    "exact numba": 2.390862000083871,
+    "certified": 1.5958399999362882
+   }
+  }
+ ]
+}

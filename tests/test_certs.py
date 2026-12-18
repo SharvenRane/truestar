@@ -40,7 +40,7 @@ def test_every_shipped_certificate_checks():
     ids = {r.id for r in res}
     assert {"acc16_sum_float16", "acc16_sum_bfloat16", "gemm_any_order", "gemm_cpu_f64", "opbounds_matmul",
             "opbounds_sum", "opbounds_mean", "unit_roundoff", "ts_exp", "magnitude_mul", "magnitude_add",
-            "magnitude_sub", "ibp_sum"} <= ids
+            "magnitude_sub", "ibp_sum", "ro_pairs"} <= ids
     # distinct code bounds certified (the links): at least 6
     assert len({r.link for r in res}) >= 6
     assert all(r.points >= 1 for r in res)
@@ -247,6 +247,115 @@ def test_a_link_to_a_removed_constant_is_drift(monkeypatch):
     from truestar.kernel import triton_backend
     monkeypatch.delattr(triton_backend, "LOG2E_LO")
     _fails(_doc("ts_exp"), "TS222")
+
+
+# ----------------------------------------------------------------------------- round once pair certificates
+
+PAIRS = ("exp", "log", "erf", "tanh", "rsqrt", "sigmoid")
+
+
+def test_the_pair_certificate_covers_every_pair_and_matches_certificate_covers():
+    """ro_pairs (row 04-01): each pair's derived bound D (pairbound.RECORDED) is covered by the constant
+    the generated source charges, with the same margin pairbound.certificate_covers computes."""
+    from truestar.kernel import pairbound as P
+    from truestar.kernel import roundonce as R
+    r = C.check(_doc("ro_pairs"))
+    assert r.ok, r.failure
+    assert r.points == len(PAIRS) and r.link == "roundonce.pair_cert"
+    assert 0.5 < r.worst_ratio < 1.0
+    for name in PAIRS:
+        rr = C.check(_doc("ro_pairs", case=[name]))
+        assert rr.ok, (name, rr.failure)
+        b = min(R.FAST_BOUND[name], R.DERIVED_CERT[name])
+        assert P.certificate_covers(P.RECORDED[name]["bound"], b), name
+        d = Fraction(P.RECORDED[name]["bound"])
+        want = d * (1 + Fraction(1, 2 ** 24)) / (1 - d) / (Fraction(b) * (1 - Fraction(1, 2 ** 24)))
+        assert rr.worst_ratio == pytest.approx(float(want), rel=1e-12), name
+
+
+@pytest.mark.parametrize("name", ["rsqrt", "sigmoid"])
+def test_a_smaller_pair_constant_fails_the_pair_certificate(monkeypatch, name):
+    """DERIVED_CERT lowered to the derived bound itself: the certificate's own rounding is no longer
+    covered (TS222). For rsqrt and sigmoid this is the constant both modes charge."""
+    from truestar.kernel import pairbound as P
+    from truestar.kernel import roundonce as R
+    d = _doc("ro_pairs", case=[name])
+    assert C.check(d).ok
+    monkeypatch.setitem(R.DERIVED_CERT, name, P.RECORDED[name]["bound"])
+    _fails(d, "TS222")
+
+
+@pytest.mark.parametrize("name", ["rsqrt", "sigmoid"])
+def test_a_larger_derived_bound_fails_the_pair_certificate(monkeypatch, name):
+    from truestar.kernel import pairbound as P
+    from truestar.kernel import roundonce as R
+    d = _doc("ro_pairs", case=[name])
+    rec = dict(P.RECORDED[name])
+    rec["bound"] = R.DERIVED_CERT[name]          # D = B leaves no room for the certificate's rounding
+    monkeypatch.setitem(P.RECORDED, name, rec)
+    _fails(d, "TS222")
+
+
+def test_the_pair_certificate_is_tied_to_the_source(monkeypatch):
+    """Another pair source (its derivation not rerun), or a source that charges another constant, or a
+    constant outside [2^-50, 2^-26]: drift (TS222)."""
+    from truestar.kernel import pairbound as P
+    from truestar.kernel import roundonce as R
+    d = _doc("ro_pairs", case=["rsqrt"])
+    with monkeypatch.context() as m:
+        m.setattr(P, "pair_sha256", lambda name: "0" * 64)
+        assert "another pair source" in _fails(d, "TS222")["message"]
+    with monkeypatch.context() as m:
+        m.setattr(R, "fast_bound", lambda name: 2.0 ** -30)
+        assert "does not charge" in _fails(d, "TS222")["message"]
+    with monkeypatch.context() as m:
+        m.setitem(R.DERIVED_CERT, "rsqrt", 2.0 ** -25)
+        m.setitem(R.FAST_BOUND, "rsqrt", 2.0 ** -25)
+        assert "outside" in _fails(d, "TS222")["message"]
+    assert C.check(d).ok
+
+
+def test_the_pair_certificate_premise_holds_where_ro_sure_passes():
+    """h_l of ro_pairs: wherever the generated _ro_sure (through the NumPy mirror) passes, |l| < 2^-24 |h|;
+    random normal heads, tails up to an ulp, both signs, powers of two included."""
+    np = pytest.importorskip("numpy")
+    from truestar.kernel import pairmirror as M
+    ns = M.module(["exp"])
+    rng = np.random.default_rng(4)
+    n = 200000
+    h = (rng.uniform(1, 2, n) * 2.0 ** rng.integers(-100, 100, n)).astype(np.float32)
+    h[: n // 8] = (2.0 ** rng.integers(-100, 100, n // 8)).astype(np.float32)
+    h = np.where(rng.random(n) < 0.5, -h, h).astype(np.float32)
+    l = (h.astype(np.float64) * rng.uniform(-2.0 ** -23, 2.0 ** -23, n)).astype(np.float32)
+    for b in (2.0 ** -50, 4.263256414560601e-14, 2.0 ** -26):
+        ok = np.asarray(ns["_ro_sure"](M._arr(h), M._arr(l), b)).astype(bool)
+        assert ok.any() and not ok.all()
+        assert np.all(np.abs(l[ok]).astype(np.float64) < 2.0 ** -24 * np.abs(h[ok]).astype(np.float64))
+
+
+def test_rel_invert_and_rel_dist_lemmas():
+    rng = random.Random(11)
+    for _ in range(4000):
+        b = Fraction(rng.choice([-1, 1]) * rng.randrange(1, 9999), rng.randrange(1, 997))
+        r = Fraction(rng.randrange(0, 999), 1000)
+        a = b * (1 + r * Fraction(rng.randrange(-1000, 1001), 1000))
+        if a == 0:
+            continue
+        assert abs(a / b - 1) <= r
+        assert abs(b / a - 1) <= r / (1 - r)
+        assert abs(a - b) <= r * abs(b)
+    # the invert bound is reached: a = b (1 - r)
+    r = Fraction(1, 3)
+    assert abs(1 / (1 - r) - 1) == r / (1 - r)
+
+
+def test_rel_invert_needs_a_number_below_one():
+    d = _doc("ro_pairs", case=["rsqrt"])
+    d["hypotheses"][0]["bound"] = {"1": "1"}
+    assert "r < 1" in _fails(d, "TS221", "step r_inv")["message"]
+    d = _doc("ro_pairs", case=["rsqrt"])
+    _step(d, "e_fs")["uses"] = ["r_inv", "h_h"]       # |h| is not |s|
+    _fails(d, "TS221", "step e_fs")
 
 
 # ----------------------------------------------------------------------------- exact arithmetic

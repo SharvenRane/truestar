@@ -52,12 +52,14 @@ def _transformers_version():
 # packages the Hub code of the REMOTE rows imports (no torch, no transformers): installed once with
 # --no-deps into their own directory, put last on sys.path so they never shadow the environment's
 REMOTE_DEPS = ["einops", "timm", "addict", "easydict", "matplotlib", "contourpy", "cycler", "fonttools", "kiwisolver",
-               "pyparsing", "python-dateutil", "six"]
+               "pyparsing", "python-dateutil", "six", "open_clip_torch", "ftfy", "wcwidth"]
+# the import name of each REMOTE_DEPS package checked before installing (open_clip: C RADIO v2's code)
+REMOTE_DEP_DIRS = ("einops", "timm", "open_clip", "ftfy")
 
 
 def _remote_deps(install=False):
     target = os.path.join(os.environ.get("TRUESTAR_PYDEPS", "/srv/truestar/pydeps"), "remote-deps")
-    if install and not os.path.isdir(os.path.join(target, "einops")):
+    if install and not all(os.path.isdir(os.path.join(target, m)) for m in REMOTE_DEP_DIRS):
         import subprocess
         subprocess.run([sys.executable, "-m", "pip", "install", "-q", "--no-deps", "--target", target] + REMOTE_DEPS,
                        check=True)
@@ -297,7 +299,10 @@ REMOTE = {
                            llm_config=dict(attn_implementation="eager", tie_word_embeddings=False))),
     "moondream1": ("vikhyatk/moondream2", "5d6c926f44e26b07957b0dd315bbedcb4c17a5fe", "AutoModelForCausalLM", {}),
     "deepseek_vl_v2": ("deepseek-ai/DeepSeek-OCR", "9f30c71f441d010e5429c532364a86705536c53a", "AutoModel", {}),
+    "nemotron_parse": ("nvidia/NVIDIA-Nemotron-Parse-2.0", "4e021c03edc92e715d5d788921a927d0cbb4b4d1", "AutoModel", {}),
 }
+# Hub code another REMOTE row's code builds from (repository, revision): Nemotron Parse's encoder is C RADIO v2
+REMOTE_PARTS = {"nemotron_parse": ("nvidia/C-RADIOv2-H", "0d8f4c18c877166eda07ddae1386bcad256b7a6a")}
 
 
 def _remote_dir(mt):
@@ -484,13 +489,52 @@ def _deepseek_ocr_example(model, g):
             [ids, torch.randn(1, 3, 64, 64, generator=g), torch.randn(1, 3, 128, 128, generator=g), mask], {})
 
 
+def _nemotron_parse(mt):
+    """NVIDIA Nemotron Parse 2.0 from its pinned code: a C RADIO v2 H encoder with a neck, and an mBART
+    decoder. The encoder's code is another repository's (REMOTE_PARTS), which its config names without a
+    revision; it is fetched at the pinned revision into a folder whose name has no "--" (transformers
+    splits a class reference there) and the config points at it. The neck's widths are constants in
+    the code (ViT H width 1280 to 1024, a summary projection from 3 x 1280), so the encoder keeps the
+    ViT H width at one block deep (timm's depth through the config's model_kwargs); the decoder keeps
+    its width 1024 (the neck's output) at one layer and a 512 token vocabulary."""
+    import shutil
+    from huggingface_hub import snapshot_download
+    from transformers.dynamic_module_utils import get_class_from_dynamic_module
+    from transformers.utils import HF_MODULES_CACHE
+    path = _remote_dir(mt)
+    repo, rev = REMOTE_PARTS[mt]
+    radio = os.path.join(os.environ.get("TRUESTAR_PYDEPS", "/srv/truestar/pydeps"), f"c-radio-v2-h-{rev[:8]}")
+    if not os.path.isdir(radio):
+        shutil.copytree(snapshot_download(repo, revision=rev, allow_patterns=["config.json", "*.py"],
+                                          ignore_patterns=["*/*"]), radio)
+    # a local class reference is copied into the modules cache file by file; the whole folder up front
+    shutil.copytree(radio, os.path.join(HF_MODULES_CACHE, "transformers_modules", os.path.basename(radio)),
+                    dirs_exist_ok=True)
+    base = AutoConfig.from_pretrained(path, trust_remote_code=True)
+    d = base.to_dict()
+    d["encoder"]["args"]["model_kwargs"] = {"depth": 1}
+    d["encoder"]["auto_map"] = {"AutoConfig": radio + "--hf_model.RADIOConfig",
+                                "AutoModel": radio + "--hf_model.RADIOModel"}
+    d["decoder"].update(decoder_layers=1, vocab_size=512, max_position_embeddings=64)
+    d.update(vocab_size=512, class_token_start_idx=400)
+    cfg = type(base).from_dict(d)
+    cls = get_class_from_dynamic_module(cfg.auto_map["AutoModel"], path)
+    return cls(cfg)
+
+
+def _nemotron_parse_example(model, g):
+    # 64 x 64 pixels: a 4 x 4 patch grid, which the neck's (1, 4) convolution folds to 4 tokens and a summary
+    return (["pixel_values", "decoder_input_ids"],
+            [torch.randn(1, 3, 64, 64, generator=g), torch.randint(3, 300, (1, 6), generator=g)], {"use_cache": False})
+
+
 # Hub code that does not import on transformers 5 (DeepSeek OCR imports LlamaFlashAttention2, removed in
 # 5.0): its row runs on the transformers its config.json declares, and the row says so
 REMOTE_TF = {"deepseek_vl_v2": "4.46.3"}
 
 REMOTE_EXAMPLE = {"internvl_chat": _internvl_example, "moondream1": _moondream_example,
-                  "deepseek_vl_v2": _deepseek_ocr_example}
-REMOTE_MODEL = {"moondream1": _moondream, "deepseek_vl_v2": _deepseek_ocr}
+                  "deepseek_vl_v2": _deepseek_ocr_example, "nemotron_parse": _nemotron_parse_example}
+REMOTE_MODEL = {"moondream1": _moondream, "deepseek_vl_v2": _deepseek_ocr, "nemotron_parse": _nemotron_parse}
 
 # per type: why the probe does not build it (a measured, written reason; still a row)
 TYPE_REASON = {
@@ -499,6 +543,17 @@ TYPE_REASON = {
                   "One traced tracking step cannot stand in for it: the step reads each object's score into "
                   "Python as a float (tracker_obj_scores_global.sigmoid().tolist(), refused as TS1772) and keys "
                   "its outputs by object ids read with .tolist(), so which outputs exist changes per frame",
+}
+
+
+# per type: why no probe can build it at all (checked against the Hub and transformers on the date given;
+# a row with stage "impossible", counted apart from the types that fail)
+IMPOSSIBLE = {
+    "deepseek_v41": "no model code to build (checked 2026-12-16): transformers 5.27.1 has no deepseek_v41 model and "
+                    "deepseek-ai/DeepSeek-V4.1-Flash (revision 314113f8) has no auto_map and no modeling file; its "
+                    "only model code is inference/model.py, a standalone script whose layers call FP8 and FP4 GEMM, "
+                    "sparse attention and Sinkhorn kernels written in tilelang 0.1.12 (inference/kernel.py) and that "
+                    "sets the default device to CUDA, so there is no PyTorch module to import or compare against",
 }
 
 
@@ -762,7 +817,9 @@ def main():
     print(f"transformers {transformers.__version__} torch {torch.__version__}", flush=True)
     counts = {}
     for mt in types:
-        if mt in REMOTE:
+        if mt in IMPOSSIBLE:
+            rec = {"type": mt, "kind": kind, "stage": "impossible", "error": IMPOSSIBLE[mt]}
+        elif mt in REMOTE:
             _remote_deps(install=True)
             rec = _child(mt, kind, False, mem, 600)
         elif mt not in CONFIG_MAPPING_NAMES or (mt not in M and mt not in TYPE_MODEL):

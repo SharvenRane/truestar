@@ -610,13 +610,21 @@ def test_integer_tensor_work_is_listed_not_hidden():
     cp = check_program(prog, [rnd(3, 8)], "cpu", "float32")
     assert cp.report.fallbacks == []
     assert [(e["ops"], e["impl"]) for e in cp.report.library] == [(["cumsum"], "torch integer cumsum")]
-    # an integer op outside that list still takes the named fallback
+    # an integer flip joined it on 2026-12-16 (Kolibri 1.1's indexer): a listed device step
     b = Builder("ints3")
     x = b.input("x", torch.float32, ("B", 8))
     idx = b.op("arange", start=0, end=8, step=1, dtype=torch.int64)
     prog = b.build([b.op("mul", x, b.op("flip", idx, dims=[0]))])
     cp = check_program(prog, [rnd(3, 8)], "cpu", "float32")
-    assert [f["ops"] for f in cp.report.fallbacks] == [["flip"]]
+    assert cp.report.fallbacks == []
+    assert [(e["ops"], e["impl"]) for e in cp.report.library] == [(["flip"], "torch integer flip")]
+    # an integer op outside that list still takes the named fallback
+    b = Builder("ints4")
+    x = b.input("x", torch.float32, ("B", 8))
+    idx = b.op("arange", start=0, end=8, step=1, dtype=torch.int64)
+    prog = b.build([b.op("mul", x, b.op("relu", idx))])
+    cp = check_program(prog, [rnd(3, 8)], "cpu", "float32")
+    assert [f["ops"] for f in cp.report.fallbacks] == [["relu"]]
 
 
 def test_op_with_no_lowering_and_no_reference_fails_loudly():

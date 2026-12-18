@@ -16,6 +16,8 @@ from . import driver
 
 _SINK = _binsink.SINK
 _done = [False]
+# CUfunction handle value -> (binary digest, driver.Module, entry name), for program images
+FUNCS: dict = {}
 
 
 def install() -> None:
@@ -30,10 +32,12 @@ def install() -> None:
     def module_init(self, ptx, *args, **kwargs):
         init(self, ptx, *args, **kwargs)
         self.ts_digest = "lumen:" + _binsink.digest_of(ptx)
+        self.ts_image = ptx          # what the module was loaded from (a program image stores it)
 
     def module_function(self, name):
         fn = function(self, name)
         fn.ts_digest = getattr(self, "ts_digest", None)
+        FUNCS[fn.handle.value] = (fn.ts_digest, self, name)
         return fn
 
     def launcher_call(self, *args, **kwargs):

@@ -375,6 +375,28 @@ def r_rel_compose(c: Ctx, step) -> Tuple[Fact, Form]:
     return ("rel", (n1[0], n2[1])), f1 + f2 + f1 * f2
 
 
+def r_rel_invert(c: Ctx, step) -> Tuple[Fact, Form]:
+    """``|b / a - 1| <= r / (1 - r)`` from ``|a / b - 1| <= r``, r a number below 1: with ``q = a / b``,
+    ``|1 / q - 1| = |1 - q| / |q|`` and ``|q| >= 1 - r``."""
+    (r1,) = _uses(step, 1, c.where)
+    (a, b), f = c.fact(r1, "rel")
+    if f.scales():
+        raise CertError(BAD_PROOF, c.where, f"{r1!r} bounds the ratio by a form, rel_invert needs a number")
+    r = f.value({})
+    c.need(r < 1, f"r < 1 (r = {float(r):.3g})")
+    return ("rel", (b, a)), Form.const(r / (1 - r))
+
+
+def r_rel_dist(c: Ctx, step) -> Tuple[Fact, Form]:
+    """``|a - b| <= r G`` from ``|a / b - 1| <= r`` and ``|b| <= G``: ``|a - b| = |a / b - 1| |b|``."""
+    r1, r2 = _uses(step, 2, c.where)
+    (a, b), fr = c.fact(r1, "rel")
+    (b2,), g = c.fact(r2, "abs")
+    if b2 != b:
+        raise CertError(BAD_PROOF, c.where, f"needs |{b}|, {r2!r} bounds |{b2}|")
+    return ("dist", (a, b)), fr * g
+
+
 def r_weaken(c: Ctx, step) -> Tuple[Fact, Form]:
     """The same fact with a larger bound (the claim check does the comparison)."""
     (r1,) = _uses(step, 1, c.where)
@@ -388,7 +410,7 @@ RULES: Dict[str, Callable[[Ctx, Dict], Tuple[Fact, Form]]] = {
     "round_result": r_round_result, "triangle": r_triangle, "abs_from": r_abs_from, "identity": r_identity,
     "add_dist": r_add_dist, "mul_dist": r_mul_dist, "const": r_const, "substitute": r_substitute,
     "exp2_rel": r_exp2_rel, "rel_compose": r_rel_compose, "weaken": r_weaken, "abs_mul": r_abs_mul,
-    "abs_add": r_abs_add, "abs_diff": r_abs_diff,
+    "abs_add": r_abs_add, "abs_diff": r_abs_diff, "rel_invert": r_rel_invert, "rel_dist": r_rel_dist,
 }
 
 

@@ -8,6 +8,7 @@ import TruestarProofs.TCWindowLate
 import TruestarProofs.AmdInstances
 import TruestarProofs.Binned
 import TruestarProofs.Crt
+import TruestarProofs.Garner
 import TruestarProofs.Fp8
 import TruestarProofs.AccConstants
 import TruestarProofs.AccWidth

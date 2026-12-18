@@ -1,6 +1,6 @@
 """CPU row sums of a float32 matrix (cpu_backend.emit_rowsum, kernel/cpu_bits.rowsum16): a gradient
 norm's sum of squares per row and a plain sum per row, ROWSUM_ROWS rows at a time transposed in
-registers, with the bits of the plain loop nests (TRUESTAR_CPU_TILE=0) and of numpy loops in r
+registers, with the bits of the plain loop nests (cpu_backend.TILE off) and of numpy loops in r
 order, on NaN, infinities, signed zeros, subnormal and huge values; shapes the form does not take
 keep the scalar form."""
 
@@ -55,9 +55,9 @@ def _fill(n, r, seed, special):
 @pytest.mark.parametrize("n,r", [(16, 8), (64, 40), (1024, 256), (32, 1024)])
 def test_row_sums_match_the_loop_nests(monkeypatch, sq, n, r):
     monkeypatch.setenv("TRUESTAR_VERIFY", "off")
-    monkeypatch.setenv("TRUESTAR_CPU_TILE", "0")
+    monkeypatch.setattr("truestar.kernel.cpu_backend.TILE", False)
     old = K.compile(_kernel(n, r, sq), "cpu")
-    monkeypatch.setenv("TRUESTAR_CPU_TILE", "1")
+    monkeypatch.setattr("truestar.kernel.cpu_backend.TILE", True)
     new = K.compile(_kernel(n, r, sq), "cpu")
     assert "row sums" in new.art.source and "row sums" not in old.art.source
     for special in (False, True):

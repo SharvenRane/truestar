@@ -19,6 +19,7 @@ import os
 import sys
 
 from ._commands import REPRO_DIR
+from .outflags import add_json_out as _add_json_out
 
 EXIT_OK, EXIT_DIVERGENT, EXIT_USAGE = 0, 1, 2
 
@@ -158,7 +159,7 @@ def _build_parser() -> argparse.ArgumentParser:
     c = sub.add_parser("check", help="compare a model across every backend on this machine")
     c.add_argument("model", help="python file defining get_model() and get_inputs()")
     c.add_argument("--backends", help="comma separated, e.g. cpu,cuda (default: all available)")
-    c.add_argument("--json", dest="json_path", help="also write the full report as JSON here")
+    _add_json_out(c, help="also write the full report as JSON here")
     c.add_argument("--repro-dir", default=REPRO_DIR, help="where to write repro scripts")
     c.add_argument("--no-repro", action="store_true", help="do not write repro scripts")
     c.add_argument("--top", type=int, default=5, help="layers to list per backend")
@@ -188,7 +189,7 @@ def _build_parser() -> argparse.ArgumentParser:
                                        "every sim:* profile)")
     pr.add_argument("--dtype", default="float32", choices=("float32", "float16", "bfloat16"),
                     help="dtype the special values are probed in")
-    pr.add_argument("--json", dest="json_path", help="also write the JSON here")
+    _add_json_out(pr, help="also write the JSON here")
     pr.add_argument("--format", choices=("text", "agent"), default="text",
                     help="text: a report for people; agent: one JSON document on stdout (docs/AGENT_INTERFACE.md)")
     from .fix.cli import add_parser as _add_fix
@@ -226,6 +227,9 @@ def _build_parser() -> argparse.ArgumentParser:
     from .conform.cli import add_parser as _add_conform  # docs/CONFORM.md
 
     _add_conform(sub)
+    from .evidence.cli import add_parser as _add_evidence  # docs/EVIDENCE_REPORT.md
+
+    _add_evidence(sub)
     from .fingerprint.cli import add_parser as _add_fingerprint  # docs/CROSS_CHIP.md
 
     _add_fingerprint(sub)
@@ -275,7 +279,8 @@ def _build_parser() -> argparse.ArgumentParser:
     _add_reference_parsers(sub)
     m = sub.add_parser("mcp", help="run the MCP server on stdin/stdout")
     m.add_argument("--impl", choices=("auto", "sdk", "builtin"), default="auto",
-                   help="auto uses the official mcp package when installed, else the builtin one")
+                   help="auto and builtin: the builtin server (MCP 2026-07-28 and the 2025 revisions, tasks, "
+                        "progress, cancellation, resources); sdk: the official mcp package, tools only")
     m.set_defaults(format="text")
     e = sub.add_parser("export", help="export a model to a verified .tstar artifact, or with --to to a deployable "
                                       "file verified in its own runtime")
@@ -290,7 +295,7 @@ def _build_parser() -> argparse.ArgumentParser:
                                                    "tflite:interp, pte:cpu, c:cc)")
     e.add_argument("--force", action="store_true", help="write the file even when its runtime check fails (TS1415)")
     e.add_argument("--samples", type=int, default=4, help="inputs the file is checked on, the example first (default 4)")
-    e.add_argument("--json", dest="json_path", default=None, help="--to: also write the report as JSON here")
+    _add_json_out(e, help="--to: also write the report as JSON here")
     e.add_argument("--static-batch", action="store_true", help="freeze the batch size (default: symbolic B)")
     e.add_argument("--max-batch", type=int, default=None, help="upper bound of the batch symbol (default: none)")
     e.add_argument("--dynamic", action="append", metavar="ARG:AXIS[=NAME[MIN..MAX]]",
@@ -314,7 +319,7 @@ def _build_parser() -> argparse.ArgumentParser:
     pc.add_argument("--kv-type", choices=("f32", "f16"), default="f32", help="gguf: KV cache type (default f32)")
     pc.add_argument("--threads", type=int, default=4, help="gguf: engine threads (default 4)")
     pc.add_argument("--keras-backends", default="jax,torch", help="keras: backends to run (default jax,torch)")
-    pc.add_argument("--json", dest="json_path", help="also write the agent JSON here")
+    _add_json_out(pc, help="also write the agent JSON here")
     pc.add_argument("--top", type=int, default=5, help="modules to list")
     pc.add_argument("--format", choices=("text", "agent"), default="text",
                     help="text: a report for people; agent: one JSON document on stdout (docs/AGENT_INTERFACE.md)")
@@ -343,7 +348,7 @@ def _build_parser() -> argparse.ArgumentParser:
     kc.add_argument("--eval-mode", action="store_true", help="run a Model with BatchNorm "
                     "layers and its ModelNew in eval mode (running statistics); by default "
                     "they run in train mode, as a new nn.Module does")
-    kc.add_argument("--json", dest="json_path", help="also write the agent JSON here")
+    _add_json_out(kc, help="also write the agent JSON here")
     kc.add_argument("--format", choices=("text", "agent"), default="text",
                     help="text: a report for people; agent: one JSON document on stdout (docs/AGENT_INTERFACE.md)")
     from .edge_cli import add_parsers as _edge_parsers  # verify, firstdiff, bits, bisect, migrate-check, evalcert
@@ -360,7 +365,7 @@ def _build_parser() -> argparse.ArgumentParser:
     v.add_argument("--no-flags", action="store_true", help="do not rerun with torch flag sets")
     v.add_argument("--train", action="store_true",
                    help="training mode: keyed dropout masks drawn per row; training batch norm is batch dependent")
-    v.add_argument("--json", dest="json_path", help="also write the agent JSON here")
+    _add_json_out(v, help="also write the agent JSON here")
     v.add_argument("--format", choices=("text", "agent"), default="text",
                    help="text: a report for people; agent: one JSON document on stdout (docs/AGENT_INTERFACE.md)")
     r = sub.add_parser("run", help="run a .tstar artifact (no model code needed)")
@@ -378,7 +383,9 @@ def _build_parser() -> argparse.ArgumentParser:
 
     _recdiff_parsers(sub)
     _add_profile_parser(sub)  # profile (docs/PROFILE.md)
-    return p
+    from .outflags import unify
+
+    return unify(p)  # one output vocabulary on every --format (truestar.outflags)
 
 
 _REFERENCE = ("codes", "explain", "switches", "bugreport")  # answered without building the full parser
@@ -448,7 +455,7 @@ def _add_profile_parser(sub) -> None:
     r.add_argument("--crosscheck", action="store_true",
                    help="also run the calls under torch.profiler and compare counts and totals")
     r.add_argument("--top", type=int, default=15, help="steps and lines to list in the text table")
-    r.add_argument("--json", dest="json_path", help="also write the agent JSON here")
+    _add_json_out(r, help="also write the agent JSON here")
     r.add_argument("--format", choices=("text", "agent"), default="text",
                    help="text: a report for people; agent: one JSON document on stdout (docs/AGENT_INTERFACE.md)")
 
@@ -467,8 +474,8 @@ def _add_rlpair_parser(sub) -> None:
                         "reports the KL divergence (exit 0 only when it is exactly 0)")
     r.add_argument("--mode", choices=("same_bits", "policy", "eager"), default="policy",
                    help="with --rollout: policy (policy invariant programs, default), eager (the same source "
-                        "run eagerly by PyTorch) or same_bits (cross vendor; refused for RoPE decoders such as "
-                        "the built in policy, TS1092)")
+                        "run eagerly by PyTorch) or same_bits (cross vendor, GPU only; round once math, "
+                        "cos and sin included)")
     r.add_argument("--dtype", choices=("float32", "bfloat16", "float16"), default="float32",
                    help="with --rollout: the policy's precision (default float32)")
     r.add_argument("--rows", type=int, default=8, help="with --rollout: prompts (default 8)")
@@ -492,55 +499,32 @@ def _add_rlpair_parser(sub) -> None:
                    help="also compare the trainer at TP 1 with the pair file's tp_logits(model, "
                         "tokens, tp) bitwise (a one device simulation)")
     r.add_argument("--top", type=int, default=5, help="worst positions and modules to list")
-    r.add_argument("--json", dest="json_path", help="also write the agent JSON here")
+    _add_json_out(r, help="also write the agent JSON here")
     r.add_argument("--format", choices=("text", "agent"), default="text",
                    help="text: a report for people; agent: one JSON document on stdout (docs/AGENT_INTERFACE.md)")
 
 
 def _wants_agent(argv) -> bool:
-    """True when the command line asks for agent JSON: --format agent, or TRUESTAR_FORMAT=agent with no
-    explicit --format."""
-    argv = list(argv)
-    for i, a in enumerate(argv):
-        if a.startswith("--format="):
-            return a == "--format=agent"
-        if a == "--format":
-            return i + 1 < len(argv) and argv[i + 1] == "agent"
-    return _env_format() == "agent"
+    """True when the command line asks for machine output: --format json or agent, --format auto off a
+    terminal, or TRUESTAR_FORMAT with no explicit --format (truestar.outflags)."""
+    from .outflags import machine_wanted
+
+    return machine_wanted(argv)
 
 
 def _env_format() -> str:
-    """TRUESTAR_FORMAT: "agent" or "text"; unset or any other value gives "" (a warning on stderr for
-    a value that is neither)."""
-    v = os.environ.get("TRUESTAR_FORMAT", "").strip().lower()
-    if v in ("", "agent", "text"):
-        return v
-    if not _WARNED_FORMAT:
-        _WARNED_FORMAT.append(v)
-        print(f"truestar: warning: TRUESTAR_FORMAT={v!r} is not agent or text; ignored", file=sys.stderr)
-    return ""
+    """TRUESTAR_FORMAT: text, json, agent or auto; "" when unset or another value (truestar.outflags)."""
+    from .outflags import env_format
 
-
-_WARNED_FORMAT: list = []
+    return env_format()
 
 
 def _format_from_env(parser: argparse.ArgumentParser) -> argparse.ArgumentParser:
-    """TRUESTAR_FORMAT=agent: every command whose --format takes agent defaults to it, so an agent that
-    forgets the flag still gets one JSON document on stdout. An explicit --format still wins."""
-    if _env_format() != "agent":
-        return parser
-    stack, seen = [parser], set()
-    while stack:
-        p = stack.pop()
-        if id(p) in seen:
-            continue
-        seen.add(id(p))
-        for act in p._actions:
-            if isinstance(act, argparse._SubParsersAction):
-                stack.extend(act.choices.values())
-            elif act.dest == "format" and act.choices and "agent" in act.choices:
-                act.default = "agent"
-    return parser
+    """Every --format takes the shared vocabulary (text, json, agent, auto) and defaults to TRUESTAR_FORMAT,
+    so an agent that forgets the flag still gets one JSON document on stdout. An explicit --format wins."""
+    from .outflags import unify
+
+    return unify(parser)
 
 
 def _model_arg(argv):
@@ -557,7 +541,7 @@ def _model_arg(argv):
     return None
 
 
-_VALUE_FLAGS = ("--backends", "--json", "--repro-dir", "--top", "--format", "--steps", "--lr",
+_VALUE_FLAGS = ("--backends", "--json", "--json-out", "--repro-dir", "--top", "--format", "--steps", "--lr",
                 "--sweep", "--receipt")
 
 
@@ -616,6 +600,14 @@ def main(argv=None) -> int:
 
         install_hook(sys.argv[1:])
     argv = sys.argv[1:] if argv is None else list(argv)
+    from . import sandbox
+
+    try:
+        argv, sandbox_s = sandbox.split_flag(argv)
+    except ValueError as exc:
+        return _usage_refusal(argv, "TS021", str(exc))
+    if sandbox_s is not None:
+        sandbox.enter()
     fast = _fast(argv)
     if fast is not None:
         return fast
@@ -643,12 +635,34 @@ def main(argv=None) -> int:
                 print(f"run '{parser.prog} --help' for every flag", file=sys.stderr)
         return EXIT_USAGE
 
+    if sandbox_s is not None:
+        why = sandbox.refusal(a)
+        if why is not None:
+            return _usage_refusal(argv, sandbox.REFUSED, f"[{sandbox.REFUSED}] sandbox: {why}", a)
+        sandbox.start_timer(sandbox_s, machine=getattr(a, "format", "text") in ("agent", "json"))
     _warn_untested_torch()
+    from .progress import setup_logging
+
+    setup_logging()
     if getattr(a, "receipt", None) and a.cmd != "receipt":
         from .prreceipt import capture
 
         return capture(a, argv, lambda: _dispatch(a))
     return _dispatch(a)
+
+
+def _usage_refusal(argv, code: str, message: str, a=None) -> int:
+    """A refusal before the command runs (exit 2): one JSON document on stdout when machine output was asked
+    for, else ``error [CODE]: message`` on stderr."""
+    machine = getattr(a, "format", None) in ("agent", "json") if a is not None else _wants_agent(argv)
+    if machine:
+        from .agent import dumps, error_to_agent
+
+        print(dumps(error_to_agent(code, message, _model_arg(argv))))
+    else:
+        text = message[len(code) + 3:] if message.startswith(f"[{code}] ") else message
+        print(f"error [{code}]: {text}", file=sys.stderr)
+    return EXIT_USAGE
 
 
 def _dispatch(a) -> int:
@@ -700,17 +714,26 @@ def _dispatch(a) -> int:
 
         return bugreport_cli(a)
     if a.cmd == "switches":
-        from .switches import SWITCHES, active
+        from .switches import RENAMED, SWITCHES, active
 
         def row(name, sw, value=None):
             d = {"name": name}
             if value is not None:
                 d["value"] = value
+            if sw is None and name in RENAMED:  # an old name: honored this release as its new switch
+                new = RENAMED[name][0]
+                d.update(SWITCHES[new].__dict__, renamed_to=new, code="TS2720")
+                return d
             d.update(sw.__dict__ if sw else {"known": False})
             return d
 
         doc = {"set": [row(n, sw, v) for n, (v, sw) in active().items()],
-               "unknown": [n for n, (_, sw) in active().items() if sw is None], "doc": "docs/SWITCHES.md"}
+               "unknown": [n for n, (_, sw) in active().items() if sw is None and n not in RENAMED],
+               "renamed": {n: RENAMED[n][0] for n in active() if n in RENAMED}, "doc": "docs/SWITCHES.md"}
+        from .outflags import renamed_warning
+
+        for old, new in doc["renamed"].items():
+            print(renamed_warning(old, new), file=sys.stderr)
         if a.all:
             doc["switches"] = [row(n, sw) for n, sw in sorted(SWITCHES.items())]
         code = EXIT_OK
@@ -756,6 +779,10 @@ def _dispatch(a) -> int:
         from .evalcert import run as evalcert_run
 
         return evalcert_run(a)
+    if a.cmd == "agentlog":
+        from .agentlog import run as agentlog_run
+
+        return agentlog_run(a)
     if a.cmd == "referee":
         from .referee.command import run as referee_run
 
@@ -847,6 +874,10 @@ def _dispatch(a) -> int:
         from .sentinel.cli import run as sentinel_run
 
         return sentinel_run(a)
+    if a.cmd == "evidence":
+        from .evidence.cli import run as evidence_run
+
+        return evidence_run(a)
     if a.cmd == "orderprobe":
         from .orderprobe import run as orderprobe_run
 
@@ -899,6 +930,9 @@ def _dispatch(a) -> int:
 
 
 def _check(a) -> int:
+    import time
+
+    t0 = time.perf_counter()
     agent = a.format == "agent"
     # In agent mode stdout carries exactly one JSON document: anything the user's model prints
     # goes to stderr instead.
@@ -923,6 +957,7 @@ def _check(a) -> int:
     with quiet:
         try:
             model, inputs, kwargs = _load(a.model)
+            t_loaded = time.perf_counter()
             run, extra = check, {}
             if a.backward:
                 from .gradcheck import grad_check as run
@@ -945,8 +980,10 @@ def _check(a) -> int:
     if agent:
         from .agent import dumps, report_to_agent
 
+        from .agent import add_timing
+
         doc = report.to_agent(a.model) if a.backward else report_to_agent(report, a.model)
-        print(dumps(doc))
+        print(dumps(add_timing(doc, t0, {"load": t_loaded - t0, "check": time.perf_counter() - t_loaded})))
     else:
         print(report.to_text(top=a.top))
     if a.json_path:

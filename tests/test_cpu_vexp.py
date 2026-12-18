@@ -14,7 +14,7 @@ slow tier.
 
 Then the generated kernels: with vector math on, a flat loop computes exp through vexp / vexp32,
 the GELU through gelu32, erf in a loop of its own and stores branch free, and gives the bits of
-the scalar loop (TRUESTAR_CPU_VEXP=0), NaN and infinities included.
+the scalar loop (cpu_backend.VEXP off), NaN and infinities included.
 """
 
 from __future__ import annotations
@@ -524,9 +524,9 @@ def test_erf1p32_every_float32():
 def _both(k, monkeypatch):
     fs = []
     for on in ("0", "1"):
-        monkeypatch.setenv("TRUESTAR_CPU_VEXP", on)
+        monkeypatch.setattr("truestar.kernel.cpu_backend.VEXP", on != "0")
         fs.append(K.compile(k, "cpu"))
-    monkeypatch.delenv("TRUESTAR_CPU_VEXP")
+    monkeypatch.setattr("truestar.kernel.cpu_backend.VEXP", True)
     return fs
 
 
@@ -632,9 +632,9 @@ def test_vexp_switch_restores_the_old_key(monkeypatch):
     x = K.buffer("x", (M, 256))
     i, j = K.axis("i", M), K.axis("j", 256)
     k = K.kernel("e", [K.output("y", (i, j), K.exp(x[i, j] * 2.0))])
-    monkeypatch.setenv("TRUESTAR_CPU_VEXP", "0")
+    monkeypatch.setattr("truestar.kernel.cpu_backend.VEXP", False)
     key_old = K.kernel_key(k, "cpu")
-    monkeypatch.delenv("TRUESTAR_CPU_VEXP")
+    monkeypatch.setattr("truestar.kernel.cpu_backend.VEXP", True)
     assert key_old != K.kernel_key(k, "cpu")
 
 
@@ -692,7 +692,7 @@ def test_flat_loop_sigmoid_uses_vexp_same_bits(monkeypatch):
     """SiLU over 300 columns in float32 (vexp32 of -|x|) and float64 (vexp), and the SiLU of a
     linear layer's float32 rounded sums (the gate of decode's MLP, a shared contraction kernel):
     the exp of each sigmoid runs in cpu_vexp before the loop and the loop gives the bits of the
-    scalar _sigmoid (TRUESTAR_CPU_VEXP=0), NaN, infinities, -0 and saturated values included."""
+    scalar _sigmoid (cpu_backend.VEXP off), NaN, infinities, -0 and saturated values included."""
     monkeypatch.setenv("TRUESTAR_VERIFY", "off")
     M, N, R = K.sym("M"), 300, 64
     x = K.buffer("x", (M, N))

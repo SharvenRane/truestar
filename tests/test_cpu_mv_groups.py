@@ -164,7 +164,7 @@ def test_attention_scores_kernel_calls_contract_with_the_loop_nest_bits(monkeypa
     """A scores kernel with four row axes ([batch, kv head, group, query] x positions, the masked
     softmax input of GQA decode) calls contract (under the float32 contract kernel/cpu_mm32.mm32)
     once per batch index; the values (positions along k, head_dim the contiguous columns) keep the
-    tiled loop nest. Bits of TRUESTAR_CPU_TILE=0 under the same contract."""
+    tiled loop nest. Bits of cpu_backend.TILE off under the same contract."""
     import math
     import torch
     from truestar import kernel as K
@@ -178,9 +178,9 @@ def test_attention_scores_kernel_calls_contract_with_the_loop_nest_bits(monkeypa
     k = K.kernel("scores4", [K.output("y", (b, h, g, t, s), K.where(K.ne(m[0, 0, 0, t, s], 0.0), dot * 0.1767766952966369, -math.inf))])
     fs = []
     for tile in ("0", "1"):
-        monkeypatch.setenv("TRUESTAR_CPU_TILE", tile)
+        monkeypatch.setattr("truestar.kernel.cpu_backend.TILE", tile != "0")
         fs.append(K.compile(k, "cpu"))
-    monkeypatch.delenv("TRUESTAR_CPU_TILE")
+    monkeypatch.setattr("truestar.kernel.cpu_backend.TILE", True)
     old, new = fs
     form = "_sh.contract(" if acc == "float64" else "_mm.mm32("
     assert form in new.art.source and form not in old.art.source

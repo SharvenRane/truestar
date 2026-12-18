@@ -367,6 +367,9 @@ def test_real_new_processes(cache, device):
 
 @cuda
 def test_cuda_receipt_names_the_kernel_binaries_and_a_changed_one_checks_again(cache, monkeypatch):
+    # the plan replay of a receipt: a program image would answer from its own stored binaries, whose
+    # changed digest tests/test_program_image.py covers
+    monkeypatch.setenv("TRUESTAR_IMAGES", "0")
     prog, x = _program()
     cp, out1 = _new_process_like(prog, x, "cuda")
     assert cp.compile_cache["verify"] == "stored"

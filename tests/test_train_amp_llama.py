@@ -38,7 +38,7 @@ def _grads_via_sgd(model, ex, tloss, x, y, lce: str, monkeypatch):
     from torch.export import Dim
     from truestar import ir, train as T
     from truestar.train.compiled import CompiledTrainStep
-    monkeypatch.setenv("TRUESTAR_LINEAR_CROSS_ENTROPY", lce)
+    monkeypatch.setattr("truestar.ir.fused_ce.LINEAR", lce != "0")
     prog = ir.import_module(copy.deepcopy(model).eval(), (ex,), dynamic_shapes=({0: Dim("B", max=64)},))
     step = T.build_train_step(prog, tloss, T.SGD(1.0), params=model, amp=T.AutocastPolicy.cuda(torch.bfloat16))
     cs = CompiledTrainStep(step, "cuda", verify="off")
@@ -80,7 +80,7 @@ _NORMS = ("blocks.0.n1.weight_new", "blocks.0.n2.weight_new", "blocks.1.n1.weigh
 def _llama_step(monkeypatch, opt="adamw"):
     import bench_train_amp as BA
     monkeypatch.setenv("TRUESTAR_COMPILE_CACHE", "0")      # every first call runs its end to end check
-    monkeypatch.delenv("TRUESTAR_LINEAR_CROSS_ENTROPY", raising=False)
+    monkeypatch.setattr("truestar.ir.fused_ce.LINEAR", True)
     torch.backends.cuda.matmul.allow_tf32 = False
     torch.manual_seed(0)
     model, ex, data, tloss, _ = BA.make_case("llama")

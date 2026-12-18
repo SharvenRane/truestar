@@ -380,7 +380,7 @@ def main():
     ap.add_argument("--json", default=None)
     ap.add_argument("--compact", action="store_true", help="breakdowns without the per kernel lists (short output)")
     ap.add_argument("--unfused-attention", action="store_true",
-                    help="TRUESTAR_FUSED_ATTENTION_GRAD=0: the attention backward lowered to its parts (before)")
+                    help="ir.attention_grad.ENABLED off: the attention backward lowered to its parts (before)")
     ap.add_argument("--det-baseline", action="store_true",
                     help="add the informational row 'best deterministic baseline': eager and torch.compile "
                          "max-autotune under torch.use_deterministic_algorithms, timed in a child process")
@@ -390,8 +390,9 @@ def main():
     a = ap.parse_args()
     if a.deterministic:
         print(json.dumps({"deterministic": DET.enable()}), flush=True)
+    from truestar.ir import attention_grad as AG
     if a.unfused_attention:
-        os.environ["TRUESTAR_FUSED_ATTENTION_GRAD"] = "0"
+        AG.ENABLED = False
     torch.backends.cuda.matmul.allow_tf32 = a.tf32
     torch.backends.cudnn.allow_tf32 = a.tf32
     d, layers, heads, ffn, vocab, seq = PRESETS[a.preset]
@@ -419,7 +420,7 @@ def main():
         if side not in tools:
             continue
         # *_unfused: the attention backward lowered to its parts (the tree before attention_grad)
-        os.environ["TRUESTAR_FUSED_ATTENTION_GRAD"] = "0" if (a.unfused_attention or "unfused" in side) else "1"
+        AG.ENABLED = not (a.unfused_attention or "unfused" in side)
         base = _mem_mark(a.device)
         ts = TruestarSide(model, tokens, a.device, a.dtype, side.startswith("graph"), a.group, {})
         t0 = time.perf_counter()

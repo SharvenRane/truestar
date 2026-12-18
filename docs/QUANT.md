@@ -787,6 +787,88 @@ Not done: the TinyLlama MXFP8 model compiled in float32 on the L40S is refused b
 (ProgramMismatchError in a fused linear, residual add and cast region, relative error 1.56e-4 at one
 element over its tolerance, whose value the record cuts off at "6.23e-0"; every op of the region
 passes alone). Truestar refuses rather
-than returns the numbers; the bound of that fused region needs a look by the verifier owner. MXFP4,
-MXFP8 and NVFP4 folders run as float weights, not on the FP4 and MX kernels (the native model has no MX
-or NVFP4 linear yet). gpt-oss and other mixture of experts checkpoints were not run end to end here.
+than returns the numbers; the bound of that fused region needs a look by the verifier owner. MXFP8
+folders and weights only FP4 folders run as float weights (W4A4 MXFP4 and NVFP4 folders load natively
+since 12-16, next section). gpt-oss and other mixture of experts checkpoints were not run end to end here.
+
+## Native MXFP4 and NVFP4 layers (wave 07, 12-16)
+
+`models.from_pretrained(folder)` (no `dequantize`) loads a W4A4 FP4 folder as native quantized layers:
+every block linear is a `QuantizedLinear` with spec `mxfp4` or `nvfp4` whose leaves are the file's own bytes
+(`qdata` the packed E2M1 codes, `qscale` the UE8M0 or E4M3 scale bytes, and for NVFP4 the float32 tensor
+scale in the `qzero` slot; layout table in `quant/native.py`). Its call is the IR op `quant_linear`:
+
+* the float64 reference interpreter computes x quantized by the format's activation rule (MXFP4: E8M0
+  block scales from each 32 input block's amax; NVFP4: a per call float32 tensor scale amax / (448 * 6)
+  and E4M3 block scales of amax / 6 over it), times the exactly decoded weight;
+* on CUDA the compiled program runs the FP4 kernel (`tl.dot_scaled`, verdict a on its first call per shape)
+  for MXFP4 from sm_89 and NVFP4 from sm_100 (Triton cannot compile NVFP4's E4M3 scaled dot on sm_89 or
+  sm_90); below that, or for an input dim that is not a multiple of 128, the float64 reference rounded once.
+  The end to end check takes each W4A4 layer's float64 product of the activations quantized from the
+  device's own input (`Runtime.quant_boundary`, as for W8A8).
+
+Which folders: `mxfp4` and `nvfp4` are W4A4 formats, so the folder's config must declare 4 bit activations:
+ModelOpt `quant_algo: NVFP4`, or compressed tensors config groups whose `input_activations` have
+`num_bits: 4`. A weights only folder (NVFP4A16, gpt-oss MXFP4) keeps 16 bit activations in its own model,
+which the W4A4 layer would change, so it stays TS464 and the message names `dequantize=True`. A
+compressed tensors NVFP4 folder divides by its global scale (no float32 tensor scale holds that value) and
+also stays on `dequantize=True`. Static `input_scale` tensors are not used (TS466; the kernel computes the
+scales per call) and KV cache scales (ModelOpt `kv_cache_scheme: FP8`) are listed in `ignored` with TS466:
+the native model keeps its KV cache in the activation dtype.
+
+Tests (tests/test_quant_native_fp4.py): the activation rule equals an independent quantizer written from
+the OCP MX and NVFP4 definitions bit for bit (zero rows, zero blocks, ties); one `quant_linear` in a native
+function is that quantizer's activations times the independent decoder's weight, bit for bit in float64;
+a loaded folder's leaves decode to the file's values; a block scale one step off changes the logits; a
+weights only folder is TS464; KV cache scales are listed. CUDA (L40S, 12-16): the compiled bfloat16 model
+passes its float64 program checks with MXFP4 on the kernel (every layer checked) and NVFP4 on the reference
+path; a planted kernel bug (`block_scale_shift`) inside the loaded model is TS460. Its logits are 0.37
+(MXFP4) and 0.29 (NVFP4) relative from the float64 W4A4 model's on the random 2 layer test model:
+bfloat16 roundings upstream move 4 bit activation codes at midpoints, which is the format, not an error
+(the program check holds each layer to the float64 product of what the device quantized).
+
+Real W4A4 checkpoints (`scripts/real_quant_native_fp4.py`, one spot L40S, torch 2.15.0, 12-16, revisions as in
+the table above; dev numbers, 16 prompt positions):
+
+| checkpoint | load | linears equal to `dequantize=True` | W4A4 vs weights only (f64) | GPU (bf16 compiled) | GPU vs f64 W4A4, argmax |
+|---|---|---|---|---|---|
+| nm-testing/TinyLlama-1.1B-Chat-v1.0-MXFP4 | native mxfp4 | 154 of 154, bit for bit | 0.286 | passes, 154 layers on the FP4 kernel, each checked | 0.262, 12/16 |
+| NVFP4/Qwen3-0.6B-FP4 (ModelOpt) | native nvfp4, TS466 (input scales), 56 KV cache scales listed | 196 of 196, bit for bit | 0.290 | passes, float64 reference rounded once (sm_89) | 0.333, 13/16 |
+
+The W4A4 model is about 0.29 relative from the same weights with 16 bit activations: that is what 4 bit
+activations cost these models, and the reason a weights only folder is not loaded this way. Not done: decode
+speed. Greedy B = 1 decode ran 3.2 (MXFP4) and 2.0 (NVFP4 on the reference path) tokens per second here,
+untuned; the FP4 activation quantizer and kernel are not fused into the decode step.
+
+## GPTQ decode tokens per second on real folders (wave 07, 12-16, dev)
+
+`scripts/bench_quant_decode.py` on one spot L40S (us-west-2, SM clock locked 1500 MHz, torch 2.15.0, transformers
+5.25.1), float16, prompt 128 random ids (seed 1202), 64 greedy steps, 3 reps x 2 rounds, medians. Sides: Truestar's
+native quantized model compiled (int4:g128:zp on its W4 kernel, float64 checks on), transformers on the exact
+dequantization (dense float16, eager cache) and the same with a static cache compiled by transformers' own generate
+(reduce-overhead). gptqmodel and exllamav2 did not run (no build for torch 2.15 on this image), so every verdict is
+provisional. Dev numbers, not the v2 ranking.
+
+| folder | B | Truestar tok/s | hf_static | hf_dequant | verdict | Truestar prefill / peak |
+|---|---|---|---|---|---|---|
+| Qwen/Qwen2.5-0.5B-Instruct-GPTQ-Int4 | 1 | 325 | 263 | 51 | 1.24x, provisional WIN | 175 ms / 4331 MiB (hf_static 25 ms / 1051 MiB) |
+| same | 8 | refused | 1871 (7/8 rows greedy equal) | 394 (7/8) | not measured | ProgramMismatchError in the decode attention region (below) |
+| Qwen/Qwen2.5-1.5B-Instruct-GPTQ-Int4 | 1 | 196 | 139 | 44 | 1.41x, provisional WIN | 214 ms / 5871 MiB (hf_static 29 ms / 3051 MiB) |
+| same | 8 | 1372 | 967 (7/8) | 333 (the reference) | invalid by rule (7/8 rows) | 258 ms / 12912 MiB |
+
+Correctness: the 0.5B rows are compared with transformers in float64 on the exact dequantization (every B = 1 side
+matches it); the 1.5B model is over the float64 memory cap, so its reference is the dense float16 side, and at B = 8
+one row's greedy sequence leaves it at step 2 for Truestar and for hf_static alike (two float16 programs, a near tie;
+the bench counts the row invalid either way). Decode is faster at B = 1; prefill is 7x slower and peak memory 2x to 4x
+higher (the first call float64 checks and the unfused prefill), which this table does not hide.
+
+Found on these runs: the region kernel bound of each quant_linear was skipped with TS1655 when the region reference ran
+on the GPU (fixed 12-16, tests/test_quant_native.py). Two refusals are open (the result was not used in either):
+
+- 0.5B, B = 8, a 128 token prompt step into a cache of 133 positions (the bench's 4 step warm run): the fused rotary plus
+  attention kernel of the decode program misses its float64 bound (relative 0.00927 against 0.00353 at one element,
+  31513 of 917504 over), the same every time, with the compile cache off and with each `TRUESTAR_FUSE_SKIP` part
+  skipped in turn. B = 1 and 2 at 133 positions and B = 8 at 193 positions pass. Repro:
+  `tools/aws_kit2/v07judgedcov/jobs/g11_b8_narrow.sh` (research repo).
+- 0.5B in bfloat16, B = 1 and 8: end to end relative 0.574 over the 0.1 bar while every region matches (largest region
+  0.0317); the plain bfloat16 Qwen2.5 0.5B passes at both batches.

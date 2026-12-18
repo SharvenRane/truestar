@@ -97,7 +97,7 @@ def test_step_program_holds_no_logits(kind, bias, monkeypatch):
     assert "log_softmax" not in ops_ and "fused_cross_entropy" not in ops_   # (scatter_add: the embedding)
     assert _logit_sized(step.program, 10, 53) == []
     # the switch keeps the head apart (fused_cross_entropy alone: its gradient is logits sized)
-    monkeypatch.setenv("TRUESTAR_LINEAR_CROSS_ENTROPY", "0")
+    monkeypatch.setattr("truestar.ir.fused_ce.LINEAR", False)
     old = truestar.train_step(_loss(net, kind), optim.SGD(lr=0.1))
     assert "linear_cross_entropy" not in [n.op for n in old.program.nodes]
     assert _logit_sized(old.program, 10, 53)

@@ -455,7 +455,7 @@ out = run([x])
 `build_train_step` outputs the loss, the global gradient norm and a non finite flag over every
 gradient. The norm and the flag read every weight gradient, so the compiled step stores each one,
 even though the optimizer update already runs in the epilogue of the kernel that computes it
-(`TRUESTAR_WGRAD_UPDATE`). With `monitor=False` (no loss scaler, no clipping: both read the norm or
+(`compiler.lower.WGRAD_UPDATE`). With `monitor=False` (no loss scaler, no clipping: both read the norm or
 the flag) the flag checks the loss alone and `grad_norm` is NaN (not computed); nothing else reads a
 weight gradient, so none is stored:
 

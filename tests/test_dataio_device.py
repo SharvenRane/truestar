@@ -115,6 +115,69 @@ def test_a_field_that_cannot_be_scaled_is_named():
         assert e.value.code == "TS1385", scale
 
 
+# ----------------------------------------------------------------------------- the layout change (device_permute)
+
+
+class HwcU8Images(FloatImages):
+    """The workers ship [H, W, C] uint8 (no transpose in the worker)."""
+
+    def __getitem__(self, i):
+        return np.ascontiguousarray(self.x[i].transpose(1, 2, 0)), int(self.y[i])
+
+
+def test_permuted_batches_equal_the_float_dataset_for_every_worker_setting():
+    x, y = _u8()
+    want = _digest(Loader(FloatImages(x, y), 16, seed=3).batches(0))
+    for kw in ({}, {"workers": 2}, {"workers": 2, "mode": "process"},
+               {"workers": 3, "mode": "process", "prefetch": 1, "shared_memory": False}):
+        with Loader(HwcU8Images(x, y), 16, seed=3, device_scale={0: 1 / 255}, device_permute={0: (0, 3, 1, 2)},
+                    **kw) as ld:
+            got = _digest(ld.batches(0))
+        assert got == want, kw
+    np_batches = list(Loader(HwcU8Images(x, y), 16, seed=3, device_permute={0: (0, 3, 1, 2)}, as_torch=False))
+    ref = list(Loader(U8Images(x, y), 16, seed=3, as_torch=False))
+    assert all(a[0].flags.c_contiguous and np.array_equal(a[0], b[0]) for a, b in zip(np_batches, ref))
+
+
+def test_bad_device_permute_settings_are_refused():
+    x, y = _u8(10)
+    for bad in ({}, [(0, 1)], {0: (0, 0, 1)}, {0: (1, 2)}, {0: (0,)}, {0: "ab"}, {0: (0, True)}, {True: (1, 0)},
+                {None: (1, 0), 0: (1, 0)}, {0: 3}):
+        with pytest.raises(DataError) as e:
+            Loader(U8Images(x, y), 4, device_permute=bad)
+        assert e.value.code == "TS1380", bad
+    with pytest.raises(DataError) as e:
+        Loader(U8Images(x, y), 4, device_permute={0: (0, 1, 2, 3)}, device="cuda", as_torch=False)
+    assert e.value.code == "TS1380"
+    with pytest.raises(DataError) as e:     # whole batch and fields mixed across the two settings
+        Loader(U8Images(x, y), 4, device_scale={None: 1.0}, device_permute={0: (0, 1, 2, 3)})
+    assert e.value.code == "TS1380"
+    for perm, src in (({0: (0, 2, 1)}, U8Images(x, y)), ({3: (0, 1, 2, 3)}, U8Images(x, y))):
+        with pytest.raises(DataError) as e:
+            list(Loader(src, 4, device_permute=perm))
+        assert e.value.code == "TS1385", perm
+
+
+@pytest.mark.skipif(not CUDA, reason="needs CUDA")
+def test_device_permute_and_scale_are_one_pass_with_the_cpu_bits():
+    x, y = _u8(203, 8)
+    ref = Loader(FloatImages(x, y), 16, seed=7)
+    want = [_digest(ref.batches(e)) for e in range(3)]
+    for kw in ({"device_scale": {0: 1 / 255}, "device_permute": {0: (0, 3, 1, 2)}},):
+        with Loader(HwcU8Images(x, y), 16, seed=7, workers=2, mode="process", pin_memory=True, device="cuda",
+                    **kw) as ld:
+            got = []
+            for _ in range(3):
+                bs = list(ld)
+                assert all(b[0].is_cuda and b[0].is_contiguous() and b[0].dtype == torch.float32 for b in bs)
+                got.append(_digest(bs))
+        assert got == want
+    # permute only: the uint8 batch in the CHW order
+    ref8 = Loader(U8Images(x, y), 16, seed=7)
+    with Loader(HwcU8Images(x, y), 16, seed=7, device="cuda", device_permute={0: (0, 3, 1, 2)}) as ld:
+        assert _digest(ld.batches(0)) == _digest(ref8.batches(0))
+
+
 # ----------------------------------------------------------------------------- next epoch started early
 
 

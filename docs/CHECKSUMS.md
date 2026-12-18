@@ -213,7 +213,7 @@ with `all` (6 GEMM checks of 0.62 ms each and 2 softmax checks per call; the res
 launch path a checked call takes). The check of a GEMM is O(MK + KN + MN) against the GEMM's O(MKN),
 so its share falls as the GEMMs grow.
 
-### Cost (GPU, dev measurements, not quotable)
+### Cost (GPU; dev measurements except the row marked QUOTABLE)
 
 tests/test_checksums_gpu.py `test_cost_measurement`: one forward call of its toy model (layer norm, a GEMM with
 bias, tanh, a GEMM, softmax) at batch 4096, median of 20 interleaved calls per mode. Overhead
@@ -224,6 +224,10 @@ is the time with `all` over the time with the switch off, minus 1.
 | L40S at 1500 MHz (2026-12-07, 1 run) | 0.402 | 3.224 | 7.0 |
 | A10G at 1710 MHz (2026-12-07, 1 run) | 0.398 | 5.278 | 12.3 |
 | RTX 5070 Ti at 2392 MHz (2026-12-07, 3 runs, median) | 0.334 | 3.517 | 9.5 (9.4 to 10.6) |
+| L40S at 1500 MHz (2026-12-16, 1 run, the test) | 0.322 | 3.364 | 9.5 |
+| L40S at 1500 MHz (2026-12-16, `scripts/bench_check_cost.py` through `bench_run.py`, benchspec QUOTABLE, 5 rounds of 20, outputs bit equal to unchecked) | 0.300 | 3.383 | 10.3 |
+
+The last row is the gate script's file, [data/owed07/check_cost_l40s.json](data/owed07/check_cost_l40s.json).
 
 The checks' arithmetic is O(MK + KN + MN), but at this size each check also costs its own launches
 and a host read of its verdict per checked kernel; how the overhead splits between those parts is

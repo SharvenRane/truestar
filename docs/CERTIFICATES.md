@@ -72,18 +72,22 @@ The rules (`checker.RULES`), each a few lines:
 | `substitute` | replace one factor of a scale by an upper bound |
 | `exp2_rel` | `|2^x / 2^y - 1| <= ln2 D (1 + ln2 Dmax)` from `e^t - 1 <= t + t^2` on [0, 1] |
 | `rel_compose` | `r1 + r2 + r1 r2` |
+| `rel_invert` | `|b / a - 1| <= r / (1 - r)` from `|a / b - 1| <= r < 1` |
+| `rel_dist` | `|a - b| <= r G` from `|a / b - 1| <= r` and `|b| <= G` |
 
 `tests/test_certs.py` checks the lemmas by brute force with exact rounding: `round` at every
 midpoint and quarter point of formats with 2 to 8 bits (and that nearest rounding reaches `u` within
 `1 + u`), `sum_any_order` on random terms, orders and trees in 5 and 8 bit formats, nearest and toward
 zero (toward zero all positive sums reach more than a fifth of the bound), `nonneg_lower`, the sum
-with underflowing products, `mul_dist`, the exp inequality, every normal value of float16, bfloat16,
+with underflowing products, `mul_dist`, `rel_invert` and `rel_dist` on 4000 random rationals, the exp inequality, every normal value of float16, bfloat16,
 e4m3 (against torch) and E2M1, and the `_ts_exp` argument with every float32 operation rounded exactly
 over 3006 arguments. It also plants wrong certificates (a step claiming less than its rule, a
 conclusion below the proof, a failed side condition, a fact about the wrong value, a missing fact, a
 chain that does not meet, an unknown rule, a code expression in a bound) and code changes
 (`ACC_MARGIN` 1, `ACC_ULP` 2^-24, `SAFETY` 1, gemm constants of K - 1, `_LOG2E_REL` 0, a bfloat16 unit
-of 2^-9, the magnitude rules halved, a removed constant): each is refused.
+of 2^-9, the magnitude rules halved, a removed constant, a pair constant lowered to its derived bound,
+a derived bound raised to the constant, a pair source whose derivation was not rerun, a source that
+charges another constant): each is refused.
 
 ## The certificates
 
@@ -100,6 +104,7 @@ of 2^-9, the magnitude rules halved, a removed constant): each is refused.
 | ts_exp | kernel/verify.py exp term: `2 TRANSCENDENTAL_ULPS _U` and `(_U + _LOG2E_REL) |x|`, for `_ts_exp` (CODEGEN 22) | abs x <= 104 | 1 |
 | ibp_sum | bounds/verifier.py `sum_error_coeffs` (`propagate`), exact and generic models | K 1 to 4194304 | 2 x 375 |
 | magnitude_mul, magnitude_add, magnitude_sub | kernel/verify.py `_magnitude_of` rules of the K-04 rescue | 4 tolerances x 3 deviations | 12 each |
+| ro_pairs | kernel/roundonce.py `_ro_sure(h, l, B)` of the round once float32 pairs: B = min(`FAST_BOUND`, `DERIVED_CERT`) covers the derived bound D of `pairbound.RECORDED` and the test's own rounding (row 04-01) | exp, log, erf, tanh, rsqrt, sigmoid | 6 |
 
 The whole set checks in about 15 s on one CPU core.
 
@@ -147,7 +152,10 @@ unless the model carries an `eta` for it; additions and multiplications follow t
   polynomial bounds), and the statistical bounds (`checkbound`, the probable bounds, the error model
   runs of tolerance.py);
 * the vendor bound of ex2 (`TRANSCENDENTAL_ULPS`) is a hypothesis of `ts_exp`, as it is of the
-  tolerance.
+  tolerance;
+* the derived pair bound D is a hypothesis of `ro_pairs`: kernel/pairbound.py derives it in exact
+  rational arithmetic (its slow tests in tests/test_pairbound.py rerun the derivation), and the link
+  refuses a pair source other than the one the derivation on record analysed (`pair_sha256`).
 
 ## Writing a certificate
 
