@@ -88,9 +88,39 @@ def test_keyed_import_matches_torch_float64_with_the_draws_fixed_on_both_sides(b
 def test_sites_do_not_depend_on_the_graph_form():
     m, x = Noisy().eval(), _x()
     export, core = (_draws(ir.import_module(m, (x,), decompose=d)) for d in (False, True))
-    assert list(export) == SITES
-    assert list(core) == [s for s in SITES if s != "normal#0"]   # the unused draw is gone, no other name moved
+    # the unused draw is gone from both forms (no output reads it), and no other name moved
+    assert list(export) == list(core) == [s for s in SITES if s != "normal#0"]
     assert all(core[s].attrs["site"] == export[s].attrs["site"] == rng.site_id(s) for s in core)
+
+
+class LayerDropInEval(torch.nn.Module):
+    """transformers 5.0 to 5.22 wav2vec2 and HuBERT: a draw made in every call, read only in training."""
+
+    def __init__(self):
+        super().__init__()
+        self.lin = torch.nn.Linear(3, 3)
+
+    def forward(self, x):
+        for _ in range(2):
+            p = torch.rand([])
+            skip = self.training and p < 0.1
+            if not skip:
+                x = self.lin(x)
+        return x
+
+
+@pytest.mark.parametrize("decompose", [False, True], ids=["export", "core_aten"])
+def test_a_draw_no_output_reads_needs_no_key(decompose):
+    m, x = LayerDropInEval().eval().double(), _x()
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        prog = ir.import_module(m, (x,), decompose=decompose)
+    assert prog.key is None and len(prog.inputs) == 1
+    assert not any(n.op in ("random", "random_batched") for n in prog.nodes)
+    with torch.no_grad():
+        assert _rel(ir.run(prog, x)[0], m(x)) < 1e-15
+    fixed = ir.import_module(m, (x,), seed=7, decompose=decompose)       # no unused key constant either
+    assert not any("rng_seed" in v.name for v in fixed.params)
 
 
 def test_same_key_same_bits_other_key_other_bits():

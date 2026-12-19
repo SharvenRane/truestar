@@ -2543,6 +2543,8 @@ def import_exported(ep: "torch.export.ExportedProgram", name: str = "program",
         state.append((t, len(inputs), len(outputs)))
         inputs.append(c.state_in[t])
         outputs.append(c.state_out.get(t, c.state_in[t]))
+    from .importer_random import drop_unused_draws
+    drop_unused_draws(c, outputs)       # a draw nothing reads (LayerDrop's in eval) needs no key input
     if c.key is not None:
         inputs.append(c.key)
     prog = Program(name, inputs, c.params, c.param_data, c.nodes, outputs, symbols)

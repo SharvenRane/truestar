@@ -118,6 +118,38 @@ def match_draws(plan: Sequence[Tuple[str, str, bool]], graph: torch.fx.Graph, na
     return out
 
 
+def drop_unused_draws(c: _Ctx, outputs: Sequence[Value]) -> None:
+    """Remove the draws no output reads, with the dead ops computed from them, and the key when
+    nothing reads it any more. torch.export keeps a draw whose value is unused (random ops are not
+    dead code to it), as transformers 5.0 to 5.22 make one: wav2vec2 and HuBERT call
+    ``torch.rand([])`` for LayerDrop in eval mode and only read it when training. Kept, it gave the
+    program an ``rng_key`` input that changes nothing, so ``run(prog, x)`` was refused with TS023."""
+    needed = {id(v) for v in outputs}
+    live = set()
+    for n in reversed(c.nodes):
+        if any(id(o) in needed for o in n.outputs):
+            live.add(id(n))
+            needed.update(id(x) for x in n.inputs if x is not None)
+    gone: set = set()
+    keep = []
+    for n in c.nodes:
+        if id(n) not in live and (n.op in ("random", "random_batched")
+                                  or any(x is not None and id(x) in gone for x in n.inputs)):
+            gone.update(id(o) for o in n.outputs)
+            continue
+        keep.append(n)
+    if not gone:
+        return
+    c.nodes[:] = keep
+    read = {id(x) for n in keep for x in n.inputs if x is not None}
+    if c.key is not None and id(c.key) not in read:
+        c.key = None
+    if c.key_const is not None and id(c.key_const) not in read:
+        c.params[:] = [p for p in c.params if p is not c.key_const]
+        c.param_data.pop(c.key_const.name, None)
+        c.key_const = None
+
+
 def _key_value(c: _Ctx, shape: Sequence[Any]) -> Value:
     if c.region:
         _unsupported(c, "a random draw inside torch.cond, while_loop or scan is not supported yet; draw before "

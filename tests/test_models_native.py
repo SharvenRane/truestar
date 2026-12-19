@@ -21,6 +21,26 @@ from truestar.interop import safetensors_np as stnp  # noqa: E402
 from truestar.ir import reference  # noqa: E402
 from truestar.ir.hf_cache import cache_keyword, output_cache  # noqa: E402
 
+import contextlib  # noqa: E402
+
+
+@contextlib.contextmanager
+def _exact(m):
+    """``exact_float32_casts`` with longrope's long table held at the float32 values a transformers
+    run holds (set in ``_hf``). transformers 5.0 to 5.20 look for that table under the attribute
+    ``None_long_inv_freq`` and so recompute it on every call, inside the mode in float64 arithmetic:
+    the reference then differs from transformers' own float32 table by about 1e-7."""
+    table = getattr(m, "_float32_long_table", None)
+    with contextlib.ExitStack() as stack:
+        if table is not None:
+            from transformers.modeling_rope_utils import ROPE_INIT_FUNCTIONS as funcs
+            orig = funcs["longrope"]
+            funcs["longrope"] = lambda *a, **k: (table.clone(), orig(*a, **k)[1])
+            stack.callback(funcs.__setitem__, "longrope", orig)
+        stack.enter_context(torch.no_grad())
+        stack.enter_context(reference.exact_float32_casts())
+        yield
+
 BAR = 1e-10
 VOCAB = 96
 
@@ -132,6 +152,7 @@ def _hf(name, seed=0):
         from transformers.modeling_rope_utils import ROPE_INIT_FUNCTIONS
         rot = m.model.rotary_emb
         rot.long_inv_freq = ROPE_INIT_FUNCTIONS["longrope"](m.config, None, seq_len=7)[0]
+        m._float32_long_table = rot.long_inv_freq.clone()     # what _exact gives transformers 5.0 to 5.20
     return m
 
 
@@ -148,13 +169,13 @@ def _saved(name, tmp_path_factory):
 
 
 def _want(m, ids):
-    with torch.no_grad(), reference.exact_float32_casts():
+    with _exact(m):
         return m(input_ids=ids, use_cache=False).logits
 
 
 def _want_steps(m, ids, first):
     """transformers' logits for the prompt ids[:, :first] and then one token steps through its cache."""
-    with torch.no_grad(), reference.exact_float32_casts():
+    with _exact(m):
         out = m(input_ids=ids[:, :first], use_cache=True)
         rows, pkv = [out.logits], output_cache(out)
         for t in range(first, ids.shape[1]):
@@ -336,7 +357,7 @@ def _padded(b=3, t=7, seed=21):
 
 def _want_masked(m, ids, mask):
     pos = (mask.cumsum(-1) - 1).masked_fill(mask == 0, 1)   # the positions transformers' generate passes
-    with torch.no_grad(), reference.exact_float32_casts():
+    with _exact(m):
         return m(input_ids=ids, attention_mask=mask, position_ids=pos, use_cache=False).logits
 
 
@@ -376,7 +397,7 @@ def test_padded_decode_matches_transformers_float64(name, tmp_path_factory):
     if name == "phi3_longrope":
         # per call tables: compare with the cached steps of transformers under the same mask
         pos = (mask.cumsum(-1) - 1).masked_fill(mask == 0, 1)
-        with torch.no_grad(), reference.exact_float32_casts():
+        with _exact(m):
             out = m(input_ids=ids[:, :T0], attention_mask=mask[:, :T0], position_ids=pos[:, :T0], use_cache=True)
             rows, pkv = [out.logits], output_cache(out)
             for t in range(T0, 9):
@@ -502,7 +523,7 @@ def test_multimodal_gemma3_folder_loads_its_text_model(tmp_path):
     assert lm.config.family == "gemma3" and lm.info.vision
     assert any(f["code"] == "TS1520" for f in lm.info.findings())
     ids = _ids(2, 7)
-    with torch.no_grad(), reference.exact_float32_casts():
+    with _exact(m):
         want = m(input_ids=ids, use_cache=False).logits
     assert _rel(lm(ids), want) < BAR
     with pytest.raises(models.ModelLoadError) as e:

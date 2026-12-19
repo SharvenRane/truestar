@@ -168,6 +168,24 @@ class CompiledChain:
         by_prog = {id(p): c for p, c in zip(self.chain.programs, self.parts)}
         return self.chain._go(lambda p, xs: by_prog[id(p)](list(xs)), list(inputs))
 
+    @property
+    def report(self):
+        """One ``CompileReport`` for the whole chain, as ``CompiledProgram.report``: every part's plan
+        entries in stage order (``kernels``, ``fallbacks`` and the rest cover all parts), compile time
+        and kernel cache counts summed. Each part's own report is ``parts[i].report``."""
+        from ..compiler.report import CompileReport
+        reports = [p.report for p in self.parts]
+        cache: Dict[str, int] = {}
+        for r in reports:
+            for k, v in r.kernel_cache.items():
+                cache[k] = cache.get(k, 0) + v
+        first = reports[0] if reports else None
+        return CompileReport(self.chain.name, first.device if first else "", first.dtype if first else "",
+                             [e for r in reports for e in r.entries], sum(r.compile_seconds for r in reports),
+                             cache, first.fp32_precision if first else "ieee",
+                             first.fp32_precision_source if first else "pinned",
+                             [i for r in reports for i in r.islands])
+
     def graphed(self, *a, **k):
         """Refused (TS862): the host reads a count between stages, which a CUDA graph cannot capture.
         TS1774 for a traced import, whose host checks its decisions after each run."""

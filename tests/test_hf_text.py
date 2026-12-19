@@ -17,6 +17,7 @@ if int(transformers.__version__.split(".")[0]) < 5:
 
 from truestar import ir  # noqa: E402
 from truestar import testing_hf_text as T  # noqa: E402
+from truestar.ir.split_import import ProgramChain  # noqa: E402
 
 KNOWN = T.available()
 NAMES = sorted(n for n in KNOWN if n not in T.KNOWN_GAPS_TEXT)
@@ -53,7 +54,9 @@ def _batches(name, dynamic, fixed):
 @pytest.mark.parametrize("name", NAMES)
 def test_import_matches_pytorch_float64(name):
     m64, prog = _program(name)
-    assert ("B" in prog.symbols) == (T.kind_of(name) in T.DYNAMIC_BATCH)
+    # a ProgramChain (Idefics and SmolVLM on transformers 5.0 to 5.22, whose vision embeddings index
+    # with a boolean mask) has fixed shapes and no symbols of its own
+    assert ("B" in getattr(prog, "symbols", {})) == (T.kind_of(name) in T.DYNAMIC_BATCH)
     for batch, seed in _batches(name, ((2, 1), (5, 2)), ((2, 1),)):
         _, xs = T.build(name, batch=batch, seed=seed)
         xs = _to64(xs)
@@ -93,6 +96,11 @@ def test_one_training_step_gradient_matches_torch_autograd(name):
     m64, prog = _program(name)
     _, xs = T.build(name, batch=2, seed=3)
     xs = _to64(xs)
+    if isinstance(prog, ProgramChain):     # transformers 5.0 to 5.22 (see the import test): not differentiated
+        with pytest.raises(ir.IRError) as info:
+            grad(prog, wrt=[n for n, _ in m64.named_parameters()][:1], of=[0], seed="input")
+        assert info.value.code == "TS023" and "ProgramChain" in str(info.value)
+        return
     sd = m64.state_dict(keep_vars=True)
     params = {v.name: sd[v.name] for v in prog.params
               if v.name in sd and isinstance(sd[v.name], torch.nn.Parameter) and sd[v.name].requires_grad}

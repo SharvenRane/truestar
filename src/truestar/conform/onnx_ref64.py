@@ -68,14 +68,20 @@ def new_ops(model) -> List[type]:
     """OpRun classes to hand the onnx ReferenceEvaluator for ``model``: float64 rules for the ops
     it uses whose built in reference computes in float32."""
     used = {n.op_type for n in model.graph.node}
-    if not used & {"LinearAttention", "CausalConvWithState"}:
+    if not used & set(_RULES):
         return []
     from onnx.reference.op_run import OpRun
 
+    # onnx 1.24 evaluates with the opset 29 schemas, which add attributes (CausalConvWithState
+    # dilation, LinearAttention v_num_heads) and pass their defaults to every call. Truestar writes
+    # opset 27 files that never set them: the default is accepted, any other value has no float64
+    # rule here and is refused, so the check reports TS1786 instead of computing something else.
     class CausalConvWithState(OpRun):
         op_domain = ""
 
-        def _run(self, input, weight, bias=None, past_state=None, activation=None):
+        def _run(self, input, weight, bias=None, past_state=None, activation=None, dilation=None):
+            if dilation not in (None, 1):
+                raise NotImplementedError(f"[TS1786] CausalConvWithState dilation={dilation} has no float64 rule")
             return _causal_conv64(input, weight, bias, past_state,
                                   activation if activation is not None else getattr(self, "activation", "none"))
 
@@ -83,16 +89,67 @@ def new_ops(model) -> List[type]:
         op_domain = ""
 
         def _run(self, query, key, value, past_state=None, decay=None, beta=None, chunk_size=None,
-                 kv_num_heads=None, q_num_heads=None, scale=None, update_rule=None):
+                 kv_num_heads=None, q_num_heads=None, scale=None, update_rule=None, v_num_heads=None):
+            kv = kv_num_heads or self.kv_num_heads
+            if v_num_heads not in (None, 0, kv):
+                raise NotImplementedError(f"[TS1786] LinearAttention v_num_heads={v_num_heads} != kv_num_heads={kv} "
+                                          "has no float64 rule")
             o, S = _linear_attention64(query, key, value, past_state, decay, beta,
                                        q_num_heads=q_num_heads or self.q_num_heads,
-                                       kv_num_heads=kv_num_heads or self.kv_num_heads,
+                                       kv_num_heads=kv,
                                        scale=self.scale if scale is None else scale,
                                        update_rule=update_rule or self.update_rule)
             return o, S
 
-    return [op for op, name in ((LinearAttention, "LinearAttention"), (CausalConvWithState, "CausalConvWithState"))
-            if name in used]
+    # onnx 1.24's own LayerNormalization (and RMSNormalization) computes in float32 when
+    # stash_type is 1, the default. Here the whole computation stays in float64, so a file
+    # evaluated "in float64" is not rounded to float32 at its normalizations.
+    class LayerNormalization(OpRun):
+        op_domain = ""
+
+        def _run(self, X, Scale, B=None, axis=None, epsilon=None, stash_type=None):
+            return _layer_norm64(X, Scale, B, -1 if axis is None else axis, 1e-5 if epsilon is None else epsilon)
+
+    class RMSNormalization(OpRun):
+        op_domain = ""
+
+        def _run(self, X, scale, axis=None, epsilon=None, stash_type=None):
+            return (_rms_norm64(X, scale, -1 if axis is None else axis, 1e-5 if epsilon is None else epsilon),)
+
+    ops = {"LinearAttention": LinearAttention, "CausalConvWithState": CausalConvWithState,
+           "LayerNormalization": LayerNormalization, "RMSNormalization": RMSNormalization}
+    return [ops[name] for name in _RULES if name in used]
+
+
+_RULES = ("LinearAttention", "CausalConvWithState", "LayerNormalization", "RMSNormalization")
+
+
+def _norm_axes(x, axis):
+    a = int(axis) % x.ndim
+    return tuple(range(a, x.ndim))
+
+
+def _layer_norm64(x, scale, bias, axis, eps):
+    """LayerNormalization-17 in float64, from the ONNX specification: mean and variance over the
+    axes from ``axis`` to the last, Y = (X - mean) / sqrt(var + epsilon) * Scale + B; the optional
+    Mean and InvStdDev outputs keep the reduced axes as size 1."""
+    x = np.asarray(x, np.float64)
+    axes = _norm_axes(x, axis)
+    mean = x.mean(axis=axes, keepdims=True)
+    d = x - mean
+    inv = 1.0 / np.sqrt((d * d).mean(axis=axes, keepdims=True) + float(eps))
+    y = d * inv * np.asarray(scale, np.float64)
+    if bias is not None:
+        y = y + np.asarray(bias, np.float64)
+    return y, mean, inv
+
+
+def _rms_norm64(x, scale, axis, eps):
+    """RMSNormalization-23 in float64, from the ONNX specification:
+    Y = X / sqrt(mean(X^2) + epsilon) * scale, the mean over the axes from ``axis`` to the last."""
+    x = np.asarray(x, np.float64)
+    ms = (x * x).mean(axis=_norm_axes(x, axis), keepdims=True)
+    return x / np.sqrt(ms + float(eps)) * np.asarray(scale, np.float64)
 
 
 def _causal_conv64(x, w, b, past, activation):

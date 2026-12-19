@@ -7,9 +7,16 @@ name: witness
 # cases against the bits shipped in the wheel and the float64 reference, plus the one ulp tamper.
 # The last job compares the three records bit for bit (`truestar witness --compare`): an exact case
 # with other bits on any runner fails it. The records are kept as artifacts for 90 days.
-# Runs on a pull request that touches the source or the corpus, weekly, and by hand.
+# Runs on a pull request or a push to main that touches the source or the corpus (a release reaches
+# main before its tag, so every release is witnessed), weekly, and by hand.
 on:
   pull_request:
+    paths:
+      - "src/**"
+      - "scripts/gen_witness_corpus.py"
+      - ".github/workflows/witness.yml"
+  push:
+    branches: [main]
     paths:
       - "src/**"
       - "scripts/gen_witness_corpus.py"

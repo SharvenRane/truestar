@@ -245,6 +245,11 @@ def grad(program: Program, wrt: Sequence[Union[str, Value]], of: Optional[Sequen
         assert torch.equal(dx, torch.tensor([2.0, 4.0, 6.0], dtype=torch.float64))
         print(dx)
     """
+    if not isinstance(program, Program) and hasattr(program, "stages"):    # a ProgramChain (split_import.py)
+        raise IRError(f"grad: {program.name} imported as a ProgramChain (a count sized op such as x[mask], or a "
+                      "traced import with decisions, split it into programs the host joins), and a chain is not "
+                      "differentiated; import a model whose graph has no such op (for the Idefics and SmolVLM "
+                      "vision encoders, transformers 5.23 or later) to train it", code="TS023")
     if seed not in ("auto", "input", "ones"):
         raise IRError(f"grad: seed must be 'auto', 'input' or 'ones', got {seed!r}", code="TS023")
     if loop_memory not in LOOP_MEMORY:

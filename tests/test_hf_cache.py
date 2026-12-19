@@ -64,14 +64,18 @@ def _transformers_cached(model, ids, prompt):
         if not hf_cache.takes_positions(model):
             return {}
         return {"position_ids": torch.arange(start, stop).unsqueeze(0).expand(ids.shape[0], -1)}
+    # the cache goes in by the keyword the forward takes and comes out of the field the release names:
+    # a forward that takes ``past_key_values`` or ``cache_params`` puts ``cache=`` into its ``**kwargs``
+    # and ignores it, which would decode every token without the cache
+    key = hf_cache.cache_keyword(model)
     logits, states = [], []
     with torch.no_grad():
         out = model(input_ids=ids[:, :prompt], use_cache=True, **kw(0, prompt))
-        cache = out.cache if getattr(out, "cache", None) is not None else out.past_key_values
+        cache = hf_cache.output_cache(out)
         logits.append(out.logits)
         states.append([t.clone() for t in hf_cache.read_cache(cache)[1]])
         for t in range(prompt, ids.shape[1]):
-            out = model(input_ids=ids[:, t:t + 1], cache=cache, use_cache=True, **kw(t, t + 1))
+            out = model(input_ids=ids[:, t:t + 1], use_cache=True, **{key: cache}, **kw(t, t + 1))
             logits.append(out.logits)
             states.append([s.clone() for s in hf_cache.read_cache(cache)[1]])
     return logits, states
@@ -313,8 +317,13 @@ def test_ssd_lowerings_with_a_state_equal_transformers_functions(groups):
 def test_gated_delta_lowerings_with_a_state_equal_transformers_functions():
     """The chunked and the token by token Gated DeltaNet functions with an initial state and the
     final state against the lowerings in float64 (2 key heads shared by 4 value heads)."""
+    import inspect
+
     from transformers.models.qwen3_5 import modeling_qwen3_5 as Q
 
+    # a release whose layer repeats each key head for its value heads (5.20 does) calls the functions
+    # with equal head counts, and they take only that; later functions repeat them (repeat_interleave)
+    grouped = "repeat_interleave" not in inspect.getsource(Q.Qwen3_5GatedDeltaNet.forward)
     g = torch.Generator().manual_seed(0)
     r = lambda *s: torch.randn(*s, generator=g, dtype=torch.float64)  # noqa: E731
     for T, theirs, ours in ((6, Q.torch_chunk_gated_delta_rule, hf_linattn.gdn_chunk),
@@ -326,7 +335,8 @@ def test_gated_delta_lowerings_with_a_state_equal_transformers_functions():
         for s0 in (state, None):
             kw = dict(g=decay, beta=beta, initial_state=s0, output_final_state=True, use_qk_l2norm_in_kernel=True)
             with ir.reference.exact_float32_casts():
-                want, want_state = theirs(q, k, v, **kw)
+                want, want_state = (theirs(q, k, v, **kw) if grouped else
+                                    theirs(q.repeat_interleave(2, dim=2), k.repeat_interleave(2, dim=2), v, **kw))
                 got, got_state = ours(q, k, v, **kw)
             assert _rel(got, want) < 1e-12 and _rel(got_state, want_state) < 1e-12, (T, s0 is None)
     # the final state is returned only when asked for, as in transformers

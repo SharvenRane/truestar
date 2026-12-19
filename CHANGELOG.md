@@ -4,6 +4,39 @@ All notable changes are listed here. Versions follow semantic versioning
 (docs/QUALITY_BAR.md, never introduce #9). Numbers come from the dated status log in
 [docs/QUALITY_BAR.md](docs/QUALITY_BAR.md).
 
+## 0.7.1 (2026-12-19)
+
+A patch release for faults found by the nightly upstream canary and a fresh install audit on the
+newest released packages, each reproduced on the PyPI 0.7.0 wheel before it was fixed.
+
+- **onnx 1.24 (released 2026-12-18).** onnx 1.24 evaluates files with its opset 29 schemas, which
+  pass CausalConvWithState `dilation` and LinearAttention `v_num_heads` to every call. The float64
+  rules of conform/onnx_ref64.py did not take them, so every linear attention, Mamba2 and Qwen3.5
+  hybrid ONNX export fell from `verified` to `runtime_only` (TS1786, a planted lowering error no
+  longer refused with TS1418). The rules take the defaults and refuse any other value (TS1786).
+  onnx 1.24's own LayerNormalization also computes in float32 (stash_type 1): the "file in float64"
+  step now evaluates LayerNormalization and RMSNormalization in float64 from their ONNX definitions
+  (a LayerNorm file: 1.8e-3 back to 1.3e-13). docs/COMPATIBILITY.md lists onnx 1.24.
+  tests/test_onnx_ref64_norms.py.
+- **wav2vec2 and HuBERT on transformers 5.0 to 5.22** (5.20.2 is the newest release for Python
+  3.10). Those releases draw `torch.rand([])` for LayerDrop in eval mode and never read it; the
+  import kept the draw and gave the program an `rng_key` input, so `ir.run(prog, x)` and the
+  compiled call were refused with TS023. A draw no output reads is now removed with the ops computed
+  from it, and the key input goes when nothing reads it. tests/test_import_random.py.
+- **Idefics2, Idefics3 and SmolVLM on transformers 5.0 to 5.22** import as a `ProgramChain` (a
+  boolean mask gather in the vision embeddings); the values were right, but `ir.grad` of a chain
+  failed with a bare AttributeError and `CompiledChain` had no `report`. `grad` now refuses a chain
+  with TS023 and `CompiledChain.report` combines the parts' reports.
+- **Tests on transformers 5.20.2.** The cached decode references of tests/test_hf_cache.py and
+  tests/test_hf_anchored.py passed the cache as `cache=`, which 5.20.2 swallows, so the reference
+  decoded without a cache (Truestar's own logits were right: 4e-16 to 1e-15 from the uncached
+  forward on every family); they now use `hf_cache.cache_keyword` and `hf_cache.output_cache`. The
+  Gated DeltaNet function test repeats the key heads when the installed layer does. The phi3
+  longrope references pin transformers' float32 long table, which 5.0 to 5.20 recompute on every
+  call.
+- The witness workflow also runs on a push to main that touches the source, so a release is
+  witnessed before its tag. Bits same.
+
 ## 0.7.0 (2026-12-18)
 
 The canonical kernel set digest moves from 8030a401369bc764987e0bb4 (0.6.0) to

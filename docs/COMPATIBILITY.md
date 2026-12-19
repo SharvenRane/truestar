@@ -12,9 +12,9 @@ date.
 | Python | 3.10 to 3.13 | 3.10, 3.11, 3.12, 3.13 | |
 | torch | 2.8 to 2.15 (`torch>=2.8,<2.16` in pyproject) | 2.1.2, 2.5.1, 2.6.0, 2.7.1, 2.8.0, 2.9.1, 2.10.0, 2.11.0, 2.15.0 | below 2.8 (see below); 2.16 and later until the suite passes there |
 | numpy | 1.26 to 2.5 (`<3`) | 1.26.4, 2.2.6, 2.4.6, 2.5.5 | 1.22 to 1.25 are declared but untested |
-| transformers (optional) | 4.48 to 5.27, with the per family gaps below | 4.48.3, 4.57.6, 5.0.0, 5.24.1, 5.25.1 (the HF family suite, CPU and CUDA; docs/MODEL_COVERAGE.md "Coverage 6"; 5.25.1 again on CPU 2026-12-06, below), 5.27.0 (the HF family suite, CPU only, 2026-12-08; "Coverage 7") | |
+| transformers (optional) | 4.48 to 5.27, with the per family gaps below | 4.48.3, 4.57.6, 5.0.0, 5.24.1, 5.25.1 (the HF family suite, CPU and CUDA; docs/MODEL_COVERAGE.md "Coverage 6"; 5.25.1 again on CPU 2026-12-06, below), 5.27.0 (the HF family suite, CPU only, 2026-12-08; "Coverage 7"), 5.20.2 (the newest release for Python 3.10; HF cache, anchored, text and native model files, CPU, 2026-12-19) and 5.27.1 (the whole suite, Python 3.12, CPU, 2026-12-19) | |
 | numba (`cpu-kernels` extra) | 0.60 to 0.68 (`<0.69`) | 0.60.0, 0.61.2, 0.64.0, 0.67.0, 0.68.1 | |
-| onnx / onnxruntime (optional) | onnx 1.19 to 1.23, onnxruntime 1.23 to 1.32 | (1.19.1, 1.23.2) and (1.23.2, 1.32.0) | onnx 1.15 to 1.18 and onnxruntime 1.17 to 1.22 are declared but untested |
+| onnx / onnxruntime (optional) | onnx 1.19 to 1.24, onnxruntime 1.23 to 1.32 | (1.19.1, 1.23.2), (1.23.2, 1.32.0) and (1.24.0, 1.32.0) | onnx 1.15 to 1.18 and onnxruntime 1.17 to 1.22 are declared but untested |
 | mcp (`mcp` extra) | 1.10 to 2.x (`mcp>=1.10,<3` in pyproject) | 1.10.1, 1.30.0 | 2.x server API served (on_list_tools/on_call_tool handlers), checked against a stand in Server class, no 2.x release in the matrix yet |
 | triton (GPU) | 3.6 (torch 2.11) | 3.6.0 | see the GPU section |
 

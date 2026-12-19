@@ -83,11 +83,13 @@ def test_anchored_programs_equal_transformers_cached_forward_in_float64(name):
     kw = (lambda a, z: {"position_ids": torch.arange(a, z).unsqueeze(0).expand(3, -1)}) \
         if hf_cache.takes_positions(model) else (lambda a, z: {})
     with torch.no_grad(), ir.reference.exact_float32_casts():
+        # the cache by the keyword the forward takes (one that takes ``past_key_values`` ignores ``cache=``)
+        key = hf_cache.cache_keyword(model)
         out = model(input_ids=ids[:, :7], use_cache=True, **kw(0, 7))
-        cache = out.cache if getattr(out, "cache", None) is not None else out.past_key_values
+        cache = hf_cache.output_cache(out)
         want = [out.logits]
         for t in range(7, ids.shape[1] - 1):
-            out = model(input_ids=ids[:, t:t + 1], cache=cache, use_cache=True, **kw(t, t + 1))
+            out = model(input_ids=ids[:, t:t + 1], use_cache=True, **{key: cache}, **kw(t, t + 1))
             want.append(out.logits)
     logits, states = dec.run_prefill(ids[:, :7])
     got = [logits]
