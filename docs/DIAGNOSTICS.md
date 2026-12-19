@@ -136,11 +136,14 @@ Example, four ranks where rank 2 calls `broadcast` before `all_reduce`:
 
 ## Limits
 
-* NCCL itself is untested: this machine has one GPU. The recorder wraps the Python API and is
-  backend agnostic, but every test runs on gloo over CPU processes.
+* On NCCL a collective returns before the GPU runs it, so the recorder follows each one to the device
+  (a CUDA event after it, or the work handle of an `async_op=True` call) and a rank waits in the oldest
+  collective its GPU has not finished. Tested on 4x A10G (NCCL over PCIe): a rank that skips a
+  collective, a rank that crashes, ranks that call collectives in a different order, and a clean run
+  (the NCCL tests in tests/test_diag_collectives.py, 2 to 4 GPUs). Not tested beyond one machine.
 * Collectives issued from C++ are not recorded, notably DDP's gradient bucket all reduces and FSDP
   internals. A hang inside those shows as a stall with no disagreement.
-* `async_op=True` collectives are recorded but not timed (completion happens at `wait()`).
+* On CPU (gloo) `async_op=True` collectives are recorded but not timed (completion happens at `wait()`).
 * A mismatch that does not hang (collectives that silently pair up and all complete) is not
   reported live; call `diagnose(directory)` after the run to check.
 * The OOM tests ask for 1 TiB so the allocator fails at once without filling the shared GPU. On

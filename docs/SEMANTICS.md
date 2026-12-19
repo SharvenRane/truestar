@@ -173,14 +173,13 @@ rules of [Execution model](#execution-model) hold here (SEM-GEN-1, SEM-GEN-4, SE
   return the input NaN's bits, and unary `-` flips only its sign bit. An output whose kernel
   expression has `sqrt`, `rsqrt`, `log`, a division or an order free sum stores every NaN as the
   canonical quiet NaN 0x7FC00000 (`cpu_backend._Gen.plain_store`): sqrt(-2) and sqrt(0x7FC00123)
-  are both 0x7FC00000.
-  return the input NaN's bits, and unary `-` flips only its sign bit. Its plain loop nests (a one
-  dimensional output, or a kernel with compiled in checks) give the NaN bits x86_64 gives, on arm64
-  too (kernel/cpu_backend.NAN_RULE): a NaN that `+`, `-`, `*`, `/` or a sum make from two non NaN
-  operands (inf - inf, 0 * inf, inf / inf) is the negative quiet NaN 0xFFC00000 (0xFFF8000000000000
-  in float64), and so is the NaN of sin and cos of ±inf and of `sqrt` of a negative number; 0 / 0
-  is 0x7FC00000; a NaN operand of these ops comes back quieted with its sign and payload. The tiled, flat and hoisted forms
-  store every NaN result as 0x7FC00000.
+  are both 0x7FC00000. Its other plain loop nests (a one dimensional output, or a kernel with
+  compiled in checks) give the NaN bits x86_64 gives, on arm64 too (kernel/cpu_backend.NAN_RULE): a
+  NaN that `+`, `-`, `*` or a sum make from two non NaN operands (inf - inf, 0 * inf) is the
+  negative quiet NaN 0xFFC00000 (0xFFF8000000000000 in float64), and so is the NaN of sin and cos of
+  ±inf; a NaN operand of these ops comes back quieted with its sign and payload. The tiled, flat and
+  hoisted forms store every NaN result as 0x7FC00000. (Measured on a c7i x86_64 and a c7g arm64 in
+  0.6: an output with a division or sqrt gives 0x7FC00000 on both.)
 - **[SEM-ELEM-13]** Round once math (docs/ROUND_ONCE.md) is not used by compiled native functions on
   the CPU. The cross vendor mode that turns it on is refused there: `compile_program(program, "cpu",
   same_bits=True)` raises `PortableTensorCoreError` with code TS1330 (it runs on GPUs only), and so
@@ -189,9 +188,14 @@ rules of [Execution model](#execution-model) hold here (SEM-GEN-1, SEM-GEN-4, SE
   `exp`, `log`, `tanh`, `erf`, `rsqrt` and `sigmoid` with the round once algorithms
   (`kernel/roundonce.py`, `numba_source`): a float32 output has the bits of `roundonce.apply` (the
   torch evaluator), up to the sign of a zero, and every NaN result is the canonical quiet NaN
-  0x7FC00000. That is a kernel of one function; a float32 kernel that fuses one with
-  further arithmetic, and float32 layer norm, can give 1 ulp other bits on CUDA than on the CPU, and
-  a fused silu on CUDA stores 0x7FFFFFFF for a NaN result (docs/ROUND_ONCE.md, "What does not work").
+  0x7FC00000. With `deterministic=True` too (same bits mode) every add, sub, mul, div, maximum and
+  minimum of the kernel is one IEEE float32 operation, its constants are float32, and every NaN of
+  any float output is the canonical quiet NaN (0x7E00 and 0x7FC0 for float16 and bfloat16 outputs), so
+  a fused kernel has the bits of its operations run as separate kernels and the Triton kernel's bits
+  (docs/ROUND_ONCE.md, "Fused kernels in same bits mode"; tests/test_same_bits_fused.py). With
+  round once math alone, a float32 kernel that fuses one function with further arithmetic, and
+  float32 layer norm, can still give 1 ulp other bits on CUDA than on the CPU, and a fused silu on
+  CUDA stores 0x7FFFFFFF for a NaN result (docs/ROUND_ONCE.md, "What does not work").
 
 Not tested on CPU: the Triton and Metal forms of round once math, and GPU libm accuracy.
 
@@ -337,7 +341,11 @@ Not tested on CPU: the Triton and Metal forms of round once math, and GPU libm a
 - **[SEM-CAST-5]** A cast to float16 or bfloat16 rounds to nearest even, on both executors: in
   float16 65519 rounds to 65504, 65520 (the tie) to +inf, 6e-8 to the smallest subnormal 2^-24 and
   2.98e-8 to 0; in bfloat16 3.3961e38 rounds to the largest finite 3.3895e38. On the float32 executor
-  the result comes back as a float32 tensor that holds the 16 bit value.
+  the result comes back as a float32 tensor that holds the 16 bit value. A NaN keeps its sign and
+  its top payload bits and is quiet: in bfloat16 the top 16 bits of its float32 pattern with bit 6
+  set (the default NaN 0x7FC00000 gives 0x7FC0), in float16 the sign, 0x7E00 and the top 10
+  fraction bits (`ir/reference.nan_to_16`). PyTorch's x86 vector conversion gave 0xFFFF for every
+  bfloat16 NaN and its arm64 one 0x7FC0, so these bits were not the same on every CPU before 0.6.
 - **[SEM-CAST-6]** On the reference a cast to float32 (or wider) is exact: the float64 value is kept,
   so cast(0.1 as float64, "f32") is the double 0.1, and an int64 2^24 + 1 cast to float32 stays
   16777217. The compiled float32 executor rounds to float32 (16777216). Bool casts to 1.0 and 0.0, or
@@ -448,9 +456,12 @@ roundings to float32 and to the executor dtype D, to nearest even.
   +0.0, also for all -0.0 terms. Subnormal terms add exactly.
 - **[SEM-OSUM-3]** A term below the grid of its row's largest term is rounded to the grid, so a
   row that cancels its large terms loses it: the osum of [2^60, -2^60, 1, 0] and of
-  [2^30, 2^-20, -2^30, 0] is 0. The first call check compares with the float64 sum and refuses
-  such a program with `ProgramMismatchError` ("does not match the float64 reference") when the
-  loss is over its tolerance; it never returns the wrong row silently.
+  [2^30, 2^-20, -2^30, 0] is 0. An osum whose error exceeds its proven bound (SEM-OSUM-1, plus
+  the float64 reference's own error; docs/TOLERANCE.md, "Order free sums") is refused with
+  `KernelMismatchError` (TS200). A sum that cancels below the grid is returned within its bound
+  and warns with TS212 (`OsumCancellationWarning`, once per kernel, naming the row, the error,
+  the bound and the condition number); it is never returned silently. `order_free="binned"`
+  (bsum) gives the exact sum rounded once, still order free.
 
 ### mean
 
@@ -667,7 +678,7 @@ setting.
   where the correctly rounded value is `1 + 2^-10`.
 - **[SEM-MATMUL-7]** Compiled CPU special values: a NaN product, `inf * 0`, or `+inf` and `-inf`
   in one sum give NaN (stored as the canonical quiet NaN 0x7FC00000 by the row forms; the plain loop
-  nests of `TRUESTAR_CPU_TILE=0` keep the hardware's NaN). A sum whose products are all ±0 is +0,
+  nests of `kernel.cpu_backend.TILE = False` keep the hardware's NaN). A sum whose products are all ±0 is +0,
   never -0. A partial sum beyond the float32 range is ±inf and stays so (`max + max - max` gives
   `+inf`; under `TRUESTAR_CPU_ACC=float64` partial sums stay finite in float64 and it gives `max`).
   A final sum beyond the float32 range rounds to ±inf, which the first call check passes
@@ -938,6 +949,21 @@ compiled CPU executor `src/truestar/compiler/runtime.py` (`IndexStep`, `_checked
 - **[SEM-ARGMAX-5]** The compiled CPU executor returns the reference's indices exactly for inputs
   that are float32 values (the op reads its input once; there is no rounding before the
   comparison).
+- **[SEM-ARGMAX-6]** In a 16 bit program (float16 or bfloat16, without `mixed=True`) the values an
+  argmax or argmin compares are stored in the working dtype, so two values float64 tells apart can
+  be equal after rounding, and the first of them wins (SEM-ARGMAX-2, as torch does). The end to end
+  check therefore judges an index by its value, not by equality with float64's index: index i is a
+  correct answer when its float64 value lies within the proven band of the float64 extreme m, that
+  is x64[i] >= m - band for argmax (x64[i] <= m + band for argmin), where band is half a working
+  dtype step at m plus the error bound of the kernel that produced the values (its region check
+  tolerance times max(|m|, floor), the floor 4 times the rms of the values, at most their largest
+  magnitude, kernel/verify.py). The band holds no measured term, so a wrong kernel cannot widen it.
+  An accepted index is named (TS783 `NearTieWarning`, listed in `near_ties`) and the float64
+  reference takes it for everything downstream. Refused (`ProgramMismatchError`, which states this
+  rule): an index outside the band, outside the searched slice, a NaN chosen against a number or the
+  reverse, and an argmax of values made inside the same region (no region check bounds them). The
+  argmax kernel itself is held to the first index of the values it read, bit for bit, by its own
+  region check. A float32 program keeps the noise verdict for these decisions.
 
 Not tested on CPU: an argmax of a value the program computed, where float32 rounding can create or
 break a tie. The verifier records these decisions (`runtime._INDEX_DECISION_OPS`).

@@ -313,7 +313,7 @@ def read_gguf(path: str) -> GGUFFile:
     size = os.path.getsize(path)
     if size < 24:
         raise _err(CODE_FILE, f"{path}: {size} bytes is too short for a GGUF header", (), _FILE_FIX)
-    m = np.memmap(path, dtype=np.uint8, mode="r")
+    m = np.memmap(path, dtype=np.uint8, mode="c")    # private: a write into a view (a torch leaf) never segfaults
     c = _Cursor(m, path)
     magic = c.take(4)
     if magic != MAGIC:

@@ -45,6 +45,7 @@ GROUPS: Tuple[Tuple[str, Tuple[Tuple[str, str], ...]], ...] = (
         ("invariance", "check that a row's result does not depend on the batch"),
         ("parallel", "check one training step under a parallel layout"),
         ("conform", "check a deployed .onnx, .tflite, .pte or .tstar file in its own runtime"),
+        ("evidence", "one self contained HTML evidence report for a .tstar file from conform bundles"),
         ("probe", "special value probe: NaN, inf, subnormals, minus zero and casts"),
         ("selftest", "install time self test against float64 and the bits shipped with this version"),
         ("vouch", "CPU self check of this install in 20 to 40 s, one JSON verdict"),
@@ -67,7 +68,9 @@ GROUPS: Tuple[Tuple[str, Tuple[Tuple[str, str], ...]], ...] = (
         ("bisect", "find the first commit or environment whose output bits change"),
         ("receipt", "verify a PR receipt by rerunning its command, or render it as Markdown"),
         ("migrate-check", "what changes when a model moves between GPU vendors"),
-        ("evalcert", "bit exact evaluation certificates"),
+        ("evalcert", "bit exact evaluation certificates and zero spread eval runs"),
+        ("agentlog", "exact replay of an agent run: model calls rerun, tool outputs from the log"),
+        ("referee", "replay a logged request on a CPU or GPU and name the first divergent op"),
         ("attest", "sign evidence as an in-toto DSSE statement, verify it, or pick challenge steps"),
         ("fingerprint", "bit level hashes of compiled results on this GPU, or compare two"),
         ("replay", "replay a training step from a spike watch run directory"),
@@ -106,7 +109,10 @@ def render_help() -> str:
         out.append(f"{group}:")
         out.extend(f"  {name:<{width}}{line}" for name, line in rows)
         out.append("")
-    out.append("Every command that reports takes --format agent: one JSON document on stdout; "
-               "exit 0 match, 1 finding, 2 usage.")
+    out.append("Every command that reports takes --format text|json (agent is the same as json, auto picks json "
+               "when stdout is not a terminal): one JSON document on stdout; exit 0 match, 1 finding, 2 usage. "
+               "--json-out PATH also writes the JSON report to a file.")
+    out.append("truestar --sandbox COMMAND ... runs a command without network, writing only inside the working "
+               "directory, on the CPU, for at most 900 s (--sandbox=SECONDS).")
     out.append("truestar -V, --version prints the version.")
     return "\n".join(out)

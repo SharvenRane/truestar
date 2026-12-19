@@ -4,7 +4,7 @@ copy that the kernel computing that input stores next to its float32 output (ker
 padded_feed), instead of copying it itself on every call. The copy must hold exactly the float32
 values widened with a zero border, the conv on it must give the nested sums' bits, and compiled
 resnet blocks (with and without a downsample, stride 1 and 2, after a max pool) must keep the bits
-of TRUESTAR_CPU_TILE=0 and of the program without padded feeds, the float32 output still right for
+of cpu_backend.TILE off and of the program without padded feeds, the float32 output still right for
 its other readers (the residual add, the downsample). Under the float32 contract (the default) the
 feed is a float32 padded copy, read in place by conv_f32_3x3 and conv_f32_1x1 at any number of
 output pixels; TRUESTAR_CPU_ACC=float64 keeps the float64 feeds of the tiles above."""
@@ -194,11 +194,11 @@ def test_resnet_blocks_read_padded_feeds_with_the_same_bits(monkeypatch, c, hw, 
     md = copy.deepcopy(m).double()
     prog = ir.import_module(md, (x.double(),))
     outs, nfeed = {}, {}
-    for name, env in (("tile0", {"TRUESTAR_CPU_TILE": "0"}), ("off", {"TRUESTAR_CPU_PAD_FEED": "0"}), ("on", {})):
-        monkeypatch.delenv("TRUESTAR_CPU_TILE", raising=False)
-        monkeypatch.delenv("TRUESTAR_CPU_PAD_FEED", raising=False)
+    for name, env in (("tile0", {"truestar.kernel.cpu_backend.TILE": False}), ("off", {"truestar.compiler.lower.CPU_PAD_FEED": False}), ("on", {})):
+        monkeypatch.setattr("truestar.kernel.cpu_backend.TILE", True)
+        monkeypatch.setattr("truestar.compiler.lower.CPU_PAD_FEED", True)
         for k, v in env.items():
-            monkeypatch.setenv(k, v)
+            monkeypatch.setattr(k, v)
         K.clear_memory_cache()      # load the kernels again: their imports register what they call
         cp = compile_program(prog, "cpu", "float32")
         nfeed[name] = len(_feeds(cp))
@@ -225,7 +225,7 @@ def test_resnet_blocks_read_padded_feeds_with_the_same_bits(monkeypatch, c, hw, 
 
 @pytest.mark.parametrize("acc,feeds", [("float64", 2), ("float32", 6)])
 def test_no_padded_feed_with_checks_or_the_switch_off(monkeypatch, acc, feeds):
-    """Compiled in checks and TRUESTAR_CPU_PAD_FEED=0 keep the conv's own padded copy."""
+    """Compiled in checks and lower.CPU_PAD_FEED off keep the conv's own padded copy."""
     from truestar import ir
     from truestar.compiler import compile_program
     _acc(monkeypatch, acc)
@@ -236,5 +236,5 @@ def test_no_padded_feed_with_checks_or_the_switch_off(monkeypatch, acc, feeds):
     prog = ir.import_module(copy.deepcopy(m).double(), (x.double(),))
     assert len(_feeds(compile_program(prog, "cpu", "float32"))) == feeds
     assert _feeds(compile_program(prog, "cpu", "float32", sentinels="nan")) == []
-    monkeypatch.setenv("TRUESTAR_CPU_PAD_FEED", "0")
+    monkeypatch.setattr("truestar.compiler.lower.CPU_PAD_FEED", False)
     assert _feeds(compile_program(prog, "cpu", "float32")) == []

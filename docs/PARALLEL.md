@@ -79,7 +79,7 @@ plus three optional functions:
 | `--dist-master`, `--dist-world`, `--dist-rank` | none | spread real ranks over machines (below) |
 | `--inject FAULT` | none | switch in one known bug (below); repeatable |
 | `--timeout` | 60 | seconds a collective may wait |
-| `--json PATH`, `--format` | none, `text` | write the agent JSON; `--format agent` prints it |
+| `--json-out PATH`, `--format` | none, `text` | write the agent JSON; `--format agent` prints it |
 
 `parallel_check(model, inputs, layout, ...)` takes the same settings as keywords (`optimizer`, `lr`,
 `clip`, `faults`, `ranks`, `device`, `backend`, `order`, `sync`, `dist`, `timeout`). `ranks="gloo"` and
@@ -535,6 +535,12 @@ One known source of a TS1101 on a CPU: torch's `silu`, `gelu` and `sigmoid` give
 view than on a contiguous tensor for some widths, and the gate half of a fused `gate_up` output is a
 strided view. Apply the activation to `g.contiguous()`; the tree does not change your model.
 
+Attention runs batched matmuls over the heads, and a rank of tp=4 on a model with 4 heads holds one.
+torch's float32 batched matmul gives a head alone other bits than the same head among 4 on arm64, so
+the tree step runs every batched matmul of the model (two tensors of 3 or more dims with one batch
+shape) as `batched_tree` under `TreeBatchedMatmul`, forward and backward: each output a pairwise tree
+of single multiplies, whose bits do not depend on the batch count. The plain step leaves them to torch.
+
 ## Tensor parallel layers at GEMM speed: `treedot` (2026-12-09)
 
 `truestar.parallel.treedot` keeps a canonical tree above a tensor core leaf, so a sharded layer costs a
@@ -589,6 +595,75 @@ one bfloat16 entry per row, the bytes of a bfloat16 all reduce; at tp < B it sen
 float32 entries (`Canon(8, 8)`) cost twice the bytes, which is the W = 4 loss. Pick B as the largest tp
 the model will run at.
 
+One layer at a time: `TreeLinear(weight, bias, kind="row" | "column", tp=..., rank=..., mover=...,
+canon=...)` holds one rank's piece of a single linear layer built from the full weight. A row layer takes
+the rank's input features and returns the full output on every rank (the same tree as above); a column
+layer takes the full input and returns the rank's own output columns, bitwise those columns of the one
+GPU layer, with no bytes moved. Attention's projections are column layers (q, k, v) and a row layer (the
+output); a plain MLP is a column then a row layer.
+
+`capture(fn, x)` records a tree layer or `TreeMLP` call once as a CUDA graph, collectives included, and
+returns `run(inp)`, which copies `inp` into the graph's input and replays the same kernels with the
+same arguments, so the bits are those of the eager call. It removes the Python host cost, most of a
+call at decode batch sizes. Every rank of the group captures together; the returned tensor is the
+graph's own and the next replay overwrites it.
+
+```python
+import torch
+from truestar.parallel import treedot as TD
+
+lin = TD.TreeLinear(w_o, None, kind="row", tp=world, rank=rank, mover=TD.NcclMover(), canon=TD.Canon(8, 4, torch.bfloat16))
+run = TD.capture(lin, h_local)      # h_local: [16, K / tp] this rank's features
+y = run(h_local)                    # the full [16, N], the bits of lin(h_local) and of tp = 1
+```
+
+`scripts/bench_tp_tree.py --layer row` and `--layer column` time one layer of each split against
+DTensor's `RowwiseParallel` and `ColwiseParallel` (eager, compiled, and compiled with
+`mode="max-autotune"`, which records CUDA graphs itself); a side name ending in `_g` replays the
+Truestar side through `capture`.
+
+Measured 2026-12-16 on the same 4x A10G (dev numbers, rounds 5 x reps 5), same shapes, with the
+max-autotune side added. Ratio is the fastest DTensor side (eager, compiled, max-autotune) over the fastest
+Truestar side; each Truestar side gave one digest at every W and passed the float64 check:
+
+| layer | tokens | W 1 | W 2 | W 4 |
+|---|---|---|---|---|
+| row (`down`, the reduction) | 16 | 1.057 | 1.075 | 1.039 |
+| row | 2048 | 0.788 | 0.848 | 0.793 |
+| column (`gate`) | 16 | 1.011 | 1.103 | 1.545 |
+| column | 2048 | 0.722 | 0.725 | 0.746 |
+| whole MLP | 16 | 0.917 | 0.995 | 0.906 |
+| whole MLP | 2048 | 0.898 | 1.079 | 1.062 |
+
+Max-autotune is the fastest PyTorch side in most rows at 2048 tokens, so the MLP rows read lower than
+the table above at W = 1. A tile study of the GEMM alone (`scripts/tree_tile_study.py`, every tile the
+bits of the default) puts the tree at 1.04x to 1.10x of `F.linear` on every per rank piece at tp 2 and 4
+with 2048 tokens (0.81x to 0.90x with 16); at W 2 and 4 the 2048 token row layer loses on the exchange (partial sums move more bytes than one bfloat16
+all reduce), and at W = 1 on the whole K = 14336 GEMM (0.78x of `F.linear`).
+
+Measured again 2026-12-16 on 4x L40S (g6e.12xlarge, NCCL over PCIe, clocks locked at 1500 MHz, rounds 5
+x reps 5, benchspec QUOTABLE), after whole layers from 256 rows run as G / 2 partial sum entries plus the
+finish kernel, a rank holding 4 or more 16 bit blocks sends their float32 root, and the row layer runs in
+4 row pieces from 1024 rows. Same ratio; every Truestar side gave one digest at every W, ranks agreed and
+the float64 check passed (worst ratio to the bound 0.44):
+
+| layer | tokens | W 1 | W 2 | W 4 |
+|---|---|---|---|---|
+| row (`down`, the reduction) | 16 | 0.980 | 1.454 | 1.385 |
+| row | 2048 | 0.807 | 0.871 | 0.760 |
+| column (`gate`) | 16 | 0.990 | 3.462 | 3.563 |
+| column | 2048 | 0.683 | 0.734 | 0.894 |
+| whole MLP | 16 | 0.974 | 0.985 | 1.244 |
+| whole MLP | 2048 | 0.819 | 0.982 | 0.827 |
+
+The 16 token gains over DTensor at W 2 and 4 come from replaying the layer as a CUDA graph (`_g` sides)
+against DTensor's host cost. A hand written `F.linear` plus one eager `all_reduce` (the bench's `manual`
+side, not part of the ratio) is much faster than DTensor there: against it the same rows read row 1.095
+and 0.784, column 1.111 and 1.015, whole MLP at W 4 1.091. At 2048 tokens the tree GEMM itself stays
+below `F.linear` on L40S: the tile study puts the default tile at 0.77x to 0.99x of `F.linear` on the per
+rank pieces at tp 2 and 4 and at 0.67x to 0.82x on the whole layers at tp 1 (the split into G / 2 entries lifts W = 1 from 0.43x to 0.82x on the row layer and from
+0.46x to 0.67x on the column layer), and no study tile beats the default by more than 0.06 there.
+
 ## Codes you may meet
 
 | code | meaning | first thing to try |
@@ -616,7 +691,7 @@ Every code with its fix: [ERRORS.md](ERRORS.md).
 restarts the job when one fails. Code: `src/truestar/parallel/launch.py`; tests: `tests/test_launch.py`.
 
 ```
-truestar launch --nproc 2 train.py --lr 3e-4
+truestar launch --nproc 2 train.py -- --lr 3e-4                       # -- before the script's own flags
 truestar launch --nproc 2 --max-restarts 3 train.py                     # restart after a failure
 truestar launch --nproc 2 --max-restarts 1 --restart-nproc 1 train.py   # elastic: go on with 1 rank
 # two machines: the same line on both, each with its node rank
@@ -686,6 +761,14 @@ truestar launch --nproc 2 --nnodes 2 --node-rank 1 --master 192.0.2.10:29515 tra
   slot over 3 steps, max difference 0.0). A torch `nn.Sequential` through the TS680 bridge runs on
   GPU ranks too, but its stages run torch's own ops and inherit torch's op determinism: there it
   differed from the one GPU step by one float32 step (1.2e-7) at step 3.
+* Four NCCL GPUs in one machine (4x A10G over PCIe, 2026-12-16): the native pipeline at 4 GPU ranks
+  (`scripts/pp_gpu_check.py --world 4 --micro 8`) is bitwise the one GPU step with `accumulate=8`
+  (max difference 0.0; the bridge 1.0e-7), and so is the native pipeline at 3 GPU ranks on 4x L40S
+  (`--world 3`, max difference 0.0; the bridge 4.0e-6); context parallel attention (`scripts/cp_two_gpu_check.py
+  --cp 2,4`) is bitwise cp = 1 at cp 2 and 4; expert parallel (`scripts/ep_dispatch_bench.py`) is
+  bitwise the one GPU step at 2 and 4 ranks and slower than one GPU (0.56x and 0.81x: the all to all is
+  60% to 69% of the step without NVLink). The bridge refuses a pipeline stage with no parameters (an
+  activation only stage, TS1813): put each activation in a stage with a weight.
 * The model must return one tensor that the loss reads, its last module must be replicated or row
   (a column output is not gathered for the loss), and every input must carry the batch as dim 0.
 * Float64 only: precision effects of a layout in bfloat16 (reduction order inside a sum over tp)

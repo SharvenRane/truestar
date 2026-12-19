@@ -1,7 +1,7 @@
 """The CPU optimizer update as one loop nest: an AdamW update's new param and both new moments are
 one numba kernel that reads p, g, m and v once and writes p, m and v once (kernel/cpu_backend.py
 emit_fused, compiler/lower.py multi_output_on), with the bits of one kernel per stored value
-(TRUESTAR_MULTI_OUTPUT=0) on edge values: weight decay, the bias correction at step 1 and later,
+(lower.MULTI_OUTPUT off) on edge values: weight decay, the bias correction at step 1 and later,
 zeros, huge, tiny and subnormal values, NaN and infinities in the param, the moments and the
 gradient."""
 
@@ -83,10 +83,10 @@ def _run(monkeypatch, multi, tile="1", checked=False):
     the first call is checked against float64 as by default (its kernels then take their lean
     launches), the edge value states run after it on the unchecked calls."""
     if multi is None:
-        monkeypatch.delenv("TRUESTAR_MULTI_OUTPUT", raising=False)
+        monkeypatch.setattr("truestar.compiler.lower.MULTI_OUTPUT", "1")
     else:
-        monkeypatch.setenv("TRUESTAR_MULTI_OUTPUT", multi)
-    monkeypatch.setenv("TRUESTAR_CPU_TILE", tile)
+        monkeypatch.setattr("truestar.compiler.lower.MULTI_OUTPUT", multi)
+    monkeypatch.setattr("truestar.kernel.cpu_backend.TILE", tile != "0")
     # the first call check refuses a float32 overflow that float64 does not have: these steps
     # overflow on purpose, the bits are compared between the two compiled forms instead
     if checked:
@@ -155,7 +155,7 @@ def test_fused_update_has_the_bits_of_one_kernel_per_value(monkeypatch):
 
 
 def test_fused_update_matches_the_old_loop_nests(monkeypatch):
-    """TRUESTAR_CPU_TILE=0 (the plain loop nests, one kernel per value): the same numbers and NaN
+    """cpu_backend.TILE off (the plain loop nests, one kernel per value): the same numbers and NaN
     at the same places (the old loop nests store a NaN with its own sign and payload)."""
     fused, _, prog = _run(monkeypatch, None)
     old, cp, _ = _run(monkeypatch, None, tile="0")
@@ -175,7 +175,7 @@ def test_fused_update_replays_on_a_cpu_tape_with_the_same_bits(monkeypatch):
     """A training step whose AdamW update is one kernel with several outputs (MultiKernelStep)
     takes a CPU tape (compiler/cpu_tape.py): the calls after the one that made it replay the tape,
     and every output of every call (the chained steps and the edge value states: NaN, infinities,
-    -0, subnormal and huge values) has the bits of the ordinary loop (TRUESTAR_CPU_TAPE=0)."""
+    -0, subnormal and huge values) has the bits of the ordinary loop (cpu_tape.ENABLED off)."""
     from truestar.compiler import cpu_tape as CT
     replays = []
     real = CT.run
@@ -185,7 +185,7 @@ def test_fused_update_replays_on_a_cpu_tape_with_the_same_bits(monkeypatch):
         return real(tape, plan, env, rt)
 
     monkeypatch.setattr(CT, "run", counted)
-    monkeypatch.setenv("TRUESTAR_CPU_TAPE", "1")
+    monkeypatch.setattr("truestar.compiler.cpu_tape.ENABLED", True)
     taped, cp, _ = _run(monkeypatch, None, checked=True)
     assert _multi(cp)
     assert CT.plan_reason(cp.plan) is None
@@ -202,7 +202,7 @@ def test_fused_update_replays_on_a_cpu_tape_with_the_same_bits(monkeypatch):
               and st.true_slot is None]
     assert scalar and all(st.out in lean for st in cp.plan.steps if st.name in scalar), scalar
     assert len(replays) >= 3
-    monkeypatch.setenv("TRUESTAR_CPU_TAPE", "0")
+    monkeypatch.setattr("truestar.compiler.cpu_tape.ENABLED", False)
     plain, cp0, _ = _run(monkeypatch, None, checked=True)
     assert cp0.plan._tapes is False
     assert len(taped) == len(plain) == 6
@@ -217,7 +217,7 @@ def test_nonfinite_flag_kernel_launches_from_the_tape(monkeypatch):
     the flag of the edge value states (True) and of the ordinary steps (False) included, has the
     bits of the ordinary loop."""
     from truestar.compiler import cpu_tape as CT
-    monkeypatch.setenv("TRUESTAR_CPU_TAPE", "1")
+    monkeypatch.setattr("truestar.compiler.cpu_tape.ENABLED", True)
     taped, cp, _ = _run(monkeypatch, None, checked=True)
     tapes = [t for t in cp.plan._tapes.values() if isinstance(t, CT.Tape)]
     assert len(tapes) == 1
@@ -228,7 +228,7 @@ def test_nonfinite_flag_kernel_launches_from_the_tape(monkeypatch):
                 and op[1].true_slot is not None]
     # the flag kernel replays from the lean ops, or from the deferred flag's ops (_flag_cone)
     assert any(op[0] == 10 for op in tapes[0].lean + (tapes[0].cone[0] if tapes[0].cone else []))
-    monkeypatch.setenv("TRUESTAR_CPU_TAPE", "0")
+    monkeypatch.setattr("truestar.compiler.cpu_tape.ENABLED", False)
     plain, _, _ = _run(monkeypatch, None, checked=True)
     assert len(taped) == len(plain) == 6
     for k, (a, b) in enumerate(zip(taped, plain)):
@@ -256,7 +256,7 @@ def test_nonfinite_flag_is_deferred_on_the_tape_with_the_same_bits(monkeypatch):
     kernel's False without running them; one where either is not runs them. Every output of the
     chained steps (deferred), of the edge value states (flag True: they run) and of a finite
     gradient whose square overflows (norm inf, flag False: they run) has the bits of the ordinary
-    loop (TRUESTAR_CPU_TAPE=0)."""
+    loop (cpu_tape.ENABLED off)."""
     from truestar.compiler import cpu_tape as CT
     ran = []
     real = CT._run_ops
@@ -266,7 +266,7 @@ def test_nonfinite_flag_is_deferred_on_the_tape_with_the_same_bits(monkeypatch):
         return real(ops, env, rt)
 
     monkeypatch.setattr(CT, "_run_ops", counted)
-    monkeypatch.setenv("TRUESTAR_CPU_TAPE", "1")
+    monkeypatch.setattr("truestar.compiler.cpu_tape.ENABLED", True)
     taped, cp, _ = _run(monkeypatch, None, checked=True)
     assert cp.plan.finite_flag == (2, (0, 1))
     tapes = [t for t in cp.plan._tapes.values() if isinstance(t, CT.Tape)]
@@ -279,7 +279,7 @@ def test_nonfinite_flag_is_deferred_on_the_tape_with_the_same_bits(monkeypatch):
     # calls 2 and 3 of the chain replay the tape with a finite loss and norm: no deferred ops run;
     # the three edge value states run them
     assert ran.count(n) == 3, ran
-    monkeypatch.setenv("TRUESTAR_CPU_TAPE", "0")
+    monkeypatch.setattr("truestar.compiler.cpu_tape.ENABLED", False)
     plain, cp0, _ = _run(monkeypatch, None, checked=True)
     assert cp0.plan._tapes is False
     assert len(taped) == len(plain) == 6
@@ -296,7 +296,7 @@ def test_deferred_flag_runs_when_the_norm_overflows(monkeypatch):
     params, batch = _overflow_state()
     outs = {}
     for tape in ("1", "0"):
-        monkeypatch.setenv("TRUESTAR_CPU_TAPE", tape)
+        monkeypatch.setattr("truestar.compiler.cpu_tape.ENABLED", tape != "0")
         monkeypatch.delenv("TRUESTAR_VERIFY", raising=False)
         step = truestar.train_step(_loss, optim.AdamW(lr=1e-3, weight_decay=0.01),
                                    executor=CompiledExecutor("cpu", "float32"))

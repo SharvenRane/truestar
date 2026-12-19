@@ -33,6 +33,18 @@ Correctness rules:
   A replay passed other memory for a bound input records the step again with copying buffers
   (``recaptures``), checked like the first recording, and that call is its checked replay; the
   caller's tensors are never written.
+
+Several steps per call (``repeat=N``): each call runs N steps of the same program, one after the
+other, and with ``graph=True`` the N steps are recorded in one CUDA graph, so a call costs one
+replay and no Python per step. Every step launches exactly the kernels a single step launches, on
+the carried values the previous step left, so N steps of a ``repeat=N`` call equal N calls of a
+``repeat=1`` step bit for bit (the capture check compares its first replay with N plain steps).
+A batch tensor with the step's own rank is read by every step; one with an extra leading dim of N
+gives step k its slice ``[k]``. ``lr`` is a float for every step or a sequence of N values. A call
+returns the last step's (loss, grad_norm, nonfinite).
+
+    cs = CompiledTrainStep(step, "cuda", graph=True, repeat=100)
+    loss, grad_norm, nonfinite = cs(x, y, lr=1e-3)       # 100 steps on the same batch
 """
 
 from __future__ import annotations
@@ -89,8 +101,11 @@ class CompiledTrainStep:
     """``step`` (from ``build_train_step``) compiled by ``truestar.compiler``. See the module docstring."""
 
     def __init__(self, step: TrainStep, device: str = "cuda", dtype: str = "float32", graph: bool = False,
-                 warmup: int = 2, branched: Optional[bool] = None, **compile_kw):
+                 warmup: int = 2, branched: Optional[bool] = None, repeat: int = 1, **compile_kw):
         from ..compiler import compile_program
+        if isinstance(repeat, bool) or not isinstance(repeat, int) or repeat < 1:
+            raise ValueError(f"[TS1811] repeat is the number of steps per call, an int of at least 1; got {repeat!r}")
+        self.repeat = repeat
         self.step_def = step
         self.device = device
         if step.amp is not None:
@@ -128,6 +143,8 @@ class CompiledTrainStep:
         self._last_batch: Optional[Dict[str, tuple]] = None   # the last plain call's batch (_buffers)
         self.bound_batch: List[str] = []   # batch inputs the graph reads where the caller keeps them
         self.recaptures = 0                # recordings made again because a bound input moved
+        self._rank = {v.name: v.type.rank for v in step.program.inputs}
+        self._stacked: set = set()         # repeat > 1: batch inputs whose leading dim gives each step its slice
 
     # -- plain calls
 
@@ -148,25 +165,69 @@ class CompiledTrainStep:
             state[n] = t
         return outs[:N_HEAD]
 
+    def _run(self, batch, lr, state, between=None) -> List[torch.Tensor]:
+        """``repeat`` plain steps on ``state``: step k reads the slice ``[k]`` of each stacked batch
+        input and of ``lr``. Returns the last step's head. ``between`` is called before each step."""
+        if self.repeat == 1:
+            if between is not None:
+                between()
+            return self._plain(batch, lr, state)
+        head: List[torch.Tensor] = []
+        for k in range(self.repeat):
+            if between is not None:
+                between()
+            head = self._plain({n: (t[k] if n in self._stacked else t) for n, t in batch.items()}, lr[k], state)
+        return head
+
     def _batch(self, args) -> Dict[str, torch.Tensor]:
         names = self.step_def.batch_inputs
         if len(args) != len(names):
             raise TypeError(f"[TS1811] the step takes {len(names)} batch tensors ({', '.join(names)}), got {len(args)}")
-        return {n: a.to(self.device) for n, a in zip(names, args)}
+        b = {n: a.to(self.device) for n, a in zip(names, args)}
+        if self.repeat > 1:
+            self._stacked = set()
+            for n, t in b.items():
+                r = self._rank.get(n)
+                if r is not None and t.dim() == r + 1 and t.shape[0] == self.repeat:
+                    self._stacked.add(n)
+                elif r is not None and t.dim() != r:
+                    raise TypeError(f"[TS1811] batch input {n!r} has shape {tuple(t.shape)}: with repeat={self.repeat} "
+                                    f"it takes the step's rank {r} (read by every step) or rank {r + 1} with a "
+                                    f"leading dim of {self.repeat} (step k reads [k])")
+        return b
 
     def _lr(self, lr) -> torch.Tensor:
-        return torch.as_tensor(lr, dtype=self._dtype).to(self.device)
+        if self.repeat == 1:
+            return torch.as_tensor(lr, dtype=self._dtype).to(self.device)
+        # one value per step: step k reads [k] (a float is every step's value)
+        t = torch.as_tensor(lr, dtype=self._dtype)
+        if t.dim() == 0:
+            t = torch.full((self.repeat,), float(lr), dtype=self._dtype)
+        if tuple(t.shape) != (self.repeat,):
+            raise TypeError(f"[TS1811] lr is a float or {self.repeat} values (one per step), got shape {tuple(t.shape)}")
+        return t.to(self.device)
+
+    def _set_lr(self, buf: torch.Tensor, lr) -> None:
+        """Write ``lr`` (a float, or one value per step with ``repeat``) into the graph's lr buffer."""
+        if self.repeat == 1 or torch.as_tensor(lr).dim() == 0:
+            buf.fill_(float(lr))
+        else:
+            buf.copy_(self._lr(lr))
 
     def __call__(self, *batch: torch.Tensor, lr: float) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        """One step. Returns (loss, grad_norm, nonfinite) as device tensors (no host sync)."""
+        """One step (``repeat`` steps). Returns (loss, grad_norm, nonfinite) of the last step as device
+        tensors (no host sync)."""
         b = self._batch(batch)
         self.calls += 1
         if getattr(self.step_def, "sr_seed", None) is not None:
             # weights="bfloat16_sr": the stochastic rounding key of step k (0 based) is
             # call_key(sr_seed, k), a fixed schedule, so every run and backend rounds the same way
             from .. import rng
-            b["sr.key"] = torch.tensor(rng.as_i64(rng.call_key(self.step_def.sr_seed, self.calls - 1)),
-                                       dtype=torch.int64, device=self.device)
+            first = (self.calls - 1) * self.repeat
+            keys = [rng.as_i64(rng.call_key(self.step_def.sr_seed, first + k)) for k in range(self.repeat)]
+            b["sr.key"] = torch.tensor(keys[0] if self.repeat == 1 else keys, dtype=torch.int64, device=self.device)
+            if self.repeat > 1:
+                self._stacked.add("sr.key")
         if self._g is not None:
             return self._replay(b, lr)
         if self.graph and self.calls > self.warmup:
@@ -174,7 +235,7 @@ class CompiledTrainStep:
             return self._replay(b, lr)
         before = _buffers(self.state)
         self._last_batch = _buffers(b)
-        head = self._plain(b, self._lr(lr), self.state)
+        head = self._run(b, self._lr(lr), self.state)
         # which carried values the step writes over their own buffer (donation, docs/MEMORY.md)
         self._aliased = {n for n, t in self.state.items() if _same_buffer(t, before[n])}
         return tuple(head)
@@ -242,7 +303,7 @@ class CompiledTrainStep:
         # the capture holds one extra copy of the state on the GPU at a time, not two (a 124M param
         # model carries 1.5 GiB of params and moments).
         ref_state = {n: t.clone() for n, t in self.state.items()}
-        ref_head = self._plain(static_b, static_lr, ref_state)
+        ref_head = self._run(static_b, static_lr, ref_state)
         torch.cuda.synchronize()
         ref_state = {n: t.cpu() for n, t in ref_state.items()}
         ref_head = [t.cpu() for t in ref_head]
@@ -277,8 +338,11 @@ class CompiledTrainStep:
             # the binding is keyed by the input shapes only: pass shapes, never the state tensors
             # themselves, since an extra reference to a carried value makes the plan refuse to
             # write it in place (memory.sole_owner counts references exactly) and capture moves it
-            ins = [_Shape(static_b[n].shape if n in static_b else static_lr.shape if n == "lr"
-                          else state[n].shape) for n in self.names]
+            # (one step's shapes: a stacked batch input's slice, one lr value)
+            one = self.repeat > 1
+            ins = [_Shape(static_b[n].shape[1:] if one and n in self._stacked else static_b[n].shape
+                          if n in static_b else static_lr.shape[one:] if n == "lr" else state[n].shape)
+                   for n in self.names]
             _prof._set_timer(self.cp, ins, rec)
         try:
             with torch.cuda.stream(stream):
@@ -287,9 +351,11 @@ class CompiledTrainStep:
                 with collector_paused(), capturing(g, stream=stream):
                     if rec is not None:
                         with _br.recording(rec):
-                            head = self._plain(static_b, static_lr, state)
+                            # each step's values are its own: the recorder's slot history starts
+                            # over at every step (Recorder.new_call)
+                            head = self._run(static_b, static_lr, state, between=rec.new_call)
                     else:
-                        head = self._plain(static_b, static_lr, state)
+                        head = self._run(static_b, static_lr, state)
                     for n, t in held.items():
                         t.copy_(state[n])
                         state[n] = t
@@ -361,7 +427,7 @@ class CompiledTrainStep:
                 self._recapture(batch, lr)
                 return self._replay(batch, lr)
             s.copy_(t)
-        self._static["lr"].fill_(float(lr))
+        self._set_lr(self._static["lr"], lr)
         if self._pending:
             for host, _ in self._pending:
                 host.zero_()

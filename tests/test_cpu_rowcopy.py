@@ -2,7 +2,7 @@
 kernel whose element is, under conditions on the row alone, a load of an input of the output's
 dtype along the last axis (torch.cat and torch.stack lower to wheres on the row index over such
 loads) stores each row by a copy of addresses. Its bits must be the plain loop nest's
-(TRUESTAR_CPU_TILE=0): every value as itself, a NaN as the canonical quiet NaN, -0, infinities and
+(cpu_backend.TILE off): every value as itself, a NaN as the canonical quiet NaN, -0, infinities and
 subnormals kept, on contiguous and strided inputs, symbolic sizes, and a pad value where a strided
 index falls outside its input."""
 
@@ -55,7 +55,7 @@ def _same(got, want, canonical=True):
 
 def _compiled(tile, dtype, monkeypatch):
     from torch.export import Dim
-    monkeypatch.setenv("TRUESTAR_CPU_TILE", tile)
+    monkeypatch.setattr("truestar.kernel.cpu_backend.TILE", tile != "0")
     x = torch.zeros(1, 2, 16, 40, dtype=torch.float64)
     S = Dim("S", min=2, max=4096)
     prog = ir.import_module(Stack().double(), (x, x.clone(), x.clone(), x.clone()),
@@ -73,7 +73,7 @@ def test_stack_and_cat_take_row_copies_with_the_loop_nest_bits(dtype, monkeypatc
     tdt = torch.float32 if dtype == "float32" else torch.float64
     old = _compiled("0", dtype, monkeypatch)
     new = _compiled("1", dtype, monkeypatch)
-    monkeypatch.delenv("TRUESTAR_CPU_TILE")
+    monkeypatch.setattr("truestar.kernel.cpu_backend.TILE", True)
     w = "32" if dtype == "float32" else "64"
     assert f"_rowcopy{w}(" in _sources(new) and "_rowcopy" not in _sources(old)
     iv = torch.int32 if dtype == "float32" else torch.int64
@@ -94,14 +94,14 @@ def test_stack_and_cat_take_row_copies_with_the_loop_nest_bits(dtype, monkeypatc
 
 
 def _both(k):
-    import os
+    from truestar.kernel import cpu_backend
     fs = []
-    for tile in ("0", "1"):
-        os.environ["TRUESTAR_CPU_TILE"] = tile
+    for tile in (False, True):
+        cpu_backend.TILE = tile
         try:
             fs.append(K.compile(k, "cpu"))
         finally:
-            os.environ.pop("TRUESTAR_CPU_TILE", None)
+            cpu_backend.TILE = True
     return fs
 
 

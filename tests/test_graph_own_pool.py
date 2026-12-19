@@ -171,3 +171,41 @@ def test_a_small_working_set_takes_slots_of_their_own_pool_and_no_copy():
     del kept, o
     slot = _kernels(lambda: g([xs[0]]))
     assert len(slot) == len(base), (base, slot)
+
+
+def test_views_of_one_stacked_output_are_returned_without_a_copy():
+    """An attention training step returns o and dq, dk, dv, the last three views of one stacked
+    attention_grad result. Its slots in pools of their own return those views with no copy (they were
+    copied before: 0.14 ms of a 1.8 ms step on an L40S), with the bits of the call without a graph, and
+    a caller holding only one of the three keeps all three from being written by a later call."""
+    import torch.nn.functional as F
+
+    class Attn(nn.Module):
+        def forward(self, q, k, v):
+            return F.scaled_dot_product_attention(q, k, v, is_causal=True)
+
+    B, H, S, D = 4, 8, 1024, 64          # 16 MiB per 16 bit gradient: past OWN_POOL_MIN together
+    shape = (B, H, S, D)
+    prog = ir.import_module(Attn(), tuple(torch.zeros(shape) for _ in range(3)))
+    gp = ir.grad(prog, [x.name for x in prog.inputs[:3]], seed="input")
+    cp = compile_program(gp, "cuda", "bfloat16")
+    off = compile_program(gp, "cuda", "bfloat16", graphs="off")
+    g = cp.graphed()
+    gen = torch.Generator(device="cuda").manual_seed(11)
+    calls = [[torch.randn(shape, device="cuda", generator=gen).to(torch.bfloat16) for _ in range(4)]
+             for _ in range(7)]
+    held = None
+    for i, xs in enumerate(calls):
+        o = g(xs)
+        want = off(xs)
+        assert all(torch.equal(a, b) for a, b in zip(o, want))
+        if i == 2:
+            held = (o[2], [w.clone() for w in want[1:]])       # dk alone: dq and dv are views of its storage
+        del o
+    assert g.own_pool_slots == g.ring_slots >= 1 and g.slot_copied == 0, (g.own_pool_slots, g.slot_copied)
+    dk, want = held
+    assert torch.equal(dk, want[1])
+    base = dk.untyped_storage()
+    views = [torch.empty(0, device="cuda", dtype=dk.dtype).set_(base, dk.storage_offset() + j * dk.numel(), dk.shape)
+             for j in (-1, 1)]
+    assert torch.equal(views[0], want[0]) and torch.equal(views[1], want[2]), "a held view's siblings were written"

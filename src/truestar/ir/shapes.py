@@ -1282,7 +1282,7 @@ def _quant_linear(types, attrs):
     if data.rank != 2 or not isinstance(data.shape[0], int) or not isinstance(data.shape[1], int):
         raise ShapeError("quant_linear", f"data must be a static [N, *], got {data}", _labels(types, names))
     n = data.shape[0]
-    k = 2 * data.shape[1] if spec.startswith(("int4", "nf4")) else data.shape[1]
+    k = 2 * data.shape[1] if spec.startswith(("int4", "nf4", "mxfp4", "nvfp4")) else data.shape[1]
     if spec.startswith("affine"):
         k = data.shape[1] * 8 // QF.parse(spec).bits
     try:

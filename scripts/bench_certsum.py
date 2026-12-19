@@ -68,12 +68,62 @@ def data(kind, shape, g):
     raise ValueError(kind)
 
 
+def gemm_terms(kind, rows, k, g):
+    """The terms of `rows` dot products of length k of a bfloat16 GEMM: a_i * b_i, each product of two
+    bfloat16 values exact in float32 (8 + 8 significand bits). "gaussian": both operands N(0, 1);
+    "relu x weights": activations max(N(0, 1), 0) times weights N(0, 1/k) (a trained layer's scale,
+    half the terms exactly zero); "layer outputs": activations N(0, 1) plus a per row offset of 4
+    times weights N(0, 1/k) (correlated rows, a nonzero mean)."""
+    bf = torch.bfloat16
+    if kind == "gaussian":
+        a, b = torch.randn(rows, k, generator=g), torch.randn(k, generator=g)
+    elif kind == "relu x weights":
+        a = torch.randn(rows, k, generator=g).clamp_min(0)
+        b = torch.randn(k, generator=g) / k ** 0.5
+    elif kind == "layer outputs":
+        a = torch.randn(rows, k, generator=g) + 4 * torch.randn(rows, 1, generator=g)
+        b = torch.randn(k, generator=g) / k ** 0.5
+    else:
+        raise ValueError(kind)
+    return a.to(bf).float() * b.to(bf).float()[None, :]
+
+
+def long_k(args):
+    """04-05: the fallback rate of the certified sum on the dot products of long k bfloat16 GEMMs
+    (about 4 million terms per shape), bits checked against the definition."""
+    g = torch.Generator().manual_seed(5)
+    rows = []
+    for k in (1024, 4096, 16384, 65536, 262144):
+        n = max(16, (1 << 22) // k)
+        for kind in ("gaussian", "relu x weights", "layer outputs"):
+            x = gemm_terms(kind, n, k, g)
+            got, cnt = C.certified_order_free_sum(x, 1, return_counts=True)
+            same = bool(torch.equal(bits(got), bits(O.order_free_sum(x, 1))))
+            row = {"k": k, "rows": n, "data": kind, "bits_equal_definition": same,
+                   "fallback_rate": cnt.fallback_rate, "counts": cnt.as_dict(),
+                   "ms": {"exact numba": timed(lambda: C.certified_order_free_sum(x, 1, _force_exact=True), args.reps),
+                          "certified": timed(lambda: C.certified_order_free_sum(x, 1), args.reps)}}
+            rows.append(row)
+            print(json.dumps(row))
+    return rows
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--out", default=None)
     ap.add_argument("--reps", type=int, default=15)
     ap.add_argument("--sweep-rows", type=int, default=200_000)
+    ap.add_argument("--long-k", action="store_true", help="only the 04-05 long k bfloat16 GEMM rows")
     args = ap.parse_args()
+    if args.long_k:
+        out = {"label": LABEL, "machine": platform.processor() or platform.machine(),
+               "numba_threads": os.environ.get("NUMBA_NUM_THREADS"), "torch": torch.__version__,
+               "date": time.strftime("%Y-%m-%d"), "long_k_bf16_gemm": long_k(args)}
+        if args.out:
+            os.makedirs(os.path.dirname(args.out), exist_ok=True)
+            with open(args.out, "w") as f:
+                json.dump(out, f, indent=1)
+        return
     g = torch.Generator().manual_seed(0)
     ir = osum_kernel()
     rows = []

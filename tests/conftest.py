@@ -134,6 +134,10 @@ def _gate_on():
 def pytest_configure(config):
     config.addinivalue_line("markers", "host_memory(gb): the test's measured peak host memory in GB; it waits "
                             "until the host can hold it next to the other such tests (tests/conftest.py)")
+    # 05-35: the CUDA driver never JIT compiles PTX in tests, so no test passes on machine code a
+    # driver version chose; a path that hands PTX text to the driver fails here instead of running.
+    # Set before any test module initializes CUDA (the driver reads it once); a caller's value is kept.
+    os.environ.setdefault("CUDA_DISABLE_PTX_JIT", "1")
     if "TRUESTAR_CACHE_DIR" not in os.environ and not hasattr(config, "workerinput"):
         os.environ["TRUESTAR_CACHE_DIR"] = tempfile.mkdtemp(prefix="truestar_kcache_session_")
         _CREATED.append(os.environ["TRUESTAR_CACHE_DIR"])

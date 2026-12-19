@@ -6,7 +6,7 @@ every form: the panels of a packed block, the swapped roles of a weight read alo
 column panels read in place (two and four panels per tile), batched and strided operands, tails of
 rows, columns and k, special values (inf, NaN, -0.0, subnormal, overflow), float64 and float32
 results, at 1, 2 and 3 threads. The compiled kernels select the tiles (cpu_backend._Gen.mm32_chains)
-and keep the bits of TRUESTAR_CPU_TILE=0."""
+and keep the bits of cpu_backend.TILE off."""
 
 import math
 import os
@@ -203,14 +203,14 @@ def _abs_kernels():
 def test_generated_float32_forms_of_a_computed_factor(monkeypatch, threads, which):
     """A matmul whose factor is computed (|x|, -w: not a plain load, so no shared kernel) runs in
     the generated vector and scalar forms with float32 accumulators, one fma32 per k in order: the
-    bits of TRUESTAR_CPU_TILE=0 and of the exact reference, with tails and special values."""
+    bits of cpu_backend.TILE off and of the exact reference, with tails and special values."""
     from truestar import kernel as K
     monkeypatch.setenv("TRUESTAR_VERIFY", "off")
     monkeypatch.delenv("TRUESTAR_CPU_ACC", raising=False)
     k = _abs_kernels()[which]
     fs = []
     for tile in ("0", "1"):
-        monkeypatch.setenv("TRUESTAR_CPU_TILE", tile)
+        monkeypatch.setattr("truestar.kernel.cpu_backend.TILE", tile != "0")
         fs.append(K.compile(k, "cpu"))
     old, new = fs
     assert "tiled contraction" in new.art.source and "_fma32(" in new.art.source
@@ -301,8 +301,8 @@ def _kernel_sources(cp):
 def test_compiled_linear_fuses_bias_and_gelu(monkeypatch, threads, N, K, rows, act):
     """Fails before: a compiled float32 linear (weight in panels) followed by torch's erf GELU runs
     as one call of cpu_mm32.mm32_pnl_ep(..., 1) and a linear alone as mm32_pnl_ep(..., 0), no
-    loop of its own; the outputs keep the bits of TRUESTAR_CPU_TILE=0 and of the exact reference,
-    special values included (TRUESTAR_CPU_TILE=0 stores a NaN with its sign: same_bits). With vector math off (TRUESTAR_CPU_VEXP=0) the GELU stays in the
+    loop of its own; the outputs keep the bits of cpu_backend.TILE off and of the exact reference,
+    special values included (cpu_backend.TILE off stores a NaN with its sign: same_bits). With vector math off (cpu_backend.VEXP off) the GELU stays in the
     generated loop (its scalar erf), the bias add fused or not, and the bits are the same."""
     from truestar import ir
     from truestar import kernel as K_
@@ -320,14 +320,14 @@ def test_compiled_linear_fuses_bias_and_gelu(monkeypatch, threads, N, K, rows, a
     prog = ir.import_module(m, (x,))
     outs, srcs = [], []
     for tile, vexp in (("0", "1"), ("1", "1"), ("1", "0")):
-        monkeypatch.setenv("TRUESTAR_CPU_TILE", tile)
-        monkeypatch.setenv("TRUESTAR_CPU_VEXP", vexp)
+        monkeypatch.setattr("truestar.kernel.cpu_backend.TILE", tile != "0")
+        monkeypatch.setattr("truestar.kernel.cpu_backend.VEXP", vexp != "0")
         K_.clear_memory_cache()
         cp = compile_program(prog, "cpu", "float32")
         outs.append(cp([x])[0])
         srcs.append("\n".join(_kernel_sources(cp)))
-    monkeypatch.delenv("TRUESTAR_CPU_TILE")
-    monkeypatch.delenv("TRUESTAR_CPU_VEXP")
+    monkeypatch.setattr("truestar.kernel.cpu_backend.TILE", True)
+    monkeypatch.setattr("truestar.kernel.cpu_backend.VEXP", True)
     code = 1 if act else 0
     assert "_mm.mm32_pnl_ep(" in srcs[1]
     assert f", {code})" in srcs[1].split("_mm.mm32_pnl_ep(")[1].split("\n")[0], srcs[1]
@@ -335,7 +335,7 @@ def test_compiled_linear_fuses_bias_and_gelu(monkeypatch, threads, N, K, rows, a
     assert "mm32_pnl_ep" not in srcs[0]
     if act:
         assert "_mm.mm32_pnl_ep(" not in srcs[2] or ", 1)" not in srcs[2].split("_mm.mm32_pnl_ep(")[1].split("\n")[0]
-    # TRUESTAR_CPU_TILE=0 stores a NaN as it comes (0xFFC00000 from inf - inf): equal NaN positions
+    # cpu_backend.TILE off stores a NaN as it comes (0xFFC00000 from inf - inf): equal NaN positions
     assert R.same_bits(outs[1].numpy(), outs[0].numpy())
     assert torch.equal(outs[1].view(torch.int32), outs[2].view(torch.int32))
     w = m[0].weight.detach().numpy()

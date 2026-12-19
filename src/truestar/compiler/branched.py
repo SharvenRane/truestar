@@ -23,8 +23,13 @@ during the step (a split workspace) is a write of that buffer. Any other device 
 its whole allocation (cuMemGetAddressRange), and a host address is a write of one shared host
 resource, so an access the planner cannot place exactly is ordered more strictly, never less.
 A plan step with a node that is not a kernel (a copy, a memset), a kernel whose parameters cannot be
-read, and every node captured outside the plan's steps is a barrier: it waits for everything before
-it and everything after it waits for it.
+read, and every other node captured outside the plan's steps is a barrier: it waits for everything
+before it and everything after it waits for it. The one exception is a plain copy node outside the
+plan's steps (one contiguous run of bytes, no array, no pitch; ``copy_accesses``): it reads exactly
+its source bytes and writes exactly its destination bytes, or the shared host resource when the
+destination is host memory. Such copies end every step of a training step: the index check flags
+copied to pinned host memory, and the held values copied back (train/compiled.py). As barriers they
+kept the next step's first products from starting before the last step's tail had finished.
 
 Driver entry points are called through ctypes on the CUDA driver library; nothing here launches work.
 """
@@ -41,6 +46,7 @@ import torch
 _LIB: List[ctypes.CDLL] = []
 
 _KERNEL_NODE = 0
+_MEMCPY_NODE = 1
 _MEM_DEVICE = 2
 _MEM_HOST = 1
 _ATTR_MEMTYPE = 2
@@ -70,6 +76,7 @@ def _lib() -> ctypes.CDLL:
             "cuGraphRemoveDependencies": (vp, ctypes.POINTER(vp), ctypes.POINTER(vp), sz),
             "cuGraphAddDependencies": (vp, ctypes.POINTER(vp), ctypes.POINTER(vp), sz),
             "cuGraphKernelNodeGetParams_v2": (vp, vp),
+            "cuGraphMemcpyNodeGetParams": (vp, vp),
             "cuFuncGetParamInfo": (vp, sz, ctypes.POINTER(sz), ctypes.POINTER(sz)),
             "cuKernelGetParamInfo": (vp, sz, ctypes.POINTER(sz), ctypes.POINTER(sz)),
             "cuPointerGetAttribute": (vp, ctypes.c_int, ctypes.c_uint64),
@@ -208,6 +215,57 @@ def classify(addr: int) -> Optional[Tuple[int, int]]:
     return (base.value, base.value + size.value)
 
 
+class _Copy3D(ctypes.Structure):
+    # CUDA_MEMCPY3D of the driver API (cuda.h), field for field
+    _fields_ = [("srcXInBytes", ctypes.c_size_t), ("srcY", ctypes.c_size_t), ("srcZ", ctypes.c_size_t),
+                ("srcLOD", ctypes.c_size_t), ("srcMemoryType", ctypes.c_int), ("srcHost", ctypes.c_void_p),
+                ("srcDevice", ctypes.c_uint64), ("srcArray", ctypes.c_void_p), ("reserved0", ctypes.c_void_p),
+                ("srcPitch", ctypes.c_size_t), ("srcHeight", ctypes.c_size_t),
+                ("dstXInBytes", ctypes.c_size_t), ("dstY", ctypes.c_size_t), ("dstZ", ctypes.c_size_t),
+                ("dstLOD", ctypes.c_size_t), ("dstMemoryType", ctypes.c_int), ("dstHost", ctypes.c_void_p),
+                ("dstDevice", ctypes.c_uint64), ("dstArray", ctypes.c_void_p), ("reserved1", ctypes.c_void_p),
+                ("dstPitch", ctypes.c_size_t), ("dstHeight", ctypes.c_size_t),
+                ("WidthInBytes", ctypes.c_size_t), ("Height", ctypes.c_size_t), ("Depth", ctypes.c_size_t)]
+
+
+_MT_HOST, _MT_DEVICE, _MT_UNIFIED = 1, 2, 4
+
+
+def copy_accesses(node: int) -> Optional[List[Tuple[int, int, bool]]]:
+    """The (start, end, write) ranges of a plain copy node: its source bytes read, its destination
+    bytes written (HOST_RANGE written when the destination is host memory, HOST_RANGE read when the
+    source is). None (a barrier) for any other node, a copy with an array, a pitch, a 2D or 3D
+    extent or an offset, or one whose ends the driver cannot place."""
+    if node_type(node) != _MEMCPY_NODE:
+        return None
+    p = _Copy3D()
+    if _lib().cuGraphMemcpyNodeGetParams(ctypes.c_void_p(node), ctypes.byref(p)) != 0:
+        return None
+    n = p.WidthInBytes
+    if n == 0 or p.Height > 1 or p.Depth > 1 or p.srcArray or p.dstArray \
+            or p.srcXInBytes or p.srcY or p.srcZ or p.dstXInBytes or p.dstY or p.dstZ:
+        return None
+    out: List[Tuple[int, int, bool]] = []
+    for kind, host, dev, write in ((p.srcMemoryType, p.srcHost, p.srcDevice, False),
+                                   (p.dstMemoryType, p.dstHost, p.dstDevice, True)):
+        addr = host if kind == _MT_HOST else dev if kind in (_MT_DEVICE, _MT_UNIFIED) else None
+        if not addr:
+            return None
+        # the driver's own word on where the address lives (classify reads an address it cannot
+        # range as host memory, which is the strict side for a kernel word but not for these exact
+        # byte ranges)
+        mt = ctypes.c_uint()
+        if _lib().cuPointerGetAttribute(ctypes.byref(mt), _ATTR_MEMTYPE, ctypes.c_uint64(addr)) != 0:
+            return None
+        if mt.value == _MEM_HOST:
+            out.append((HOST_RANGE[0], HOST_RANGE[1], write))
+        elif mt.value == _MEM_DEVICE and classify(addr) not in (None, HOST_RANGE):
+            out.append((addr, addr + n, write))
+        else:
+            return None
+    return out
+
+
 def edges(graph: int) -> Tuple[List[int], List[int]]:
     """Every edge of a CUDA graph.
 
@@ -328,6 +386,13 @@ class Recorder:
                 cur.outs.append(r)
                 shadow[s] = id(t)
         self.steps.append(cur)
+
+    def new_call(self) -> None:
+        """A new call of the step program starts (several steps recorded in one graph): its slots
+        hold new values, so the slot history is cleared. A tensor of the last call may have died and
+        its id been reused for this call's value in the same slot; that value would then not count as
+        produced by the step that wrote it, and a write would be read as a read."""
+        self._shadow.clear()
 
     def note_alloc(self, t) -> None:
         """Note a buffer allocated while the current step runs.
@@ -463,7 +528,7 @@ def plan_edges(graph: int, rec: Recorder) -> Dict[str, object]:
     j = 0
     while j < n:
         if owner[j] == -1:
-            units.append(([j], None))
+            units.append(([j], copy_accesses(nodes[j])))
             j += 1
             continue
         s = rec.steps[owner[j]]

@@ -1,10 +1,12 @@
 """The branch decision diagnosis of the end to end check is bounded by host memory.
 
-``CompiledProgram._branch_flips`` runs the float64 reference keeping every value (return_all). On the
-S1 GPT-124M training step that held more than the host had (127 GB on a 124 GB box, 2026-12-09) and
-the process was killed for memory instead of refusing. Now the run is skipped with a reason when its
-estimated size is over FLIPS_HOST_FRACTION of the available memory, and the first run's values are
-released before the replay. CPU only.
+``CompiledProgram._branch_flips`` runs the float64 reference to compare the decisions a compiled run
+took with float64's. It kept every value of the program (return_all): on the S1 GPT-124M training step
+that held about 160 GiB (127 GB on a 124 GB box, 2026-12-09) and the process was killed for memory.
+Now the run keeps only each decision and its two operands and frees the rest after their last reader
+(the plain run's peak plus those); the run is still skipped with a reason when that estimate is over
+FLIPS_HOST_FRACTION of the available memory, and the first run's values are released before the
+replay. CPU only.
 """
 import types
 
@@ -55,9 +57,9 @@ def test_over_budget_reason_names_the_sizes(monkeypatch):
     assert runtime._flips_over_budget(prog, ins) is None
 
 
-def test_branch_flips_skips_the_keep_all_run_over_budget(monkeypatch):
+def test_branch_flips_skips_its_reference_run_over_budget(monkeypatch):
     prog, ins, outs, decisions = _case()
-    monkeypatch.setattr(tolerance, "_host_available", lambda: 100)        # 50 bytes of budget, 68 needed
+    monkeypatch.setattr(tolerance, "_host_available", lambda: 100)        # 50 bytes of budget, 76 needed (peak)
 
     def no_run(*a, **k):
         raise AssertionError("the reference ran although the diagnosis was over its budget")
@@ -76,14 +78,16 @@ def test_branch_flips_under_budget_diagnoses_as_before(monkeypatch):
     real = iref.run
 
     def spy(*a, **k):
-        calls.append(bool(k.get("return_all")))
+        calls.append(("keep" if k.get("keep") is not None else "plain", bool(k.get("return_all"))))
         return real(*a, **k)
 
     monkeypatch.setattr(iref, "run", spy)
     cp = _fake_compiled(prog)
     flips, replay = runtime.CompiledProgram._branch_flips(cp, ins, outs, 1e-6, decisions)
     assert cp._flips_skipped is None
-    assert calls == [True, False]                  # the keep all run, then the replay with this run's decisions
+    # the run keeping the decision and its operands (never every value), then the replay with this
+    # run's decisions
+    assert calls == [("keep", False), ("plain", False)]
     assert len(flips) == 1 and flips[0]["count"] == 1 and flips[0]["at"] == [0]
     assert replay == pytest.approx(0.0)            # the float64 reference taking the decision matches
 
@@ -109,7 +113,7 @@ def test_cut_accept_line_without_a_skip(caplog):
 
 
 def test_first_run_tensors_are_released_before_the_replay(monkeypatch):
-    """Every tensor the keep all run returned (outputs and named values, not the caller's inputs) is
+    """Every tensor the first (kept values) run returned (outputs and named values, not the caller's inputs) is
     gone when the replay starts: the replay does not run beside the first run's values."""
     import weakref
     prog, ins, outs, decisions = _case()
@@ -121,7 +125,7 @@ def test_first_run_tensors_are_released_before_the_replay(monkeypatch):
         alive = [r() for r in first if r() is not None]
         assert not alive, f"{len(alive)} tensor(s) of the first run still alive at the replay"
         res = real(*a, **k)
-        if k.get("return_all"):
+        if k.get("keep") is not None:
             given = [t for t in a[1:] if isinstance(t, torch.Tensor)]
             vals = list(res[0]) + list(res[1].values())
             first.extend(weakref.ref(t) for t in vals
@@ -162,7 +166,7 @@ def test_a_raising_size_estimate_is_named_and_the_diagnosis_runs(monkeypatch):
     def boom(*a, **k):
         raise RuntimeError("planted estimate fault")
 
-    monkeypatch.setattr(iref, "all_values_bytes", boom)
+    monkeypatch.setattr(iref, "kept_peak_bytes", boom)
     with warnings.catch_warnings(record=True) as seen:
         warnings.simplefilter("always")
         assert runtime._flips_over_budget(prog, ins) is None
@@ -196,3 +200,79 @@ def test_mixed_near_tie_accept_becomes_a_refusal_when_the_diagnosis_is_skipped(m
     [b] = [d for d in cp.mixed_bounds if d]
     assert cp.verified and b.get("near_tie") and not b.get("cut") and b["error"] > 100 * b["bar"]
     assert cp._flips_skipped is None
+
+
+def _chain_case(n=1024, depth=48):
+    """A decision (gt of x and y) beside a long chain of products of x: every value of the program at
+    once is about depth times one vector, the freed run about three, the decision is taken the other
+    way at element 0."""
+    b = Builder("flips_chain")
+    x = b.input("x", torch.float32, ("N",))
+    y = b.input("y", torch.float32, ("N",))
+    gt = b.op("gt", x, y)
+    h = x
+    for _ in range(depth):
+        h = b.op("mul", h, x)
+    prog = b.build([gt, h])
+    g = torch.Generator().manual_seed(0)
+    xs = 0.5 + 0.5 * torch.rand(n, generator=g)            # products stay in range
+    ys = xs.clone()
+    ys[1:] += 0.25
+    ys[0] -= 0.25                                          # float64 says x > y at element 0
+    (ref_gt, ref_h) = iref.run(prog, xs, ys)
+    taken = ref_gt.clone()
+    taken[0] = ~taken[0]                                   # the compiled run decided it the other way
+    return prog, [xs, ys], [taken, ref_h.to(torch.float32)], {id(prog.nodes[0].outputs[0]): taken}
+
+
+def test_run_keep_returns_the_kept_values_equal_to_return_all():
+    prog, ins, _, _ = _chain_case(n=64, depth=6)
+    names = [n.outputs[0].name for n in prog.nodes]
+    keep = {names[0], names[3]}
+    outs, kept = iref.run(prog, *ins, keep=keep)
+    all_outs, every = iref.run(prog, *ins, return_all=True)
+    assert set(kept) == keep
+    for k in keep:
+        assert torch.equal(kept[k], every[k])
+    assert all(torch.equal(a, b) for a, b in zip(outs, all_outs))
+    assert all(torch.equal(a, b) for a, b in zip(outs, iref.run(prog, *ins)))   # the plain run's outputs
+
+
+def test_kept_peak_bytes_is_the_freed_peak_plus_the_kept_values():
+    prog, ins, _, _ = _chain_case(n=1024, depth=48)
+    names = [n.outputs[0].name for n in prog.nodes]
+    plain = iref.device_peak_bytes(prog, ins)
+    assert iref.kept_peak_bytes(prog, ins, ()) == plain
+    # the gt result (1024 bytes) is an output, never freed anyway; keeping three chain values adds them
+    assert iref.kept_peak_bytes(prog, ins, {names[0]}) == plain
+    assert iref.kept_peak_bytes(prog, ins, set(names[1:4])) == plain + 3 * 1024 * 8
+    # inputs are not node results: naming one keeps nothing more
+    assert iref.kept_peak_bytes(prog, ins, {"x", "y"}) == plain
+    assert iref.all_values_bytes(prog, ins) > 8 * plain
+
+
+def test_branch_flips_runs_where_keeping_every_value_would_not_fit(monkeypatch):
+    """The diagnosis now fits a host on which keeping every value did not: before, the size checked
+    was every value of the program (about 51 vectors here) and the diagnosis was skipped; now it is
+    the freed run plus the decision, so it runs, finds the flip and the replay matches."""
+    prog, ins, outs, decisions = _chain_case(n=1024, depth=48)
+    every = iref.all_values_bytes(prog, ins)
+    kept = iref.kept_peak_bytes(prog, ins, {prog.nodes[0].outputs[0].name})
+    assert kept * 4 < every
+    monkeypatch.setattr(tolerance, "_host_available", lambda: every)     # budget every / 2: kept fits
+    calls = []
+    real = iref.run
+
+    def spy(*a, **k):
+        assert not k.get("return_all"), "the diagnosis kept every value of the program"
+        calls.append(sorted(k["keep"]) if k.get("keep") is not None else None)
+        return real(*a, **k)
+
+    monkeypatch.setattr(iref, "run", spy)
+    cp = _fake_compiled(prog)
+    flips, replay = runtime.CompiledProgram._branch_flips(cp, ins, outs, 1e-6, decisions)
+    assert cp._flips_skipped is None
+    assert calls == [sorted({prog.nodes[0].outputs[0].name, "x", "y"}), None]
+    assert len(flips) == 1 and flips[0]["count"] == 1 and flips[0]["at"] == [0]
+    assert flips[0]["lhs_value"] > flips[0]["rhs_value"]
+    assert replay is not None and replay < 1e-6          # float32 chain output against float64

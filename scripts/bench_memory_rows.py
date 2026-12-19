@@ -107,7 +107,8 @@ def one(a):
 
 def _child(a, row, tool, src, cap=0.0):
     d = tempfile.mkdtemp(prefix="tsmem_")
-    env = dict(os.environ, TRUESTAR_CACHE_DIR=d, TORCHINDUCTOR_CACHE_DIR=os.path.join(d, "inductor"))
+    env = dict(os.environ, TRUESTAR_CACHE_DIR=d, TORCHINDUCTOR_CACHE_DIR=os.path.join(d, "inductor"),
+               TRUESTAR_IMAGES="0")   # the plan path, as tests/test_memory_rows.py measures it
     if src:
         env["PYTHONPATH"] = os.pathsep.join([os.path.abspath(src), HERE])
     out = os.path.join(d, "_mem.json")

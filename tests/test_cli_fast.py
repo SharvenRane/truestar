@@ -59,7 +59,7 @@ def test_top_level_help_is_short_grouped_and_torch_free():
     assert out.startswith("usage: truestar [-h] [-V] COMMAND")
     assert "compiler and runtime" in out.splitlines()[2]  # leads with the destination, not checking
     assert "start here:" in out and "truestar check model.py" in out
-    assert "check" in out and "export" in out and "--format agent" in out
+    assert "check" in out and "export" in out and "--format text|json" in out
     assert len(out) < 6000
 
 

@@ -1,10 +1,10 @@
 """`truestar rlpair --rollout` and `--score`: the sampler on one device, the trainer on another, KL exactly 0.
 
 The CPU tests run both sides on the CPU's policy invariant programs (separate runs through the file)
-and check the refusals and the tamper cases. same_bits mode does not yet support RoPE decoders (the
-built in policy is one): it is refused up front with TS1092 on the CPU and on the GPU; a model without
-RoPE runs in same_bits on the GPU. The cross vendor pair (NVIDIA and AMD) moved to 0.5 row 05-27
-(docs/RL_PAIR.md, "Two machines").
+and check the refusals and the tamper cases. same_bits mode compiles the built in RoPE decoder since
+round once cos and sin exist (ROADMAP 05-27a): no op of its programs lacks a round once form; it runs on
+the GPU (rollout and score in two processes, KL exactly 0) and is refused on the CPU with TS1330. The
+cross vendor pair (NVIDIA and AMD) waits on the Radeon 780M (ROADMAP 04-30, docs/RL_PAIR.md).
 """
 
 import io
@@ -148,47 +148,57 @@ def _side(*args):
     return r.returncode, r.stdout, r.stderr
 
 
-def _assert_rope_refusal(msg):
-    assert "cos" in msg and "sin" in msg and "RoPE" in msg and "--mode policy" in msg, msg
+def test_same_bits_compiles_the_rope_decoder_and_refuses_the_cpu(policy_file, tmp_path, monkeypatch):
+    """Round once cos and sin (05-27a): the built in RoPE decoder's train and step programs have no op
+    without a round once form, so same_bits no longer refuses it with TS1092. same_bits runs through
+    Triton on GPUs, so the CPU refuses it with TS1330 on both sides, before any kernel is compiled and
+    before the rollout file is written. (Before 05-27a: TS1092 naming cos and sin.)"""
+    model, _ = XV.build_policy(XV.Setup(**SMALL))
+    assert XV.same_bits_blockers(model) == {}
+    XV.refuse_same_bits(model)               # no longer raises
 
-
-def test_same_bits_refuses_a_rope_decoder_up_front(policy_file, tmp_path, monkeypatch):
-    """same_bits mode does not yet support RoPE decoders (round once cos and sin are planned for 0.5):
-    both sides refuse with TS1092 naming the ops and pointing to --mode policy, before any kernel is
-    compiled and before the rollout file is written."""
     def no_compile(*a, **k):
         raise AssertionError("same_bits reached the compiler")
-    monkeypatch.setattr(XV, "_executor", no_compile)
-    model, _ = XV.build_policy(XV.Setup(**SMALL))
-    found = XV.same_bits_blockers(model)
-    assert set(found) == {"train", "step"}
-    assert all({b["op"] for b in bl} == {"cos", "sin"} for bl in found.values())
+    import truestar.compiler as C
+    monkeypatch.setattr(C, "CompiledExecutor", no_compile)
     path = tmp_path / "sb.npz"
     with pytest.raises(XV.RolloutFileError) as ei:
         XV.rollout(XV.Setup(mode="same_bits", **SMALL), "cpu", str(path))
-    assert ei.value.code == "TS1092" and not path.exists()
-    _assert_rope_refusal(str(ei.value))
+    assert ei.value.code == "TS1330" and not path.exists()
+    assert "--mode policy" in str(ei.value)
     meta = json.loads(str(np.load(policy_file, allow_pickle=False)["meta"]))
     meta["setup"]["mode"] = "same_bits"
     sb = _rewrite(policy_file, str(tmp_path / "sb_score.npz"), meta=lambda _: np.array(json.dumps(meta)))
     with pytest.raises(XV.RolloutFileError) as ei:
         XV.score(sb, "cpu")
-    assert ei.value.code == "TS1092"
+    assert ei.value.code == "TS1330"
     assert XV.Setup().mode == "policy"
+
+
+def test_same_bits_still_refuses_an_op_without_a_round_once_form(monkeypatch):
+    """The TS1092 refusal stays for any op round once math does not cover (here: a blocker list
+    patched in), naming the op and pointing to --mode policy."""
+    monkeypatch.setattr(XV, "same_bits_blockers",
+                        lambda model: {"step": [{"op": "atan", "value": "v7", "source": ""}]})
+    with pytest.raises(XV.RolloutFileError) as ei:
+        XV.refuse_same_bits(None)
+    assert ei.value.code == "TS1092" and "atan" in str(ei.value) and "--mode policy" in str(ei.value)
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a GPU")
 @pytest.mark.parametrize("dtype", ["float32", "bfloat16"])
-def test_gpu_same_bits_refuses_the_rope_decoder_up_front(tmp_path, dtype):
-    """On the GPU the CLI refuses same_bits for the built in RoPE decoder with TS1092 (exit 2) and
-    writes no file; it used to fail deep in the step program's compile (DONE_GPUFINAL04.md)."""
+def test_gpu_same_bits_rope_decoder_rollout_scores_bitwise_in_two_processes(tmp_path, dtype):
+    """same_bits on the GPU: the RoPE decoder (round once cos and sin) samples in one process and is
+    scored in another with every logit and logprob bitwise equal, KL exactly 0 (exit 0)."""
     path = tmp_path / f"roll_{dtype}.npz"
     code, out, err = _side("--rollout", str(path), "--device", "cuda", "--mode", "same_bits", "--dtype", dtype,
                            "--rows", "4", "--steps", "12", "--format", "agent")
+    assert code == 0 and path.exists(), (out[-2000:], err[-3000:])
+    code, out, err = _side("--score", str(path), "--device", "cuda", "--format", "agent")
     doc = json.loads(out)
-    print(f"ROW xvendor rlpair same_bits {dtype}: refused {doc['codes']}")
-    assert code == 2 and doc["codes"] == ["TS1092"] and not path.exists(), err[-3000:]
-    _assert_rope_refusal(out)
+    print(f"ROW xvendor rlpair same_bits RoPE {dtype} {doc['trainer'].get('gpu')}: "
+          f"{doc['logits_bitwise_equal']}/{doc['tokens']} kl_max {doc['kl_max']}")
+    assert code == 0 and doc["kl_max"] == 0.0 and doc["logits_bitwise_equal"] == doc["tokens"], err[-3000:]
 
 
 _NOROPE = r"""

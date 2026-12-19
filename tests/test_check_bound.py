@@ -9,6 +9,12 @@ low precision Linear against float64 on the same rounded inputs.
 """
 
 import pytest
+import platform as _platform
+
+# torch's own CPU kernels on arm64 (torch 2.15 on a Graviton3, 0.6 J4, local_agents/DONE_06_L9.md):
+# strict, so a torch that fixes them fails here and the mark is removed
+_TORCH_ARM64 = pytest.mark.xfail(_platform.machine().lower() in ("arm64", "aarch64"), strict=True,
+                                 reason="torch on arm64: " + "float32 tanh up to 1324 ulp off (0.56 on x86_64)")
 import torch
 import torch.nn.functional as F
 from torch import nn
@@ -158,6 +164,7 @@ def _clean(backend, monkeypatch):
             assert worst < 0.6, (name, dk, worst)
 
 
+@_TORCH_ARM64
 def test_clean_models_stay_clean_with_margin_on_the_cpu(monkeypatch):
     _clean("cpu", monkeypatch)
 

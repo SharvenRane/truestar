@@ -238,6 +238,9 @@ class _KernelExport:
             elif e.op in K.ROUND_OPS:
                 fmt = K.ROUND_OPS[e.op]
                 d.update(holds=F64, grid=fmt, rounds=[F32, fmt], math="ieee")
+            elif e.op in K.EXACT_ROUND_OPS:
+                raise BoundsError("TS2143", f"kernel {self.k.name}: a cast to float8 ({e.op}) has no rounding "
+                                            "model yet")
             elif e.op == "sqrt":
                 d.update(holds=F64, grid=xf, rounds=[xf], math="ieee")
             elif e.op == "rsqrt":

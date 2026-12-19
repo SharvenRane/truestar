@@ -5,9 +5,11 @@ the TRUESTAR_BENCH_ names of the benchmark harness, in scripts/).
     PYTHONPATH=src python scripts/gen_switches.py --check   # exit 1 when the doc or the table is stale
 
 --check fails when a TRUESTAR_ name appears in src/truestar without an entry in the table, when an
-entry is no longer in the source, or when docs/SWITCHES.md differs from what this script writes. The
-same holds for the TRUESTAR_BENCH_ names under scripts/, whose rows are of kind bench.
-tests/test_switches.py runs the same checks.
+entry is no longer in the source, or when docs/SWITCHES.md differs from what this script writes.
+Under scripts/: a TRUESTAR_BENCH_ name (the harness's bookkeeping, not a switch) needs a line in
+BENCH_NOTES, and any other TRUESTAR_ name a script reads must be a row of the table or one of
+SCRIPT_ONLY, so a script that still sets a removed switch is caught. tests/test_switches.py runs the
+same checks.
 """
 
 import argparse
@@ -22,6 +24,32 @@ from truestar import switches as sw  # noqa: E402
 SRC = os.path.join(ROOT, "src", "truestar")
 DOC = os.path.join(ROOT, "docs", "SWITCHES.md")
 SCRIPTS = os.path.join(ROOT, "scripts")
+
+# The benchmark harness's names (switches.BENCH_PREFIX): bookkeeping that scripts/ reads or sets, never
+# the package. Listed in their own section of docs/SWITCHES.md, not counted as switches.
+BENCH_NOTES = {
+    "TRUESTAR_BENCH_ADAPTIVE": "1 (default): a bench row stops when its verdict is decisive; 0 runs the fixed "
+                               "max_rounds with the same bookkeeping.",
+    "TRUESTAR_BENCH_CLOCK_LOCK_MHZ": "The SM clock lock the operator declares (it cannot be read back on Windows); a "
+                                     "row is quotable only with a declared lock its sampled clocks hold.",
+    "TRUESTAR_BENCH_END_SETTLE_S": "Seconds the end of run check waits for the bench's own load to drain (10).",
+    "TRUESTAR_BENCH_GATE": "Set to 1 by scripts/bench_run.py --result and by every gated row for itself and its "
+                           "children: a row refuses a busy or shared GPU before its first sample.",
+    "TRUESTAR_BENCH_GATE_PIDS": "Set by the bench gate: the bench's own processes, left out when the gate looks for "
+                                "other processes on the GPU.",
+    "TRUESTAR_BENCH_PINNED_PID": "Set by scripts/bench_run.py: the process the harness pinned TF32 off in.",
+    "TRUESTAR_BENCH_PYTHON": "The Python the torch side of a fair bench runs under (--python wins).",
+    "TRUESTAR_BENCH_REL_PRECISION": "A relative half width a bench row's ratio also needs before it stops.",
+    "TRUESTAR_BENCH_RUN_NONCE": "Set by scripts/bench_run.py: one value per harness run, recorded in every "
+                                "environment of the run.",
+    "TRUESTAR_BENCH_SCRIPT": "Set by scripts/bench_run.py: the bench script's name, recorded with every row.",
+    "TRUESTAR_BENCH_SETTLE_S": "Seconds a gated row waits for the GPU to go idle before it refuses (20).",
+}
+
+# TRUESTAR_ names outside the prefix that one script reads for itself (a path, a folder, its own
+# arguments); the package never reads them. Any other name a script reads must be a row of the table.
+SCRIPT_ONLY = frozenset({"TRUESTAR_FAIR_BENCH", "TRUESTAR_GPULOCK_PY", "TRUESTAR_LOWBIT_DIR", "TRUESTAR_PUBLISH_DENY",
+                         "TRUESTAR_PYDEPS", "TRUESTAR_SRC", "TRUESTAR_VELO_BENCH_ARGS"})
 
 HEAD = """# Environment switches
 
@@ -75,10 +103,11 @@ TS021 and changes nothing.
 Kinds: **user** is a setting you may need; **measure** is a hook to time or bisect one part against
 the old path, and may be removed; **temporary** is a vendor path kept only as a baseline;
 **internal** is set by Truestar for its own worker processes; **file** is a file name Truestar looks
-for, not an environment variable; **bench** is read or set by the benchmark harness under `scripts/`,
-never by the package, and is listed so that a process inside a bench run has no unknown name in the
-gate. Owner is the module that reads it and decides what it means (for a bench row, a path from the
-repository root).
+for, not an environment variable. Owner is the module that reads it and decides what it means.
+
+Names that start with `TRUESTAR_BENCH_` are not switches: the benchmark harness under `scripts/`
+reads or sets them as its own bookkeeping, never the package. They are never `unknown`, never in
+the gate, and are listed at the end of this page, outside the count.
 """
 
 
@@ -96,26 +125,18 @@ def _cell(text):
     return text.replace("|", "\\|")
 
 
+def _scripts(scripts):
+    """(mentioned, read) for every TRUESTAR_ name under ``scripts`` but this file, sites as ``scripts/<path>:<line>``."""
+    return tuple({n: [f"scripts/{x}" for x in v] for n, v in d.items()} for d in sw.scan(scripts, skip=("gen_switches.py",)))
+
+
 def _bench(scripts):
-    """(mentioned, read) for the TRUESTAR_BENCH_ names under ``scripts``, sites as ``scripts/<path>:<line>``."""
-    out = []
-    for d in sw.scan(scripts, skip=()):
-        out.append({n: [f"scripts/{x}" for x in v] for n, v in d.items() if n.startswith(sw.BENCH_PREFIX)})
-    return out[0], out[1]
-
-
-def _names(src, scripts):
-    mentioned, read = sw.scan(src)
-    bm, br = _bench(scripts)
-    for n, v in bm.items():
-        mentioned[n] = mentioned.get(n, []) + v
-    for n, v in br.items():
-        read[n] = read.get(n, []) + v
-    return mentioned, read
+    """The TRUESTAR_BENCH_ names under ``scripts``, each with its sites."""
+    return {n: v for n, v in _scripts(scripts)[0].items() if sw.harness(n)}
 
 
 def render(src=SRC, scripts=SCRIPTS):
-    mentioned, read = _names(src, scripts)
+    mentioned, read = sw.scan(src)
     counts = {}
     for s in sw.SWITCHES.values():
         counts.setdefault(s.bits, 0)
@@ -138,16 +159,36 @@ def render(src=SRC, scripts=SCRIPTS):
             out.append(f"| `{n}` | {_cell(s.default)} | {_cell(s.values)} | {s.bits} | {s.kind} | "
                        f"`{s.owner}` | {_cell(s.effect)} | {_sites(n, read, mentioned)} |")
         out.append("")
+    bench = _bench(scripts)
+    out.append("## Benchmark harness names\n")
+    out.append(f"Not switches and not counted above: `{sw.BENCH_PREFIX}` names that the harness under `scripts/` reads "
+               "or sets as its own bookkeeping (it changes no computation). The package never reads them; "
+               "`truestar switches` and the kernel set gate pass them over.\n")
+    out.append("| name | what it is | read in |")
+    out.append("|---|---|---|")
+    for n in sorted(bench):
+        out.append(f"| `{n}` | {_cell(BENCH_NOTES.get(n, ''))} | {_sites(n, {}, bench)} |")
+    out.append("")
     return "\n".join(out).rstrip() + "\n"
 
 
 def problems(src=SRC, doc=DOC, scripts=SCRIPTS):
     """Every way the table, the source and the doc disagree, as messages (empty when they agree)."""
-    mentioned, _ = _names(src, scripts)
-    root = os.path.dirname(os.path.abspath(scripts))
+    mentioned, _ = sw.scan(src)
+    s_mentioned, s_read = _scripts(scripts)
     bad = []
     for n in sorted(set(mentioned) - set(sw.SWITCHES)):
         bad.append(f"{n} is in the source ({', '.join(mentioned[n][:3])}) but not in truestar/switches.py")
+    for n in sorted(n for n in s_mentioned if sw.harness(n) and n not in BENCH_NOTES):
+        bad.append(f"{n} is in the source ({', '.join(s_mentioned[n][:3])}) but has no line in "
+                   f"scripts/gen_switches.py BENCH_NOTES")
+    for n in sorted(set(BENCH_NOTES) - set(s_mentioned)):
+        bad.append(f"{n} is in BENCH_NOTES but no script names it any more: remove its line")
+    for n in sorted(n for n in s_read if not sw.harness(n) and n not in sw.SWITCHES and n not in SCRIPT_ONLY):
+        bad.append(f"{n} is read in scripts ({', '.join(s_read[n][:3])}) but is not a switch of "
+                   f"truestar/switches.py (a removed or misspelled switch does nothing there)")
+    for n in sorted(SCRIPT_ONLY - set(s_read)):
+        bad.append(f"{n} is in SCRIPT_ONLY but no script reads it any more: remove it")
     for n in sorted(set(sw.SWITCHES) - set(mentioned)):
         bad.append(f"{n} is in truestar/switches.py but no longer in the source: remove its entry")
     for n, s in sorted(sw.SWITCHES.items()):
@@ -155,15 +196,9 @@ def problems(src=SRC, doc=DOC, scripts=SCRIPTS):
             bad.append(f"{n}: bits {s.bits!r} is not one of {sw.BITS}")
         if s.kind not in sw.KINDS:
             bad.append(f"{n}: kind {s.kind!r} is not one of {sw.KINDS}")
-        if (s.kind == "bench") != n.startswith(sw.BENCH_PREFIX):
-            bad.append(f"{n}: kind bench is for the {sw.BENCH_PREFIX} names of the harness, and only them")
-        if s.kind == "bench":
-            owner = os.path.join(root, s.owner)
-            if not s.owner.startswith("scripts/") or not os.path.isfile(owner):
-                bad.append(f"{n}: owner {s.owner} is not a file under scripts")
-            elif n not in open(owner, encoding="utf-8").read():
-                bad.append(f"{n}: owner {s.owner} does not name it")
-        elif not os.path.isfile(os.path.join(src, s.owner)):
+        if sw.harness(n):
+            bad.append(f"{n}: a {sw.BENCH_PREFIX} name is the harness's bookkeeping, never a row")
+        if not os.path.isfile(os.path.join(src, s.owner)):
             bad.append(f"{n}: owner {s.owner} is not a file under src/truestar")
         elif n not in open(os.path.join(src, s.owner), encoding="utf-8").read():
             bad.append(f"{n}: owner {s.owner} does not name it")

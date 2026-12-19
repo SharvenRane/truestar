@@ -121,7 +121,7 @@ def _runner(model, x0: torch.Tensor, engine: str, device: str, dtype: str) -> Tu
 
 
 def evaluate(harness_path: str, device: str = "cuda", batch_sizes: Sequence[int] = (32,),
-             engine: str = "truestar", float64: bool = True) -> Dict[str, Any]:
+             engine: str = "truestar", float64: bool = True, runs: int = 1) -> Dict[str, Any]:
     """Run the harness at each batch size and build the certificate document.
 
     Args:
@@ -130,6 +130,8 @@ def evaluate(harness_path: str, device: str = "cuda", batch_sizes: Sequence[int]
         batch_sizes: batch sizes to run; all must give the same bits for `invariant` to be true.
         engine: "truestar" (compiled, same_bits on a GPU) or "eager" (plain PyTorch, for contrast).
         float64: also compare with a float64 CPU run (error and argmax decisions).
+        runs: above 1, also run the eval that many times at every batch size (zero spread mode, seed
+            0 before every pass) and record ``evidence.spread``; `invariant` then also needs spread 0.
 
     Returns:
         The certificate document (a dict; `write` saves it).
@@ -167,6 +169,11 @@ def evaluate(harness_path: str, device: str = "cuda", batch_sizes: Sequence[int]
                      "invariant": len(set(hashes.values())) == 1},
         "environment": _environment(device),
     }
+    if runs > 1:
+        sp = _passes(run, x, batch_sizes, runs, 0, score, y)
+        doc["evidence"]["spread"] = {k: sp[k] for k in ("runs", "seed", "spread_zero", "first_moved",
+                                                        "metric_spread", "code")}
+        doc["evidence"]["invariant"] = doc["evidence"]["invariant"] and sp["spread_zero"]
     from . import __version__
 
     doc["identity"]["truestar_version"] = __version__
@@ -210,9 +217,100 @@ def certificate_id(doc: Dict[str, Any]) -> str:
     Returns:
         A hex digest; `check` compares it with the stored certificate_id.
     """
-    return hashlib.sha256(json.dumps(
-        [doc["identity"], doc["result"]["outputs_sha256"], doc["result"]["metrics"]],
-        sort_keys=True).encode()).hexdigest()
+    body = [doc["identity"], doc["result"]["outputs_sha256"], doc["result"]["metrics"]]
+    if "replay" in doc:     # an attached agent log digest (attach_agent_log) is part of the identity
+        body.append(doc["replay"])
+    return hashlib.sha256(json.dumps(body, sort_keys=True).encode()).hexdigest()
+
+
+def attach_agent_log(doc: Dict[str, Any], log_path: str) -> Dict[str, Any]:
+    """Carry an agent log's digest in a certificate (the run whose score it certifies), and renew its id.
+
+    Args:
+        doc: a certificate document.
+        log_path: an agent log (truestar.agentlog); its integrity is checked first (TS2743).
+
+    Returns:
+        ``doc`` with ``replay`` = {"agent_log_sha256", "head", "steps"} and a new ``certificate_id``.
+    """
+    from . import agentlog
+
+    doc["replay"] = agentlog.digest(log_path)
+    doc["certificate_id"] = certificate_id(doc)
+    return doc
+
+
+def _passes(run: Callable, x: torch.Tensor, batch_sizes: Sequence[int], runs: int, seed: int,
+            score: Callable, y: torch.Tensor) -> Dict[str, Any]:
+    """Every (run, batch size) pass of the eval, compared with the first: spread 0 or the first sample
+    that moved."""
+    base_hashes: Optional[List[str]] = None
+    base_metrics: Dict[str, float] = {}
+    lo: Dict[str, float] = {}
+    hi: Dict[str, float] = {}
+    moved: List[Dict[str, Any]] = []
+    passes = []
+    for r in range(runs):
+        for bs in batch_sizes:
+            torch.manual_seed(seed)
+            out = torch.cat([run(x[i:i + bs]).detach().cpu() for i in range(0, x.shape[0], bs)], 0)
+            hashes = [hashlib.sha256(_sha_bytes(out[i])).hexdigest()[:16] for i in range(out.shape[0])]
+            metrics = {k: float(v) for k, v in score(out.double(), y).items()}
+            passes.append({"run": r, "batch_size": bs, "outputs_sha256": _sha(out)})
+            for k, v in metrics.items():
+                lo[k], hi[k] = min(lo.get(k, v), v), max(hi.get(k, v), v)
+            if base_hashes is None:
+                base_hashes, base_metrics = hashes, metrics
+                continue
+            diff = [i for i, (p, q) in enumerate(zip(base_hashes, hashes)) if p != q]
+            if diff:
+                moved.append({"run": r, "batch_size": bs, "first_sample": diff[0], "samples_moved": len(diff)})
+    first = min(moved, key=lambda m: (m["first_sample"], m["run"])) if moved else None
+    return {"runs": runs, "batch_sizes": list(batch_sizes), "seed": seed, "passes": passes,
+            "spread_zero": not moved, "first_moved": first, "moved": moved,
+            "metrics": base_metrics, "metric_spread": {k: hi[k] - lo[k] for k in lo},
+            "code": "TS2750" if not moved else "TS2751"}
+
+
+def spread(harness_path: str, device: str = "cpu", runs: int = 3, batch_sizes: Sequence[int] = (1, 7),
+           engine: str = "truestar", seed: int = 0) -> Dict[str, Any]:
+    """Zero spread eval mode: run the eval ``runs`` times at every batch size and state the spread.
+
+    Every pass reseeds torch with ``seed`` and runs the examples in their fixed order; each pass's
+    per example output hashes are compared with the first pass's. The spread is exactly 0 when every
+    output bit of every pass agrees, else the first sample that moved is named with its run and batch
+    size (TS2751), and the metric spread is the largest minus the smallest value of each metric.
+
+    Args:
+        harness_path: eval.py (get_model, get_dataset, optional score).
+        device: cpu or cuda.
+        runs: passes per batch size (at least 2).
+        batch_sizes: batch sizes, each run at every pass.
+        engine: "truestar" (compiled, as evalcert run) or "eager" (plain PyTorch, for contrast).
+        seed: the torch seed set before every pass (recorded).
+
+    Returns:
+        {"format", "identity", "spread_zero", "first_moved", "moved", "metrics", "metric_spread",
+        "passes", "runs", "batch_sizes", "seed", "code"}.
+    """
+    if runs < 2 or not batch_sizes:
+        raise ValueError(f"[TS021] spread needs at least 2 runs and one batch size, got runs={runs}, "
+                         f"batch sizes {list(batch_sizes)}")
+    mod = load_harness(harness_path)
+    torch.manual_seed(seed)
+    model = mod.get_model().eval()
+    x, y = mod.get_dataset()
+    from .check import _model_dtype
+
+    dtype = str(_model_dtype(model)).replace("torch.", "")
+    run, mode = _runner(model, x, engine, device, dtype)
+    rep = _passes(run, x, batch_sizes, runs, seed, getattr(mod, "score", default_score), y)
+    rep["format"] = "truestar-eval-spread"
+    rep["identity"] = {"harness_sha256": hashlib.sha256(open(harness_path, "rb").read()).hexdigest(),
+                       "data_sha256": _sha(x, y), "engine": engine, "mode": mode, "dtype": dtype,
+                       "examples": int(x.shape[0])}
+    rep["environment"] = _environment(device)
+    return rep
 
 
 def check(cert: Dict[str, Any], harness_path: str, device: str = "cuda",
@@ -271,8 +369,13 @@ def run(a) -> int:
     quiet = contextlib.redirect_stdout(sys.stderr) if agent else contextlib.nullcontext()
     try:
         with quiet:
-            if a.cert_cmd == "run":
-                doc = evaluate(a.harness, dev, _sizes(a.batch_sizes), a.engine)
+            if a.cert_cmd == "spread":
+                res = spread(a.harness, dev, a.runs, _sizes(a.batch_sizes), a.engine, a.seed)
+                code = 0 if res["spread_zero"] else 1
+            elif a.cert_cmd == "run":
+                doc = evaluate(a.harness, dev, _sizes(a.batch_sizes), a.engine, runs=a.runs)
+                if a.agent_log:
+                    attach_agent_log(doc, a.agent_log)
                 ok = doc["evidence"]["invariant"] or a.allow_variant
                 if ok:
                     with open(a.output, "w", encoding="utf-8") as f:
@@ -299,14 +402,32 @@ def run(a) -> int:
     env.update(res)
     if agent:
         print(dumps(env))
+    elif a.cert_cmd == "spread":
+        npass = len(res["passes"])
+        if res["spread_zero"]:
+            print(f"truestar evalcert spread: ZERO SPREAD ({res['code']}): {npass} passes ({res['runs']} runs x "
+                  f"batch sizes {res['batch_sizes']}), every output bit equal, seed {res['seed']}")
+        else:
+            m = res["first_moved"]
+            print(f"truestar evalcert spread: NONZERO SPREAD ({res['code']}): sample {m['first_sample']} moved "
+                  f"first (run {m['run']}, batch size {m['batch_size']}); {len(res['moved'])} of "
+                  f"{npass - 1} passes differ from the first")
+        print(f"  metrics {res['metrics']}, spread {res['metric_spread']}")
     elif a.cert_cmd == "run":
         d = res["certificate"]
         ev = d["evidence"]
         print(f"truestar evalcert: {'WRITTEN ' + a.output if res['written'] else 'NOT WRITTEN'}: "
               f"{d['identity']['examples']} examples, mode {d['identity']['mode']}, metrics "
               f"{d['result']['metrics']}")
-        print(f"  batch sizes {ev['batch_sizes']}: " + ("same bits" if ev["invariant"] else
+        same = len(set(ev["batch_hashes"].values())) == 1
+        print(f"  batch sizes {ev['batch_sizes']}: " + ("same bits" if same else
                                                        "DIFFERENT bits " + str(ev["batch_hashes"])))
+        if "spread" in ev:
+            s = ev["spread"]
+            print(f"  {s['runs']} runs: " + ("spread 0" if s["spread_zero"] else
+                                            f"NONZERO spread, sample {s['first_moved']['first_sample']} moved first"))
+        if "replay" in d:
+            print(f"  agent log {d['replay']['agent_log_sha256'][:16]}..., {d['replay']['steps']} steps")
         if "float64" in ev:
             f = ev["float64"]
             print(f"  vs float64: max abs error {f['max_abs_error']:.3g}, argmax equal "

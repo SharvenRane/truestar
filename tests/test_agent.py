@@ -8,6 +8,12 @@ import textwrap
 import threading
 
 import pytest
+import platform as _platform
+
+# torch's own CPU kernels on arm64 (torch 2.15 on a Graviton3, 0.6 J4, local_agents/DONE_06_L9.md):
+# strict, so a torch that fixes them fails here and the mark is removed
+_TORCH_ARM64 = pytest.mark.xfail(_platform.machine().lower() in ("arm64", "aarch64"), strict=True,
+                                 reason="torch on arm64: " + "float32 tanh up to 1324 ulp off (0.56 on x86_64), so the forward check of backward_model.py is SUSPECT")
 import torch
 
 import truestar
@@ -351,7 +357,8 @@ def test_mcp_lists_every_tool(client):
                                           "record", "diff", "export_model", "verify_kernel",
                                           "verify_foreign_kernel", "first_divergence",
                                           "bits_check", "migrate_check", "evalcert_check",
-                                          "explain_code"]
+                                          "explain_code", "environment", "compile_native",
+                                          "run_artifact", "certify", "bisect"]
     for t in tools:
         assert t["inputSchema"]["type"] == "object" and t["description"]
         assert set(t["inputSchema"].get("required", [])) <= set(t["inputSchema"]["properties"])
@@ -449,7 +456,8 @@ def _fake_mcp(monkeypatch, server_cls):
 def test_mcp_sdk_api_detection(monkeypatch, capsys):
     """The sdk transport serves both official SDK shapes: 1.x registers handlers with the
     list_tools()/call_tool() decorators, 2.x takes them as on_list_tools=/on_call_tool= constructor
-    arguments. A Server with neither falls back to builtin under auto, and --impl sdk names the cause."""
+    arguments. auto is the builtin server (it speaks MCP 2026-07-28); --impl sdk takes either SDK shape,
+    and with neither it exits 2 naming the cause."""
     from truestar import mcp_server
 
     class ServerOther:  # neither shape
@@ -481,7 +489,7 @@ def test_mcp_sdk_api_detection(monkeypatch, capsys):
         _fake_mcp(monkeypatch, cls)
         assert mcp_server._sdk_api(cls) == api
         assert mcp_server.sdk_available() and mcp_server.sdk_problem() is None
-        assert mcp_server.serve("auto") == "sdk"
+        assert mcp_server.serve("sdk") == "sdk" and mcp_server.serve("auto") == "builtin"
 
 
 def test_tool_schemas_match_handlers():
@@ -563,6 +571,7 @@ def _envelope_ok(doc, command):
     json.dumps(doc, allow_nan=False)
 
 
+@_TORCH_ARM64
 def test_mcp_grad_check_blames_backward_only_bug(client, tmp_path):
     model = _example(tmp_path, "backward_model.py")
     res = client.call("grad_check", {"model_path": model, "backends": ["cpu"]})

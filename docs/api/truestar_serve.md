@@ -13,6 +13,7 @@ chunked prefill (docs/SERVE.md).
 * serve/buckets.py: opt in fixed size decode buckets (declared step row counts, pad rows kept apart).
 * serve/check.py: the guarantee, checked bit for bit, and the float64 check.
 * serve/http.py: the OpenAI compatible HTTP subset (/v1/completions, /v1/chat/completions, /v1/models).
+* serve/receipt.py: a receipt per request, its conditions and their scope from docs/BITS_SCOPE.md.
 ```
 
 11 public names, 11 with a docstring.
@@ -299,6 +300,41 @@ Args:
 
 Returns:
     The decoded text of ``seq.out`` as a str.
+```
+
+### Engine.receipt
+
+method: `receipt(self, seq)`
+
+```text
+The serve receipt of a finished request: the conditions it was served under (batch rows, decode
+bucket, table width, prefix cache, chunked prefill, TP size, executor, GPU model, vendor, dtype,
+deterministic mode, kernel set) and, for each, whether the output bits are kept when it changes, as
+docs/BITS_SCOPE.md says with the test or result file it cites (serve/receipt.py, docs/SERVE.md).
+
+The receipt reads the output already produced; the tokens and logprobs are the same with or
+without it. Compare two with ``truestar.serve.receipt.diff`` or ``truestar serve --receipt-diff``.
+
+Args:
+    seq: a finished Seq returned by ``generate`` or ``submit``.
+
+Returns:
+    The receipt dict: ``schema``, ``digest`` (sha256 of conditions, identity and output),
+    ``conditions``, ``identity``, ``output``, ``scope`` and ``timing`` (the last two outside the digest).
+
+Raises:
+    TS2766: the request has not finished, or failed.
+
+Example:
+    from truestar.serve import Engine, StepRunner, TinyLM, config
+
+    model = TinyLM(config("tiny"))
+    engine = Engine(model, runner=StepRunner(model, "reference"))
+    r = engine.receipt(engine.generate("Hi", max_tokens=2))
+    assert r["schema"] == "truestar.serve_receipt/1" and len(r["digest"]) == 64
+    # the float64 reference is not a compiled program: no scope column, nothing claimed
+    assert r["scope"]["column"] is None
+    assert r["scope"]["conditions"]["prefix_cache"]["verdict"] == "NOT_MEASURED"
 ```
 
 ### Engine.start

@@ -153,6 +153,13 @@ the int32 and int64 results compared equal in every row):
 The first four rows time the primitive: Truestar has no CPU W8A8 inference path that used int64.
 No GPU number was measured.
 
+The same script on the L40S bench host's CPU (AWS g6e.2xlarge, 8 torch threads, GPU hidden, torch
+2.15.0+cu132, 2026-12-16, dev record, [data/owed07/accwidth_l40shost.json](data/owed07/accwidth_l40shost.json)):
+int32 under the contract against int64, results equal in every row: 64 x 1024 x 1024 4.76 against
+95.88 ms (20.1x); 64 x 1024 x 2816 11.05 against 263.34 ms (23.8x); 64 x 2816 x 1024 11.71 against
+263.52 ms (22.5x); 512 x 1024 x 2816 86.3 against 2103.0 ms (24.4x); tcexact digits 44.5 against
+470.65 ms (10.6x); CRT residue GEMMs 23.13 against 527.87 ms (22.8x).
+
 ## Not done
 
 * The device side sticky flag: no GPU kernel relies on a declared bound narrower than its dtype.

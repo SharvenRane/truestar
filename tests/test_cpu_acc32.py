@@ -53,7 +53,7 @@ def _bmm_kernel():
 
 
 def _compile(k, monkeypatch, tile="1", acc=None):
-    monkeypatch.setenv("TRUESTAR_CPU_TILE", tile)
+    monkeypatch.setattr("truestar.kernel.cpu_backend.TILE", tile != "0")
     monkeypatch.setenv("TRUESTAR_VERIFY", "off")     # special values: the bits are the check here
     if acc is None:
         monkeypatch.delenv("TRUESTAR_CPU_ACC", raising=False)
@@ -236,7 +236,7 @@ def test_compiled_convs_groups_and_one_by_one(monkeypatch, tile):
     contract's bits; the first call check passes."""
     from truestar import ir
     from truestar.compiler import compile_program
-    monkeypatch.setenv("TRUESTAR_CPU_TILE", tile)
+    monkeypatch.setattr("truestar.kernel.cpu_backend.TILE", tile != "0")
     monkeypatch.delenv("TRUESTAR_CPU_ACC", raising=False)
     torch.manual_seed(3)
     m = _ConvNet().eval()

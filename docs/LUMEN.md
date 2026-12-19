@@ -16,7 +16,7 @@ emits computes exactly what was declared. This document covers stages **E0** (th
 | stage | content | state |
 |---|---|---|
 | E0 | types with exact decoders, reduction trees as values, typed MMA semantics and the per arch honors table, the tile IR with explicit rounding points, the CPU spec emulator, the float64 reference | done |
-| E1 tile | kernel IR tile kernels (pointwise, single pass rows, looped rows) to PTX, driver JIT, per compile translation validator | done, gate results in section 7 |
+| E1 tile | kernel IR tile kernels (pointwise, single pass rows, looped rows) to PTX, pinned ptxas (driver JIT only without one), per compile translation validator, fused multiply add audit | done, gate results in section 7 |
 | E2 contraction | `lumen.matmul`: float16 / bfloat16 GEMM, float32 accumulation, mma.sync + ldmatrix + cp.async multistage, declared order, per compile validator, pinned ptxas | done (opt in by explicit call), section 10 |
 | E2 float32 contraction | `lumen.matmul` on float32: strict IEEE SGEMM as a declared FMA chain, TF32 GEMM (mma.sync m16n8k8, only when named), fused bias / residual / relu / GELU epilogue, fixed chunk split for an A stored [K, M], per compile validator | done; the contraction library slot by default since Lumen's float32 GEMM became the default (replaced cuBLAS), section 11 |
 | E3 decode attention | `lumen.decode`: grouped query decode (at most 16 query rows per KV head) on mma.sync, cp.async staging, split KV with an ordered combine in the same launch, per compile validator | done, opt in (`TRUESTAR_LUMEN_DECODE=1`), section 12; Triton stays the default (final measurement: Triton entrant 8 rows, Lumen 5, 7 ties) |
@@ -29,7 +29,7 @@ default backend.
 
 | module | what |
 |---|---|
-| `errors.py` | TS1600 to TS1611 (section 8) |
+| `errors.py` | TS1600 to TS1613 (section 8) |
 | `types.py` | scalar types as full encodings: f64, f32, f16, bf16, tf32 (operand rounding), OCP e4m3 / e5m2 and AMD e4m3fnuz / e5m2fnuz as distinct types, e2m3, e3m2, e2m1, integers; exact decoders; casts take an explicit rounding (rne, rz, rd, ru, satfinite); a narrowing cast or an OCP / FNUZ crossing without one is TS1608 |
 | `trees.py` | reduction trees (section 3) |
 | `mma.py` | MMA accumulation semantics (section 4) |
@@ -154,6 +154,50 @@ where leaves and results live; the validator rebuilds the tree from the instruct
 chain's NEUTRAL) and compares fingerprints with the declared tree, over a full block and two
 blocks for a looped row. It also rejects any float add, sub or mul without a rounding modifier.
 
+**Assembler** (since 0.7, roadmap 05-35): an E1 kernel is assembled by the pinned ptxas like the
+E2 and E3 kernels (`gemm.assemble`: `-O3 --fmad=false`, spill check, disk cache), so the machine
+code no longer depends on the driver version's JIT; the driver JIT runs only when no ptxas is found
+(`backend.stats["driver_jit"]` counts it). A kernel the assembler step refuses stays on Triton
+(TS1600 through the routing hook). The test suite runs with `CUDA_DISABLE_PTX_JIT=1`
+(tests/conftest.py), so a path that hands PTX text to the driver fails there instead of passing.
+
+**Fused multiply add audit** (`fuseaudit.py`, in every fresh assemble): the cubin is disassembled
+(nvdisasm or cuobjdump, Triton ships both next to its ptxas) and its fused multiply adds are held
+to the ones the PTX spells, per kind (float32 lanes FFMA/FFMA2, half precision HFMA2, float64 DFMA;
+constant writes through two zero registers are not counted). A kind the PTX never fuses must have
+none; a straight line kernel may have at most the spelled count; a looping kernel that spells float32
+or float64 fmas is judged through its split copy (every `fma.rn` written as `mul.rn` plus `add.rn`
+and assembled with the same flags), which must have none. Kinds with an op ptxas expands into fma
+sequences (IEEE division, square root, reciprocal, transcendentals without `.approx.ftz`) are
+reported uncounted, never passed as counted. An unexplained fused op fails the compile (TS1605) and
+its kind is named. The compile record carries the verdict (`fma_audit`).
+
+Measured on an Intel Xeon Platinum 8488C machine with no GPU (Triton 3.9.0's ptxas 12.9.86, nvdisasm 13.1, 2026-12-16;
+`scripts/lumen_fma_audit.py`): the 109 kernels of the generator corpus (half precision GEMM
+configs, strict and TF32 float32 GEMM, GEMV, decode attention, tap conv) for sm_86, sm_89 and
+sm_120: 0 unexplained; float32 counted in 105, uncounted in the 4 decode kernels (division and
+exponential sequences). The same ptxas, on a packed `mul.rn.f32x2` feeding an `add.rn.f32x2` for
+sm_120 under `--fmad=false`, emits two FFMA (the fault fpstrict.py works around for Triton); the
+audit refuses it (tests/test_fuseaudit.py).
+
+**Same bits certificate** (`sametree.py`, roadmap 04-15): whether another schedule of a tile
+program gives the default schedule's bits on every input, read from the PTX of both. Each PTX is
+run symbolically for one block and the tree of every reduction is rebuilt for every row of the
+block (all rows must agree); the two schedules are certified when every reduction's fingerprint
+is equal over the same leaf slots. Different slot counts are never certified (padding adds the
+neutral element, and -0.0 + 0.0 is +0.0). The element wise part is the same generator over the
+same program nodes with `.rn` ops, and the fused multiply add audit holds the assembler to it, so
+the order is the only thing a schedule can move. A certified schedule may be timed against the
+default without a golden change; an uncertified one changes bits and is a named variant with its
+own golden (SEMANTICS.md, "The corpus"), never admitted by a looser comparison (decision D7).
+Census on an Intel Xeon Platinum 8488C machine, no GPU (2026-12-16, `scripts/lumen_same_tree.py`): stats, layer norm, rms norm
+and softmax over six shapes, other block row counts and warp counts of the default: 132 of 392
+candidate schedules certified (512 x 128: 21 of 28; 64 x 1024: 3 of 19; looped rows: 0 of 4).
+Every certificate agrees with the declared tree model (`TileSchedule.tree`), and a reordered
+shuffle in the candidate's PTX is refused (tests/test_sametree.py). Owed: the GPU run of
+`test_the_certified_schedules_give_the_default_bits_on_a_gpu`, timing the certified schedules, and
+wiring the fastest one into the launch.
+
 **Routing** (`TRUESTAR_LUMEN=1`): `kernel.compile` returns a `lumen.Routed` kernel when Lumen
 covers the kernel (tile shape, no compiled in checks, default math, no order free sums or
 portable tensor cores). Per call signature the first launch runs both backends: Triton's launch
@@ -224,6 +268,8 @@ Triton stays the default backend: the brief's gate covers the tile families only
 | TS1609 | invalid reduction tree |
 | TS1610 | Lumen requested but the kernel (or one call signature) runs on Triton |
 | TS1611 | device bits differ from the spec emulator (reserved for the runtime spec check) |
+| TS1612 | AMD ISA sieve: a Kiln code object holds an instruction or a mode the program did not ask for (section 13) |
+| TS1613 | the pinned ROCm LLVM for Kiln is missing, a different version, or a compile step failed (section 13) |
 
 ## 9. Not covered yet
 
@@ -384,6 +430,39 @@ counter, and every C[i, j] must be stored once as the declared epilogue of ((W0 
 W[S - 1], each partial read from its own slab (seeded miscompiles it rejects: the other add
 order, slab 0 twice, a slab skipped, a dropped bias add, no bounds branch, a float op outside the
 whitelist, an undeclared relu or GELU).
+
+**The same split order for small M, off by default** (`TRUESTAR_LUMEN_SPLIT_SMALL_M=on`,
+`split_count`): a product of 9 to 128 rows (`SPLIT_SMALL_MIN`, `SPLIT_SMALL_MAX`) and at most 131072
+outputs (`SPLIT_SMALL_OUT`, M x N) with A stored [M, K] and K > 256 takes the split order above,
+chunks of 256 and the left to right combine, with the same chunk kernel, combine kernel, validators
+and CPU spec. Whether a product splits, and into how many chunks (ceil(K / 256)), depends on M, N,
+K, the layout of A and the switch only: never on the schedule, the device, its SM count, the
+occupancy or the launch mode (eager or graphed), so its bits are the same run to run and at every
+launch config. The output bound keeps a product that already fills the GPU with blocks (the decode
+product 16 x 11008 x 4096) on the plain chain. It is not batch invariant across the bounds: a row of
+a 64 row product and the same row inside a 4096 row product take different orders, so their bits
+differ (within the range a row has the same bits whatever the other rows). Why: with one chain over
+all of K such a product holds about 920 outputs per SM on the L40S, so either 4 warps per SM (one
+per scheduler, bound by the latency of the shared loads) or more warps with fewer outputs each
+(bound by shared memory); the chunks give it ceil(K / 256) times the blocks. Off, nothing changes.
+On, these products take other bits than the plain chain (each chunk sum is rounded, then the sums
+are added), so a row's bits then depend on the batch size; the default stays off so every
+product stays batch invariant (measurements in the 0.6 lane notes, M13).
+
+**The split order at every M, off by default** (`TRUESTAR_LUMEN_SPLIT_ALL_M=on`, option B): every
+strict product with K > 256, whatever M or N, takes the split order above, so a row's bits do not
+depend on the batch. Two kernels compute it with the same bits. The register chunk kernel
+(`generate(..., rchunk=256)`, strict bodies v1 and v2) keeps a second set of accumulators: after
+every 256 k the chain in the accumulators, started at +0.0, is moved (the first chunk) or added
+(`add.rn.f32`, every later chunk) into the second set and the accumulators restart at +0.0; after
+the loop a last chunk shorter than 256 is added the same way, then the epilogue. Its validator
+(`check32(..., rchunk=256)`, at K below one chunk, at one chunk, and at two chunks plus a ragged
+third) requires every stored value to be ((p0 + p1) + ...) + p[S - 1] under the declared epilogue,
+each p[c] the strict chain over its k from +0.0. The parallel form is the chunk kernel and the
+combine kernel above. `split_parallel` picks the form: a small product (9 to 128 rows, at most
+131072 outputs) captured in a CUDA graph runs in parallel (more blocks, and the graph removes the
+second launch's cost), every other launch in registers. Since both forms give the same bits, the
+choice may follow the launch without changing a result.
 
 **Routing.** By default (since Lumen's float32 GEMM became the default, no switch) `library.run` computes a library form on
 the Lumen kernel when the operands fit: strict unless PyTorch's float32 matmul precision is TF32
@@ -549,3 +628,56 @@ alone cannot serve both between 3072 and 4096 keys.
 No split route by context length: it would help one size and hurt another, and any route must
 depend on N only. Revisit after the call path floor is fixed. Not built: TMA staging (the copies
 are cp.async), a PDL edge to the next kernel.
+
+## 13. AMD P0: Kiln and Sieve (CPU only, nothing runs on an AMD GPU yet)
+
+`truestar.lumen.amd` is opt in; no NVIDIA or CPU path imports it.
+
+| module | what |
+|---|---|
+| `amd/kiln.py` | tile program (pointwise, single pass and looped row reductions) to AMDGPU LLVM IR text, for gfx942, gfx950, gfx1100, gfx1103, gfx1200, gfx1201 |
+| `amd/sieve.py` | the checks: IR rules, ISA rules per target family, kernel descriptor mode bits (TS1612) |
+| `amd/toolchain.py` | the pinned ROCm LLVM (ROCm 10.2.0, `amdrocm-llvm10.2` 10.2.0-2, AMD LLVM 24.0.0git bdc35841c97f) and one build (TS1613) |
+| `amd/elfread.py` | ELF64 reader: symbols and the 64 byte kernel descriptors |
+| `amd/irsim.py` | lockstep CPU interpreter of the emitted IR, used by the tests |
+| `amd/corpus.py` | the case set (22 programs, with the layer norm family), the launch record, the device rule spec, the corpus build, the rebuild compare and the device check |
+| `amd/hip.py` | ctypes loader: `hipModuleLoadData` of a raw code object, `hipModuleLaunchKernel` with a kernel parameter array (TS1613 on a missing runtime or a failed call) |
+
+Kiln keeps the PTX generator's schedule, thread map and reduction tree (`TileSchedule.tree()`), so
+one program declares one order on both vendors. Groups of 32 work items stand for warps whatever the
+wave size, and lane moves are integer `ds_bpermute` calls inside an aligned group of 32, so wave32 and
+wave64 compute the same tree. The text carries no fast math flag, no `!fpmath`, no `llvm.fmuladd`:
+an fma node is an explicit `llvm.fma.f32`, division is `fdiv`, square root is `llvm.sqrt.f32`. Every
+kernel pins `denormal_fpenv(ieee|ieee, float: ieee|ieee)` and, on GFX9 to GFX11, `"amdgpu-ieee"="true"`.
+Native approximations (ex2, rsqrt, sqrt and division approximations) are refused with TS1601. max and
+min follow the PTX max.NaN / min.NaN rule in compares and selects. Float16 and bfloat16 loads widen
+and stores round to nearest even in integer arithmetic, so no `fpext` or `fptrunc` exists for the
+backend to fold into a mixed source fma (it does fold both: `v_fma_mix_f32`, `v_fma_mixlo_f16`).
+
+The ISA sieve denies approximations, unfused and legacy multiply adds, mixed precision fma, dot
+products, matrix cores, atomics, mode register writes and narrowing conversions; permits fma forms,
+the division expansion, `v_rcp_f32`, `v_sqrt_f32` and `v_rsq_f32` only beside the IR operation whose
+correctly rounded expansion uses them (an fma form with only a division asked needs `v_div_fixup_f32`
+in the same code object); and fails closed on any float mnemonic no rule lists. Scalar ALU float forms
+of GFX12 take the vector rules.
+
+### 13.1 The corpus and the device check (06-05 bring up)
+
+`scripts/amd_corpus_build.py` (a Linux box with the pin) writes one folder: per case the input bit
+patterns, the expected output bits (the spec emulator with the two device rules: PTX max.NaN and
+min.NaN order signed zeros, a narrowed zero keeps its sign), the launch record (arguments in parameter
+order, grid, work group size) and one code object per target (gfx1103, gfx942, gfx950, gfx1100), each
+passed by every sieve layer and each target's IR interpreted by irsim in its wave size with the
+expected bits. `manifest.json` holds every file's SHA256, the toolchain hashes and the commit.
+
+`scripts/amd_corpus_check.py --corpus <dir>` runs on the AMD machine: it reads the processor from the
+runtime, loads each case's code object through `hip.py`, launches it once and compares the device bits
+with the stored ones (exit 0 only when every case is bitwise equal). With `--rebuild-with <bin>` it
+needs no GPU: it rebuilds every stored IR text with another copy of the pinned LLVM and requires byte
+identical code objects. The Windows tarball of the same release (`therock-dist-windows-gfx110X-all-10.2.0`,
+`lib\llvm\bin\clang.exe`) carries the pinned commit bdc35841c97f, so this is the check that the pinned
+toolchain runs on the Windows 780M box. Nothing in this section has run on an AMD GPU yet.
+
+The layer norm family in the case set: layer norm (float32, bfloat16 out, float16 in and out, no affine,
+looped rows of 777 and of 4100 elements, the length that is not a multiple of 16), and root mean square
+norm (single, looped float16, bfloat16 out), all with the declared division and square root.

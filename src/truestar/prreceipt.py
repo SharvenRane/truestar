@@ -44,6 +44,7 @@ import time
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 from .codes import CodedError
+from .outflags import add_json_out as _add_json_out
 
 FORMAT = "truestar.pr-receipt"
 VERSION = 1
@@ -52,14 +53,38 @@ COMMANDS = ("check", "certify", "bits record", "bits check", "export")
 
 # The output flags of each command: (dest, option strings, default written when the flag is absent).
 _OUTPUTS: Dict[str, Tuple[Tuple[str, Tuple[str, ...], Optional[str]], ...]] = {
-    "check": (("json_path", ("--json",), None),),
+    "check": (("json_path", ("--json", "--json-out"), None),),
     "certify": (("output", ("-o", "--output"), None),),
     "bits record": (("output", ("-o", "--output"), "BITS.json"),),
-    "bits check": (("json_path", ("--json",), None),),
-    "export": (("output", ("-o", "--output"), None), ("json_path", ("--json",), None)),
+    "bits check": (("json_path", ("--json", "--json-out"), None),),
+    "export": (("output", ("-o", "--output"), None), ("json_path", ("--json", "--json-out"), None)),
 }
 
 _SINK: List[Dict[str, Any]] = []
+
+# Keys outside a receipt's sha256: its own hash, and ``timing``, the wall clock key of agent JSON
+# (truestar.agent.add_timing), which differs from run to run while the evidence stays the same. A receipt
+# never stores timing (the same command writes the same bytes); a document that carries it still hashes
+# as if it did not.
+UNHASHED = ("sha256", "timing")
+
+
+def receipt_hash(doc: Dict[str, Any]) -> str:
+    """The sha256 a receipt carries: over every key but the UNHASHED ones (its own hash and the timing).
+
+    Args:
+        doc: the receipt (with or without its sha256 and timing).
+
+    Returns:
+        64 hex digits.
+
+    Example:
+        from truestar.prreceipt import receipt_hash
+
+        doc = {"format": "truestar.pr-receipt", "verdict": {"status": "ok"}}
+        assert receipt_hash({**doc, "timing": {"elapsed_s": 1.0}}) == receipt_hash({**doc, "timing": {"elapsed_s": 9.0}})
+    """
+    return _sha(canonical({k: v for k, v in doc.items() if k not in UNHASHED}))
 
 
 class ReceiptError(CodedError, ValueError):
@@ -322,7 +347,7 @@ def capture(a, argv: Sequence[str], run: Callable[[], int], root: Optional[str] 
            "verdict": {"status": "ok" if code == 0 else ("finding" if code == 1 else "error"), "exit_code": code},
            "result": result, "result_sha256": _sha(canonical(result)),
            "environment": environment(_device(a, name) or (result or {}).get("device"))}
-    doc["sha256"] = _sha(canonical(doc))
+    doc["sha256"] = receipt_hash(doc)  # no wall clock field: the same command gives the same bytes
     os.makedirs(os.path.dirname(rpath) or ".", exist_ok=True)
     with open(rpath, "w", encoding="utf-8", newline="\n") as f:
         f.write(json.dumps(doc, sort_keys=True, indent=1, ensure_ascii=True, allow_nan=False) + "\n")
@@ -358,8 +383,7 @@ def load(path: str) -> Dict[str, Any]:
     if doc.get("version") != VERSION or doc.get("command") not in COMMANDS:
         raise ReceiptError(CODE_UNREADABLE, f"{path}: receipt version {doc.get('version')!r} or command "
                                             f"{doc.get('command')!r} is not one this Truestar reads")
-    body = {k: v for k, v in doc.items() if k != "sha256"}
-    if doc.get("sha256") != _sha(canonical(body)):
+    if doc.get("sha256") != receipt_hash(doc):
         raise ReceiptError(CODE_EDITED, f"{path}: its sha256 is not the hash of its content (the file was edited)")
     if doc.get("result_sha256") != _sha(canonical(doc.get("result"))):
         raise ReceiptError(CODE_EDITED, f"{path}: its result_sha256 is not the hash of its result")
@@ -597,7 +621,7 @@ def add_parser(sub) -> None:
     v.add_argument("--root", default=None, help="the folder the command runs in (default: the one "
                                                 "the receipt records)")
     v.add_argument("--timeout", type=float, default=3600.0, help="seconds the rerun may take (default 3600)")
-    v.add_argument("--json", dest="json_path", help="also write the agent JSON here")
+    _add_json_out(v, help="also write the agent JSON here")
     v.add_argument("--format", choices=("text", "agent"), default="text",
                    help="text: a report for people; agent: one JSON document on stdout (docs/AGENT_INTERFACE.md)")
     r = s2.add_parser("render", help="the receipt as Markdown for a pull request")

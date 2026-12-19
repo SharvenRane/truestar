@@ -117,7 +117,7 @@ class _Memory:
 
 def _torch(a: np.ndarray) -> torch.Tensor:
     import warnings
-    with warnings.catch_warnings():     # a read only memory map view: nothing writes it
+    with warnings.catch_warnings():     # torch warns on views of arrays it does not own (private maps)
         warnings.simplefilter("ignore", UserWarning)
         return torch.from_numpy(a)
 
@@ -613,7 +613,12 @@ def cli(a) -> int:
             doc = {"format": a.fmt, "source": a.path, "out": None, "family": lm.info.family, "dtype": lm.model.dtype,
                    "tensors": lm.info.tensors, "dequantized": lm.info.imported.get("dequantized", 0),
                    "findings": lm.info.findings()}
-    except (ModelLoadError, CodedError) as e:
+    except Exception as e:
+        # CodedError is a mixin, not an exception class: naming it in the except tuple raised
+        # TypeError for every refused import, a traceback instead of the TS code (found by the
+        # 0.6 doc shell checks, docs/IMPORT.md)
+        if not isinstance(e, (ModelLoadError, CodedError)):
+            raise
         code = getattr(e, "code", None) or "TS2340"
         if a.format == "agent":
             print(json.dumps({"ok": False, "code": code, "message": str(e)}, indent=2))

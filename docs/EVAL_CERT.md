@@ -66,3 +66,7 @@ every run, so accuracy agrees here; the difference shows in the continuous metri
 To hand a certificate to someone who checks signatures and not Truestar, sign it:
 `truestar attest wrap cert.json --key signer --artifact eval.py` writes `cert.dsse.json`, an in-toto
 statement whose subjects are the certificate and the harness by sha256 ([ATTEST.md](ATTEST.md)).
+
+To state that repeated runs give spread exactly 0, or to name the first sample that moves, use
+`evalcert spread` or `evalcert run --runs N`; `--agent-log` puts an agent log digest in the
+certificate ([REPLAY.md](REPLAY.md)).

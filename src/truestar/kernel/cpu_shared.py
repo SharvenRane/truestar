@@ -43,6 +43,35 @@ from numba.np.ufunc.parallel import _iget_num_threads
 from .cpu_bits import f32bits as _f32bits, f64bits as _f64bits
 from .cpu_wide import fma32 as _fma32, wide as _wide
 
+
+def narrow_registers() -> bool:
+    """Whether the code numba emits has 512 bytes of vector registers rather than 2 KiB: x86 without
+    AVX-512 (16 registers of 32 bytes: AVX2, as the AMD EPYC 7R13 of the S7 bench host) and arm64
+    (32 of 16 bytes). The wide float32 tiles keep up to 24 accumulators of 16 float32 (cpu_mm32's MR
+    rows by two panels, MV_ROWS rows by four; the conv tiles' 8 pixels by 2 blocks): 24 of the 32
+    zmm registers of AVX-512, but 48 ymm registers on AVX2, which LLVM spills to the stack and
+    reloads on every step of the sum. Read from numba's own target features (NUMBA_CPU_NAME /
+    NUMBA_CPU_FEATURES included), so it matches the code it compiles. TRUESTAR_MM32_NARROW=1 or 0
+    forces it (tests compare both forms on one machine)."""
+    import os
+    import platform
+    v = os.environ.get("TRUESTAR_MM32_NARROW", "").strip()
+    if v in ("0", "1"):
+        return v == "1"
+    if platform.machine().lower() not in ("x86_64", "amd64", "x86", "i686"):
+        return True
+    try:
+        from numba.core.registry import cpu_target
+        feats = cpu_target.target_context.codegen()._tm_features.split(",")
+    except Exception:   # noqa: BLE001  (a numba without that attribute: the host's own features)
+        try:
+            import llvmlite.binding as _b
+            return not _b.get_host_cpu_features().get("avx512f", False)
+        except Exception:   # noqa: BLE001
+            return False
+    return "+avx512f" not in feats
+
+
 TILE_ROWS = 4
 TILE_COLS = 128
 UNROLL = 8
@@ -3778,6 +3807,17 @@ CONV32_TAPS = ((1, 1), (3, 3), (7, 7))      # kernel sizes with a conv_f32 entry
 CONV32_NQ = 2                               # weight blocks per tile
 CONV32_PIX = (8, 4)                         # pixels per tile: 8, or 4 for a conv of fewer than 8 pixels
 CONV32_PREFETCH = 4096                      # bytes ahead of each tap's weights the few pixel tiles prefetch
+# Narrow registers (narrow_registers: AVX2 x86, arm64): the 8 pixel by 2 block grid tile keeps 16
+# accumulators of 16 float32, 32 ymm registers on AVX2, so LLVM spilled them on every tap (resnet18's
+# 3 x 3 convs ran at about 30 GMAC/s on 2 cores of the EPYC 7R13). The narrow tiles keep one block
+# of 16 channels by 6 or 4 pixels: 12 or 8 ymm accumulators, the rest for the two weight halves and
+# the broadcast (7 pixels took 17 and spilled). They are conv_f32_w's tile (_conv32t_ir: one tap per
+# step, its window offset from a table): unrolled over the kernel taps as _conv32_ir is, LLVM kept
+# the broadcasts of taps sharing an address live across taps and spilled them. 6 or 4 columns of a
+# row, or 3 by 2 and 2 by 3 pixels; about 68 to 99 GMAC/s on those 2 cores. Each lane still takes its
+# own output's fused multiply adds in the contract's order: the same bits.
+CONV32_NARROW = narrow_registers()
+CONV32_NGRIDS = ((6, 1, False), (4, 1, False), (3, 2, True), (2, 3, True))   # (L, R, prefetch), narrow grid tiles
 
 
 def _fma32v_fn(builder, vt):
@@ -4026,7 +4066,7 @@ def _conv32t_ir(builder, args, P, NQ, grid, pf=False, direct=False):
 
 
 def _conv32_store(builder, fins, pt, P, NQ, direct):
-    """The end of a conv_f32 tile: the [P, 16 NQ] float32 results in pt, or (direct: (pc, sco), 8
+    """The end of a conv_f32 tile: the [P, 16 NQ] float32 results in pt, or (direct: (pc, sco), 4 to 8
     pixels of one row) when pc != 0 each block's 8 pixel vectors widened, transposed in registers
     and stored as one vector of 8 pixels per channel at pc + channel sco (_conv32_ir direct)."""
     i32 = _lir.IntType(32)
@@ -4042,7 +4082,7 @@ def _conv32_store(builder, fins, pt, P, NQ, direct):
     if direct is None:
         tstore()
         return
-    assert P == 8
+    assert 4 <= P <= 8
     pc, sco = direct
     fn = builder.function
     v8d = _lir.VectorType(_lir.DoubleType(), 8)
@@ -4056,10 +4096,21 @@ def _conv32_store(builder, fins, pt, P, NQ, direct):
         for h in range(2):
             sel = _lir.Constant(_lir.VectorType(i32, 8), [8 * h + k for k in range(8)])
             rows = [builder.fpext(builder.shuffle_vector(grid_v[(p, q)], grid_v[(p, q)], sel), v8d) for p in range(P)]
+            rows += [_lir.Constant(v8d, [0.0] * 8)] * (8 - P)   # a narrow tile of 6 or 4 pixels: lanes P to 7 unused
             cols = _transpose8(builder, rows)
             for m in range(8):
                 ad = builder.add(pc, builder.mul(c0(16 * q + 8 * h + m), sco))
-                builder.store(cols[m], builder.inttoptr(ad, v8d.as_pointer()), align=8)
+                if P == 8:
+                    builder.store(cols[m], builder.inttoptr(ad, v8d.as_pointer()), align=8)
+                else:   # fewer pixels: 4, then 2, then 1 values (lanes 0 to P - 1)
+                    s0 = 0
+                    for w in (4, 2, 1):
+                        if s0 + w > P:
+                            continue
+                        part = builder.shuffle_vector(cols[m], cols[m], _lir.Constant(_lir.VectorType(i32, w), list(range(s0, s0 + w))))
+                        vt = _lir.VectorType(_lir.DoubleType(), w)
+                        builder.store(part, builder.inttoptr(builder.add(ad, c0(8 * s0)), vt.as_pointer()), align=8)
+                        s0 += w
     builder.branch(end)
     builder.position_at_end(tblk)
     tstore()
@@ -4085,6 +4136,9 @@ def _conv32t_intrinsic(P, NQ, grid, pf, direct):
 for _l, _r, _pf in CONV32_GRIDS:
     for _s in (1, 2):
         globals()[f"_conv32t_g{_l}x{_r}s{_s}"] = _conv32t_intrinsic(_l * _r, CONV32_NQ, (_l, _r, 4 * _s), _pf, _r == 1)
+for _l, _r, _pf in CONV32_NGRIDS:     # the narrow tiles (CONV32_NARROW): one block of 16 channels
+    for _s in (1, 2):
+        globals()[f"_conv32t_n{_l}x{_r}s{_s}"] = _conv32t_intrinsic(_l * _r, 1, (_l, _r, 4 * _s), _pf, _r == 1)
 del _l, _r, _pf, _s
 
 
@@ -4242,7 +4296,27 @@ def _impl_conv_f32_{K}(x, wb, C, sh, sw, ph, pw, dh, dw, padval):
         # the grid tiles: L columns by R rows of output pixels per tile, the input copy (or the
         # input in place) spanning whole tiles, so a tile past the last row or column reads
         # allocated values it does not store
-        if OW >= 8:
+        nar = CONV32_NARROW and sc == NT * 4 * MB
+        if nar:
+            # one block of 16 channels per tile (CONV32_NGRIDS, _conv32t_ir: one tap per step of its
+            # loop, its window offset from a table)
+            NQ = 1
+            ng = nbk
+            # the shape with the fewest computed pixels (a tile past the output's edge computes its
+            # whole width), weighted by the time per computed pixel measured on the EPYC 7R13: 6 x 1
+            # 20, 4 x 1 21, 3 x 2 and 2 x 3 22 (the 1 x 1 rows store from registers)
+            L, R = 6, 1
+            cbest = (OW + 5) // 6 * 6 * OH * 20
+            cq = (OW + 2) // 3 * 3 * ((OH + 1) // 2 * 2) * 22
+            if cq < cbest:
+                L, R, cbest = 3, 2, cq
+            cq = (OW + 1) // 2 * 2 * ((OH + 2) // 3 * 3) * 22
+            if cq < cbest:
+                L, R, cbest = 2, 3, cq
+            cq = (OW + 3) // 4 * 4 * OH * 21
+            if cq < cbest:
+                L, R, cbest = 4, 1, cq
+        elif OW >= 8:
             L, R = 8, 1
         elif OW >= 4:
             L, R = 4, 2
@@ -4272,6 +4346,14 @@ def _impl_conv_f32_{K}(x, wb, C, sh, sw, ph, pw, dh, dw, padval):
         pc0 = np.int64(C.ctypes.data)
         rs = ysh * gsh
         grb = gsh * dh
+        Rt = Ci * NT
+        offs = np.empty(Rt if nar else 1, np.int64)
+        if nar:
+            # the narrow tiles (_conv32t_ir): the window offset of each flattened tap t = (c KH + u) KW
+            # + v from the tile's window origin; its weights at t 64 bytes in the block
+            for t in range(Rt):
+                offs[t] = (t // NT) * gsc + ((t // KW) % KH) * grb + (t % KW) * 4
+        poffs = np.int64(offs.ctypes.data)
         for f in numba.prange(ng * nt):
             k = f % nt                   # pixels fastest: one thread's range reads the same weights
             g = f // nt
@@ -4288,7 +4370,32 @@ def _impl_conv_f32_{K}(x, wb, C, sh, sw, ph, pw, dh, dw, padval):
             o0 = b0 * MB
             no = min(MB * NQ, O - o0)
             full = False
-            if L == 8:
+            if nar:
+                if R == 1:
+                    # a full tile stores in C from registers (_conv32t_ir direct)
+                    full = tw * L + L <= OW and no == MB and C.strides[3] == 8
+                    pcd = pc0 + nn * C.strides[0] + o0 * C.strides[1] + th * C.strides[2] + tw * L * 8 if full else 0
+                    if L == 4:
+                        if ysw == 1:
+                            _conv32t_n4x1s1(Rt, xb, poffs, rs, pt, pwg, 0, 0, 0, 0, pcd, C.strides[1])
+                        else:
+                            _conv32t_n4x1s2(Rt, xb, poffs, rs, pt, pwg, 0, 0, 0, 0, pcd, C.strides[1])
+                    else:
+                        if ysw == 1:
+                            _conv32t_n6x1s1(Rt, xb, poffs, rs, pt, pwg, 0, 0, 0, 0, pcd, C.strides[1])
+                        else:
+                            _conv32t_n6x1s2(Rt, xb, poffs, rs, pt, pwg, 0, 0, 0, 0, pcd, C.strides[1])
+                elif L == 3:
+                    if ysw == 1:
+                        _conv32t_n3x2s1(Rt, xb, poffs, rs, pt, pwg, 0, 0, 0, 0)
+                    else:
+                        _conv32t_n3x2s2(Rt, xb, poffs, rs, pt, pwg, 0, 0, 0, 0)
+                else:
+                    if ysw == 1:
+                        _conv32t_n2x3s1(Rt, xb, poffs, rs, pt, pwg, 0, 0, 0, 0)
+                    else:
+                        _conv32t_n2x3s2(Rt, xb, poffs, rs, pt, pwg, 0, 0, 0, 0)
+            elif L == 8:
                 # a full tile stores in C from registers (_conv32_ir direct)
                 full = tw * L + L <= OW and no == MB * NQ and sbq != 0 and C.strides[3] == 8
                 pcd = pc0 + nn * C.strides[0] + o0 * C.strides[1] + th * C.strides[2] + tw * L * 8 if full else 0
@@ -4312,6 +4419,7 @@ def _impl_conv_f32_{K}(x, wb, C, sh, sw, ph, pw, dh, dw, padval):
                     for m in range(no):
                         for z in range(min(L, OW - tw * L)):
                             C[nn, o0 + m, oh, tw * L + z] = T[r * L + z, m]
+        _keep(offs)
         _keep(xg)
         _keep(x)
         _keep(wb)

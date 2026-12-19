@@ -462,8 +462,11 @@ for _c in list(g32.AUTO) + list(g32.AUTO_BIG) + _V2_EXTRA:
         F32_CANDIDATES["fma"].append(_c)
 
 
-def candidates32(kind, M):
-    """The float32 schedules lumen_tune32 times for a row with M rows."""
+def candidates32(kind, M, N=None, K=None):
+    """The float32 schedules lumen_tune32 times for a row with M rows (with N and K: under
+    TRUESTAR_LUMEN_SPLIT_ALL_M a split product's schedules in each form its autotune times)."""
+    if kind == "fma" and N is not None and K is not None and g32._all_m_split(M, N, K, "mk"):
+        return g32._timed_list(M, N, K, "mk")
     cands = [c for c in F32_CANDIDATES[kind] if c.BM <= max(16, 4 * M) or M >= 128]
     if kind == "fma" and M <= g32.SMALL_M:
         # what the product's autotune times for M <= SMALL_M (gemm_f32.autotune): the GEMV and the 8 row
@@ -473,10 +476,10 @@ def candidates32(kind, M):
     return cands
 
 
-def lumen_tune32(kind, run, out, M):
+def lumen_tune32(kind, run, out, M, N=None, K=None):
     """Fastest Lumen float32 schedule; every candidate must give the same bits (the declared
     order names none of them). run(cfg) launches into out."""
-    cands = candidates32(kind, M)
+    cands = candidates32(kind, M, N, K)
     best, bits, tried = None, None, []
     for cfg in cands:
         out.fill_(float("nan"))
@@ -534,7 +537,7 @@ def case32(kind, M, N, K, prec, bl, rounds, peak_tflops, peak_gbs, compile_mode=
         return torch.relu(torch.addmm(v, x, y)) if fused else torch.matmul(x, y)
 
     targs = (a, bkn, bias) if fused else (a, bkn)
-    cfg, tried, lbits = lumen_tune32(lk, lumen, outs["lumen"], M)
+    cfg, tried, lbits = lumen_tune32(lk, lumen, outs["lumen"], M, N, K)
     fns = {"cublas": lambda: torch_ref(*targs), "lumen": lambda: lumen(cfg), "triton": tri}
     crec = {}
     if compile_mode:

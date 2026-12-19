@@ -9,7 +9,7 @@ method that returns an integer `y` in the same range with the same residues retu
 Proved here (Lean core only): for pairwise coprime moduli, two integers with the same residues
 modulo every `m_i` differ by a multiple of `M = prod m_i` (`crt_dvd`); if both lie in a window of
 length below `M` (for example the symmetric range `2|x| < M`) they are equal (`crt_unique`).
-The existence half (that the usual reconstruction formula hits the residues) is not formalized.
+The existence half (Garner's digits hit the residues) is in `Garner.lean`.
 -/
 namespace Truestar.Crt
 

@@ -1,7 +1,7 @@
 """Layout chains over a stored result written as one strided view before lowering (2026-11-30,
 compiler/layout_chain.py). An encoder layer's MultiheadAttention merges B with the heads and splits
 them again for each of q, k and v: one torch copy each before, plain views after, with the same
-bits (TRUESTAR_LAYOUT_COMPOSE=0 keeps the chains as imported)."""
+bits (layout_chain.COMPOSE off keeps the chains as imported)."""
 
 import copy
 import os
@@ -178,7 +178,7 @@ def _tel():
 
 
 def _build(model, device, compose, monkeypatch):
-    monkeypatch.setenv("TRUESTAR_LAYOUT_COMPOSE", "1" if compose else "0")
+    monkeypatch.setattr("truestar.compiler.layout_chain.COMPOSE", "1" if compose else "0" != "0")
     prog = ir.import_module(copy.deepcopy(model), (torch.randn(2, 16, 64),),
                             dynamic_shapes=({0: Dim("B", max=64)},))
     st = T.build_train_step(prog, T.MSE(), T.AdamW(1e-3, weight_decay=0.01), params=model,
@@ -209,7 +209,7 @@ def _count_copies(cs, monkeypatch, run):
 
 @pytest.mark.parametrize("device", DEVICES)
 def test_encoder_layer_q_k_v_are_views_and_keep_the_bits(device, monkeypatch):
-    """Fails before: TRUESTAR_LAYOUT_COMPOSE is not read, so the q, k, v copies of the merge of B
+    """Fails before: layout_chain.COMPOSE is not read, so the q, k, v copies of the merge of B
     and the heads run either way. After: three copies fewer per step, fewer layout steps, and the
     same bits for every loss and carried tensor over 3 verified AdamW steps (float64 first call
     check on)."""

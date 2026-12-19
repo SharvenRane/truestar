@@ -61,6 +61,8 @@ from typing import Dict, Optional, Tuple
 
 import torch
 
+from .. import _binsink
+
 
 def _lumen_ovec() -> bool:
     """Whether the Lumen tap conv takes the staged 16 byte output stores (lumen.conv.OVEC, default True)."""
@@ -130,18 +132,15 @@ def _kind(dtype: torch.dtype, tf32: bool) -> str:
 # pair kernel keeps its store (no gain). The same elements are loaded and stored and every dot is the
 # same, so the bits are the same (tests/test_conv_bwd_native.py runs both ways; every layer of
 # scripts/bench_conv_bwd.py gave one digest per mode on 3.6 and 3.9, either way). None: by the Triton
-# version (3.9 on); TRUESTAR_CONV_ROWS_LAST=0/1 forces it. Read when a plan is built, not in the
-# per call key (an environment read there cost about 0.7 us a call): the bits are the same either
-# way, so a plan built before a change is still exact (_PLANS.clear() rebuilds with the new form).
+# version (3.9 on); True or False forces it (a measurement hook; an environment switch until 0.7).
+# Read when a plan is built, not in the per call key: the bits are the same either way, so a
+# plan built before a change is still exact (_PLANS.clear() rebuilds with the new form).
 ROWS_LAST: Optional[bool] = None
 
 
 def rows_last() -> bool:
     """True when the conv gradient kernels write their tie broken loads and stores turned around
     (ROWS_LAST): Triton 3.9 and later, where the layout tie rule runs a tile's last axis fastest."""
-    env = os.environ.get("TRUESTAR_CONV_ROWS_LAST")
-    if env is not None and env.strip() != "":
-        return env.strip() != "0"
     if ROWS_LAST is not None:
         return bool(ROWS_LAST)
     return _triton_at_least(3, 9)
@@ -299,16 +298,12 @@ FWD_DGRAD_TILES = {
     "b16": {
         # "g32" entries: L40S at 1500 MHz, batch 32 (resnet18's AMP step), GPU time of a CUDA graph of 20 calls
         # (2026-12-06), the best of 56 tiles x 8 flags, every one checked bitwise equal to the earlier entry first
-        (64, 64, 3, 3, 1, 56, 56): (128, 64, 32, 4, 3, False, True, True),    # l1_3x3 g32 68.7 us (r2 entry 80.5)
-        (64, 128, 3, 3, 2, 56, 56): (128, 64, 32, 4, 3, True, False, True),    # l2_3x3s2 L40S 0.054 (class 0.060)
+        # resnet18 layers whose entry the shape rule (dgrad_rule) gives as is are left to the rule; these beat it
         (64, 128, 1, 1, 2, 56, 56): (128, 64, 64, 4, 2, True, False, False),   # l2_1x1s2 g32 17.8 us (class 24.9)
-        (128, 128, 3, 3, 1, 28, 28): (128, 64, 32, 4, 3, False, True, True),   # l2_3x3 g32 61.5 us (r2 entry 71.3)
         (128, 256, 3, 3, 2, 28, 28): (64, 128, 32, 4, 3, False, True, True),   # l3_3x3s2 g32 46.4 us (L40S entry 49.1)
         (128, 256, 1, 1, 2, 28, 28): (64, 128, 64, 4, 2, True, False, False),  # l3_1x1s2 g32 15.4 us (class 17.6)
         (256, 512, 1, 1, 2, 14, 14): (64, 64, 64, 4, 2, True, False, False),   # l4_1x1s2 g32 15.2 us (class 21.7)
-        (256, 256, 3, 3, 1, 14, 14): (64, 64, 64, 4, 3, False, True, True),    # l3_3x3 L40S 0.063 (G14 entry 0.067)
         (256, 512, 3, 3, 2, 14, 14): (64, 64, 64, 4, 3, False, True, True),    # l4_3x3s2 L40S 0.054 (G14 entry 0.067)
-        (512, 512, 3, 3, 1, 7, 7): (64, 64, 64, 4, 3, False, True, True),      # l4_3x3 L40S 0.064 (G14 entry 0.088)
     },
 }
 
@@ -320,33 +315,11 @@ FWD_DGRAD_RESIDUE: set = set()
 # config of FWD_DGRAD_TILES is faster (0.156 against 0.167 ms)
 
 
-# Entries of FWD_DGRAD_TILES that a Triton release (major, minor) and later replace. Triton 3.9 compiles
-# the ACROSS forward input gradient (a per row image index) to 255 registers with spills: resnet18's
-# across entries ran 1.1 to 4x slower than on Triton 3.6 (l1_3x3 277.7 against 68.2 us), so on 3.9 those
-# layers take the best entry without ACROSS. L40S at 1500 MHz, batch 32, GPU time of a CUDA graph of 20
-# calls (2026-12-09, Triton 3.9.0), the best of 36 tiles x every flag, each bitwise equal to the entry;
-# the comment holds the 3.9 time and the 3.9 time of the FWD_DGRAD_TILES entry. Speed only, as the table.
-FWD_DGRAD_TILES_TRITON = {
-    (3, 9): {
-        "b16": {
-            (64, 64, 3, 3, 1, 56, 56): (64, 64, 64, 4, 4, False, False, True),     # l1_3x3 101.5 us (277.7)
-            (128, 128, 3, 3, 1, 28, 28): (64, 128, 64, 4, 3, False, False, True),  # l2_3x3 89.6 us (196.5)
-            (128, 256, 3, 3, 2, 28, 28): (64, 128, 32, 4, 3, True, False, True),   # l3_3x3s2 50.7 us (141.6)
-            (256, 256, 3, 3, 1, 14, 14): (128, 64, 32, 4, 3, False, False, True),  # l3_3x3 66.8 us (118.2)
-            (256, 512, 3, 3, 2, 14, 14): (64, 64, 64, 4, 3, True, False, True),    # l4_3x3s2 48.9 us (78.2)
-            (512, 512, 3, 3, 1, 7, 7): (64, 64, 64, 4, 3, False, False, True),     # l4_3x3 71.1 us (89.0)
-        },
-    },
-}
-
-
-def _triton_release():
-    """(major, minor) of the imported Triton, or None."""
-    try:
-        parts = triton.__version__.split(".")
-        return int(parts[0]), int(parts[1])
-    except Exception:  # noqa: BLE001  no Triton, or a version string without two numbers
-        return None
+# Triton 3.9 note (2026-12-10): FWD_DGRAD_TILES_TRITON (2026-12-09) replaced the ACROSS entries of resnet18's
+# 3 x 3 layers on Triton 3.9, measured then as spilling (l1_3x3 277.7 us). On the 0.5 head the ACROSS entries
+# above are the faster ones on Triton 3.9.0 again (L40S 1500 MHz, batch 32, NCHW cotangent, graph of 20 calls:
+# l1_3x3 70.0 against 103.7 us, l2_3x3 61.2 against 88.4, l3_3x3s2 45.4 against 50.5, l4_3x3s2 46.6 against
+# 51.7, l3_3x3 and l4_3x3 within 3%), so every Triton release reads this table.
 
 
 def _default_pair(elem_size: int, KW: int, sw: int) -> bool:
@@ -358,15 +331,77 @@ def fwd_dgrad_config(dtype: torch.dtype, tf32: bool, key, KW: int, sw: int):
     layer key (C, O, KH, KW, stride, H, W): shapes and dtype only, never the batch."""
     kind = _kind(dtype, tf32)
     t = FWD_DGRAD_TILES.get(kind, {}).get(tuple(key)) if key is not None else None
-    rel = _triton_release()
-    if key is not None and rel is not None:
-        for since in sorted(FWD_DGRAD_TILES_TRITON):
-            if rel >= since:
-                t = FWD_DGRAD_TILES_TRITON[since].get(kind, {}).get(tuple(key), t)
+    if t is None and key is not None and tile_rule_on():
+        t = dgrad_rule(kind, key)
     if t is None:
         base = _layer_tile(kind, "dgrad", key)
         t = tuple(base) + (_default_pair(dtype.itemsize, KW, sw), False, False)
     return t
+
+
+TILE_RULE = True    # False: the one class default tile for layers no table names (for the tile tests)
+
+
+def tile_rule_on() -> bool:
+    """TILE_RULE (default True): a layer that no per layer table names takes its
+    convolution gradient tiles from the shape rules (dgrad_rule, wgrad_rule) instead of the one class
+    default tile. Speed only: every tile keeps the bits (tests/test_conv_tile_rule.py)."""
+    return bool(TILE_RULE)
+
+
+def dgrad_rule(kind: str, key):
+    """The 16 bit input gradient tile (BM, BN, BK, warps, stages, pair, across, cl) of a layer that no
+    table names, by shape class: kernel size and stride, then bands of the input channels C (the
+    columns of the product) and of the input pixels. None (float32 and tf32, other kernel sizes)
+    keeps the class default (_TILES).
+
+    From the shape class sweep of 2026-12-10 (L40S at 1500 MHz, batch 32, NCHW cotangent, GPU time
+    of a CUDA graph of 20 calls, 40 to 80 tiles per layer, every one bitwise equal to the residue
+    kernels; local_agents/DONE_06_L13_S2.md): resnet50's 21 distinct layers and resnet18's, against
+    the class default. Times in us, class default then rule:
+      1 x 1 s1: l1c1 196.4 52.0, l2c1a 213.4 99.0, l2c1 137.8 37.1, l3c1a 159.0 63.2, l1c1a 59.9 26.4,
+                l2c3 70.3 47.9, l1c3 80.8 75.2, l3c3 49.6 42.2, l4c3 87.4 36.3, l3c1 48.9 34.8,
+                l4c1a 88.1 56.8, l4c1 83.9 30.1
+      1 x 1 s2: l2ds 115.4 94.4, l3ds 109.6 86.8, l4ds 185.3 69.8
+      3 x 3 s2: l2c2s 120.2 84.9, l3c2s 121.2 74.4, l4c2s 211.0 77.1
+    A wide cotangent (more output than input channels, C at most 64) pays for its channels last
+    copy more than it gains, so it stays in place."""
+    if kind != "b16" or key is None:
+        return None
+    C, O, KH, KW, s, H, W = key
+    if KH != KW or KH not in (1, 3) or s not in (1, 2):
+        return None
+    px = H * W
+    if KH == 1 and s == 1:
+        if C <= 64 and O > C:
+            return (64, 64, 64, 4, 3, False, False, False)
+        if px <= 196:
+            return (64, 128, 32 if C >= 1024 else 64, 4, 3, False, True, True)
+        if C >= 256:
+            return (64, 128, 32, 4, 3, False, True, True)
+        return (128, 64, 32, 4, 3, False, True, True)
+    if KH == 1:
+        if C >= 1024:
+            return (128, 64, 64, 4, 3, False, True, True)
+        if C >= 512:
+            return (64, 128, 64, 4, 3, True, False, True)
+        return (64, 128, 32, 4, 3, True, False, False)
+    if s == 1:
+        return (128, 64, 32, 4, 3, False, True, True) if C <= 128 else (64, 64, 64, 4, 3, False, True, True)
+    if C <= 64:
+        return (128, 64, 32, 4, 3, True, False, True)
+    if C <= 256:
+        return (128, 64, 64, 4, 3, False, True, True)
+    return (64, 128, 32, 4, 3, False, True, True)
+
+
+def wgrad_rule(kind: str, key):
+    """The per tap weight gradient config of a layer no table names, by shape class; None keeps the
+    class default (WGRAD_CL_TILES, WGRAD_CL_LAYOUT). No class has one yet: the 2026-12-10 sweep read
+    the input activation as [N, C, H, W], while a 16 bit training step keeps every activation over
+    16 x 16 pixels channels last (TRUESTAR_FUSE_SKIP=actcl), where the class default already runs
+    resnet50's 1 x 1 layers at 47 to 71 us (local_agents/DONE_06_L13_S2.md, section 6)."""
+    return None
 
 
 # The channels last weight gradient (_wgrad_cl_kernel): (BO, BC, BK, warps, stages) per dtype class,
@@ -421,10 +456,19 @@ WGRAD_CL_LAYER: dict = {
     "b16": {
         (64, 64, 3, 3, 1, 56, 56): (64, 64, 64, 4, 3, False, True),      # l1_3x3 r2, image blocks: 0.067 (0.080)
         (64, 128, 3, 3, 2, 28, 28): (64, 64, 64, 4, 3, True, True),      # l2_3x3s2 0.100 (0.109), tap major stores
-        (64, 128, 1, 1, 2, 28, 28): (32, 64, 64, 4, 3, False, False),    # l2_1x1s2 g32 36.6 us (BK 32: 40.6)
+        (64, 128, 1, 1, 2, 28, 28): (32, 64, 32, 8, 3, True, True),      # l2_1x1s2 xcl 22.8 us (g32 entry 33.4)
         (128, 128, 3, 3, 1, 28, 28): (64, 64, 64, 4, 3, False, True),    # l2_3x3 r2, image blocks: 0.061 (0.068)
         (128, 256, 3, 3, 2, 14, 14): (64, 64, 32, 4, 3, True, True),     # l3_3x3s2 g32 54.2 us (BK 64: 56.5)
-        (128, 256, 1, 1, 2, 14, 14): (64, 128, 32, 8, 3, False, False),  # l3_1x1s2 g32 26.5 us (64 x 32 x 32: 42.4)
+        (128, 256, 1, 1, 2, 14, 14): (64, 64, 32, 4, 3, False, False),   # l3_1x1s2 xcl 14.8 us (g32 entry 20.3)
+        # "xcl" entries: L40S at 1500 MHz, batch 32, the input channels last as the training step stores
+        # it (conv_rules.act_channels_last: images over SMALL_IMAGE) and an NCHW cotangent, GPU time of a
+        # CUDA graph of 20 calls (2026-12-10), the best of 60 tiles and layouts where it beat the config
+        # before by 4% or more, every candidate bitwise equal to the class default (resnet50's layers)
+        (64, 256, 1, 1, 1, 56, 56): (64, 64, 64, 8, 3, False, True),     # resnet50 l1 conv3 and downsample xcl 93.4 us (189.8)
+        (64, 64, 1, 1, 1, 56, 56): (32, 64, 64, 8, 3, True, True),       # resnet50 l1 first conv1 xcl 51.9 us (63.2)
+        (256, 64, 1, 1, 1, 56, 56): (64, 64, 64, 8, 3, True, True),      # resnet50 l1 conv1 xcl 58.4 us (63.9)
+        (256, 128, 1, 1, 1, 56, 56): (64, 64, 64, 4, 3, True, True),     # resnet50 l2 first conv1 xcl 107.0 us (115.9)
+        (256, 256, 3, 3, 2, 14, 14): (128, 128, 64, 8, 3, True, True),   # resnet50 l3 first conv2 xcl 78.4 us (90.2)
         (256, 512, 3, 3, 2, 7, 7): (64, 64, 32, 4, 3, True, False),      # l4_3x3s2 0.110 (0.117)
         (256, 512, 1, 1, 2, 7, 7): (64, 64, 32, 8, 3, False, False),     # l4_1x1s2 g32 29.4 us (BK 64, 4 warps: 31.7)
     },
@@ -436,6 +480,8 @@ def wgrad_cl_config(dtype: torch.dtype, tf32: bool, key=None):
     for the layer key (C, O, KH, KW, stride, OH, OW): shapes and dtype only, never the batch."""
     kind = _kind(dtype, tf32)
     t = WGRAD_CL_LAYER.get(kind, {}).get(tuple(key)) if key is not None else None
+    if t is None and key is not None and tile_rule_on():
+        t = wgrad_rule(kind, tuple(key))
     return tuple(t) if t is not None else tuple(WGRAD_CL_TILES[kind]) + tuple(WGRAD_CL_LAYOUT[kind])
 
 
@@ -508,11 +554,12 @@ def wgrad_image_blocks(dtype: torch.dtype, tf32: bool, key) -> bool:
 # cotangent channels last, input channels last)}. Speed only: the chunks, their order and the left to
 # right float32 adds of the partials are the split's, so every entry gives the bits of the two launch
 # path (tests/test_conv_bwd_serial.py); it drops the float32 partials and their ordered sum where the
-# tiles alone fill the GPU. TRUESTAR_WGRAD_SERIAL=0 keeps the split.
+# tiles alone fill the GPU. WGRAD_SERIAL False keeps the split.
 # Entries: L40S at 1500 MHz, batch 32 (resnet18's AMP step), GPU time of a CUDA graph of 20 calls
 # (2026-12-06), the fastest of 84 serial configs (7 tiles x 2 BK x 2 stages x 3 layouts), each bitwise
 # equal to the split first; every other resnet18 layer (S 8 to 32, and float32 at batch 16) measured
 # slower serial than split (r9 wgsum sweep: l3_3x3 85 -> 135 us, float32 l4_1x1s2 31 -> 53).
+WGRAD_SERIAL = True     # False keeps the split for every layer (the tests compare the two)
 WG_SERIAL: dict = {
     "f32": {},
     "tf32": {},
@@ -523,8 +570,8 @@ WG_SERIAL: dict = {
 
 
 def wgrad_serial_config(dtype: torch.dtype, tf32: bool, key):
-    """WG_SERIAL's config for the layer key, or None (also when TRUESTAR_WGRAD_SERIAL=0)."""
-    if key is None or os.environ.get("TRUESTAR_WGRAD_SERIAL", "1").strip().lower() in ("0", "off", "false", "no"):
+    """WG_SERIAL's config for the layer key, or None (also when WGRAD_SERIAL is False)."""
+    if key is None or not WGRAD_SERIAL:
         return None
     t = WG_SERIAL.get(_kind(dtype, tf32), {}).get(tuple(key))
     return tuple(t) if t is not None else None
@@ -1620,8 +1667,8 @@ def _wg_switches():
     """The module values a weight gradient plan reads (tests patch them): part of its key."""
     # the kernels by id: a JITFunction's own hash recomputes its cache key, on every call
     return (wgrad_cl_on(), WGRAD_CL_MIN_C, WG_PART_BYTES, wgrad_split, wgrad_tiles, wgrad_cl_config, wgrad_gather_g_in_place, wgrad_image_blocks, wgrad_gather_t_config,
-            wgrad_serial_config, os.environ.get("TRUESTAR_WGRAD_SERIAL", "1"), id(WG_SERIAL),
-            id(_wgrad_cl_kernel), id(_wgrad_kernel), id(_wgrad_gt_kernel), id(_ordered_sum), id(_ordered_sum_taps), id(_permute_copy))
+            wgrad_serial_config, WGRAD_SERIAL, id(WG_SERIAL),
+            id(_wgrad_cl_kernel), id(_wgrad_kernel), id(_wgrad_gt_kernel), id(_ordered_sum), id(_ordered_sum_taps), id(_permute_copy), tile_rule_on())
 
 
 def conv_weight_grad(x: torch.Tensor, g: torch.Tensor, kernel_size, stride=1, padding=0, dilation=1,
@@ -1850,7 +1897,8 @@ def _wgrad_build(x, g, ks, st, pd, dl, tf32, tiles, chunk_images, cl_tiles) -> _
 def _dg_switches():
     """The module values an input gradient plan reads (tests patch them): part of its key."""
     return (DG_ACROSS_BELOW, id(_dgrad_kernel), id(_dgrad_pair_kernel), id(_dgrad_fwd_kernel), id(_dgrad_fwd_pair_kernel),
-            id(_permute_copy), os.environ.get("TRUESTAR_LUMEN_CONV", "1"), id(LUMEN_DGRAD_CONFIGS))
+            id(_permute_copy), _lumen_route(), id(LUMEN_DGRAD_CONFIGS),
+            tile_rule_on())
 
 
 def conv_input_grad(g: torch.Tensor, w: torch.Tensor, input_size, stride=1, padding=0, dilation=1,
@@ -1918,6 +1966,9 @@ class _LumenRun:
         sl[0].value = a.data_ptr() + self.offs[0]
         sl[1].value = bufs[self.args[1]].data_ptr() + self.offs[1]
         sl[2].value = bufs[self.args[2]].data_ptr() + self.offs[2]
+        if _binsink.SINK[0] is not None:     # the binary, for a check receipt
+            from ..lumen import launch_digests
+            launch_digests.note(self.lau.fn)
         rc = driver._lib.cuLaunchKernel(self.lau.fn.handle, self.grid, 1, 1, self.cfg.threads, 1, 1,
                                         self.cfg.smem_bytes(), ctx[1] or None, self.lau.params, None)
         if rc != 0:
@@ -1926,7 +1977,7 @@ class _LumenRun:
 
 # The tap conv schedule of the input gradient per (layer key (C, O, KH, KW, stride, H, W), channels
 # last cotangent) for 16 bit operands: speed only (every schedule gives the bits of the Triton kernels,
-# which sum each entry in the same order). Only these layers run on the tap conv (TRUESTAR_LUMEN_CONV=all:
+# which sum each entry in the same order). Only these layers run on the tap conv (lumen.conv.ROUTE "all":
 # every one it takes, on lumen.conv.pick_config). L40S at 1500 MHz, bfloat16, batch 32, GPU time of a
 # CUDA graph of 20 calls (2026-12-07, dgbench.py): the entries beat the Triton plan; with an NCHW
 # cotangent, and at stride 2 (one launch per residue class), the Triton plan stayed faster.
@@ -1943,9 +1994,14 @@ def _lumen_dgrad_table():
 
 
 def lumen_dgrad_on() -> bool:
-    """TRUESTAR_LUMEN_CONV (default 1) also routes 16 bit input gradients to the tap conv."""
+    """lumen.conv.ROUTE (default on) also routes 16 bit input gradients to the tap conv."""
     from ..lumen import conv as LC
     return LC.enabled()
+
+
+def _lumen_route() -> str:
+    from ..lumen import conv as LC
+    return LC.ROUTE
 
 
 def _lumen_dgrad_build(g, w, hw, st, pd) -> Optional[_Plan]:

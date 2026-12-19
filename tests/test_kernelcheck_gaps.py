@@ -81,7 +81,9 @@ def test_floating_output_of_another_dtype_fails(cast, want):
     x = torch.randn(64, 48, generator=torch.Generator().manual_seed(3))
 
     def ref(a):
-        return torch.tanh(a) * 3.0
+        # tanh rounded once from float64: torch's own float32 tanh is up to 1324 ulp off on arm64
+        # (0.6 J4), which the self check below would rightly refuse; the dtype is what is tested
+        return torch.tanh(a.double()).float() * 3.0
 
     rep = check_kernel(ref, lambda a: getattr(ref(a), cast)(), (x,), **FAST)
     assert rep.status == "divergent" and set(_codes(rep)) == {"TS208"}, rep.to_text()

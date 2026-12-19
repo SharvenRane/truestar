@@ -135,7 +135,7 @@ The soundness check runs the compiled program on every corner of every box (2^8 
 random points per box: 65556 outputs, 0 outside the exact intervals (and 0 outside the generic
 ones); 4.1 s in total. Exit 0 when none is outside, 1 when one is (TS2145, a Truestar bug), 2 for a
 network that is not a float32 chain of Linear and ReLU layers (TS2146). `--eps`, `--samples` and
-`--json FILE` set the radii, the random points and a JSON copy.
+`--json-out FILE` set the radii, the random points and a JSON copy.
 
 ## Slope tests
 

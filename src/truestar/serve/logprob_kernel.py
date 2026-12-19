@@ -160,10 +160,13 @@ def _kernel(bn: int, bc: int):
     return fn
 
 
+ENABLED = True     # False: the torch forms (the same bits; what an AMD GPU runs)
+
+
 def applies(logits: torch.Tensor) -> bool:
     """CUDA, Triton installed, [R, V] of float32, float16 or bfloat16 with neighbouring columns.
-    TRUESTAR_LOGPROB_KERNEL=0 turns the kernel off (the same bits from the other forms)."""
-    if os.environ.get("TRUESTAR_LOGPROB_KERNEL", "1") == "0":
+    ENABLED False turns the kernel off (the same bits from the other forms)."""
+    if not ENABLED:
         return False
     if not logits.is_cuda or logits.dim() != 2 or logits.numel() == 0 or logits.stride(1) != 1:
         return False

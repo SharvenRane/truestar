@@ -8,8 +8,9 @@ count stands still for TRUESTAR_HANG_TIMEOUT seconds).
 
 stage prints one line on stderr when slow work starts that a user would otherwise wait through
 in silence (the first cold kernel compile of a process), once per process: on when stderr is a
-terminal, TRUESTAR_PROGRESS=1 always, 0 never. stdout is never written, so agent JSON stays one
-document. Standard library only, imported inside the functions.
+terminal, TRUESTAR_LOG=info or debug always, off never. setup_logging sends the truestar loggers'
+messages to stderr at the level TRUESTAR_LOG names. stdout is never written, so agent JSON stays one
+document. Standard library only, imported inside the functions (switches.py is standard library too).
 """
 
 _done = 0
@@ -30,16 +31,53 @@ def done() -> int:
 _said = set()
 
 
-def stage_enabled() -> bool:
-    """Whether stage lines print: TRUESTAR_PROGRESS=1 always, 0 never; unset, only when stderr is a
-    terminal (a log file or a pipe stays quiet)."""
+LEVELS = ("off", "info", "debug")
+
+
+def log_level() -> str:
+    """TRUESTAR_LOG: "off", "info", "debug", or "" when unset (or another value). The old name of the
+    switch is read through truestar.switches.RENAMED for one release (1 is info, 0 is off)."""
     import os
+
+    from .switches import renamed_value
+
+    v = os.environ.get("TRUESTAR_LOG")
+    if v is None:
+        v = renamed_value("TRUESTAR_LOG") or ""
+    v = v.strip().lower()
+    return v if v in LEVELS else ""
+
+
+def setup_logging() -> bool:
+    """Send the truestar loggers (truestar.verify, truestar.serve) to stderr at the level TRUESTAR_LOG
+    names (info or debug); nothing when it is unset or off. Called once by the command line. Returns
+    whether a handler was attached."""
+    level = log_level()
+    if level not in ("info", "debug"):
+        return False
+    import logging
     import sys
 
-    v = os.environ.get("TRUESTAR_PROGRESS", "").strip().lower()
-    if v in ("1", "on", "true", "yes"):
+    log = logging.getLogger("truestar")
+    if any(getattr(h, "_truestar_log", False) for h in log.handlers):
+        return False
+    h = logging.StreamHandler(sys.stderr)
+    h.setFormatter(logging.Formatter("truestar: %(name)s: %(message)s"))
+    h._truestar_log = True
+    log.addHandler(h)
+    log.setLevel(logging.DEBUG if level == "debug" else logging.INFO)
+    return True
+
+
+def stage_enabled() -> bool:
+    """Whether stage lines print: TRUESTAR_LOG=info or debug always, off never; unset, only when stderr is
+    a terminal (a log file or a pipe stays quiet)."""
+    import sys
+
+    level = log_level()
+    if level in ("info", "debug"):
         return True
-    if v in ("0", "off", "false", "no"):
+    if level == "off":
         return False
     try:
         return bool(sys.stderr is not None and sys.stderr.isatty())

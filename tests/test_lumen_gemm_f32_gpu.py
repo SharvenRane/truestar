@@ -682,3 +682,89 @@ def test_the_small_m_tune_key_covers_the_small_m_list(monkeypatch, tmp_path):
     b = torch.randn(256, 512, device="cuda")
     g32.matmul(a, b)
     assert seen and all(set(g32.AUTO_SMALL) <= set(k) for k in seen), [len(k) for k in seen]
+
+
+@pytest.mark.parametrize("bl", ["kn", "nk"])
+@pytest.mark.parametrize("M,K", [(64, 2048), (9, 520), (128, 1032)])
+def test_small_m_split_order_on_the_device(bl, M, K, monkeypatch):
+    """TRUESTAR_LUMEN_SPLIT_SMALL_M=on: an A stored [M, K] of 9 to 128 rows sums in the split order;
+    the device bits equal the CPU replay for every timed schedule and the autotuned one, a run repeats
+    its bits, rows do not depend on the batch around them (any M in the range splits the same), the
+    epilogue follows the combine, and the result passes the float64 check. Off, the same call has the
+    plain chain's bits."""
+    from truestar import tolerance
+    g = torch.Generator(device="cuda").manual_seed(M + K)
+    N = 200
+    a = torch.randn(M, K, device="cuda", generator=g)
+    b = torch.randn(K, N, device="cuda", generator=g) if bl == "kn" else torch.randn(N, K, device="cuda", generator=g)
+    bias = torch.randn(N, device="cuda", generator=g)
+    bk = b if bl == "kn" else b.t()
+    an, bn, vn = a.cpu().numpy(), bk.contiguous().cpu().numpy(), bias.cpu().numpy()
+    monkeypatch.delenv(g32.SPLIT_SMALL_SWITCH, raising=False)
+    plain = _bits(g32.matmul(a, b, b_layout=bl, bias=bias, relu=True))
+    assert np.array_equal(plain, g32.spec(an, bn, "fma", driver.arch(0), "kn", vn, relu=True).view(np.int32))
+    monkeypatch.setenv(g32.SPLIT_SMALL_SWITCH, "on")
+    want = g32.spec(an, bn, "fma", driver.arch(0), "kn", vn, relu=True, a_layout="km").view(np.int32)
+    ran = 0
+    for cfg in g32._timed_list(M, N, K, "mk"):
+        try:
+            got = _bits(g32.matmul(a, b, b_layout=bl, bias=bias, relu=True, config=cfg))
+        except LumenError as e:     # refused before it runs: ptxas spills (TS1605), the shared memory
+            # the device grants (TS1604) or a body this layout does not read (TS1600)
+            assert any(c in str(e) for c in ("TS1605", "TS1604", "TS1600")), (str(cfg), str(e))
+            continue
+        ran += 1
+        assert np.array_equal(got, want), str(cfg)
+    assert ran >= 3, ran
+    got = g32.matmul(a, b, b_layout=bl, bias=bias, relu=True)              # autotuned
+    assert np.array_equal(_bits(got), want)
+    assert np.array_equal(_bits(g32.matmul(a, b, b_layout=bl, bias=bias, relu=True)), want)
+    if M > g32.SPLIT_SMALL_MIN:
+        part = g32.matmul(a[: M - 1].contiguous(), b, b_layout=bl, bias=bias, relu=True)
+        assert np.array_equal(_bits(part), want[: M - 1])
+    if M > 9:
+        assert not np.array_equal(want, plain)                          # the switch really changes the order
+    tolerance.assert_derived_close(lambda x, y: x @ y, (a, bk.contiguous()), g32.matmul(a, bk.contiguous()), tf32=False)
+
+
+@pytest.mark.parametrize("bl", ["kn", "nk"])
+def test_split_all_m_registers_and_parallel_give_the_split_order(bl, monkeypatch):
+    """TRUESTAR_LUMEN_SPLIT_ALL_M=on: at every row count (1, 9, 64, 300) the device bits equal the CPU
+    replay of the split order for every timed schedule and the autotuned one (the register chunk
+    kernel on an ordinary launch), a row has the same bits whatever the batch around it, and a small
+    product captured in a CUDA graph (the parallel chunk and combine kernels) has those bits too."""
+    monkeypatch.setenv(g32.SPLIT_ALL_SWITCH, "on")
+    g = torch.Generator(device="cuda").manual_seed(77)
+    N, K = 200, 1032
+    a = torch.randn(300, K, device="cuda", generator=g)
+    b = torch.randn(K, N, device="cuda", generator=g) if bl == "kn" else torch.randn(N, K, device="cuda", generator=g)
+    bias = torch.randn(N, device="cuda", generator=g)
+    bk = (b if bl == "kn" else b.t()).contiguous().cpu().numpy()
+    want = g32.spec(a.cpu().numpy(), bk, "fma", driver.arch(0), "kn", bias.cpu().numpy(), relu=True,
+                    a_layout="km").view(np.int32)
+    for M in (1, 9, 64, 300):
+        am = a[:M].contiguous()
+        ran = 0
+        for cfg in g32._timed_list(M, N, K, "mk"):
+            try:
+                got = _bits(g32.matmul(am, b, b_layout=bl, bias=bias, relu=True, config=cfg))
+            except LumenError as e:     # refused before it runs (spills, shared memory, GEMV, layout)
+                assert any(c in str(e) for c in ("TS1605", "TS1604", "TS1600")), (str(cfg), str(e))
+                continue
+            ran += 1
+            assert np.array_equal(got, want[:M]), (str(cfg), M)
+        assert ran >= 3, (M, ran)
+        assert np.array_equal(_bits(g32.matmul(am, b, b_layout=bl, bias=bias, relu=True)), want[:M]), M
+    am = a[:64].contiguous()
+    out = torch.empty(64, N, device="cuda")
+    g32.matmul(am, b, b_layout=bl, bias=bias, relu=True, out=out)     # times both forms outside the capture
+    s = torch.cuda.Stream()
+    s.wait_stream(torch.cuda.current_stream())
+    graph = torch.cuda.CUDAGraph()
+    ws = torch.empty(g32.split_workspace_elems(64, N, K, "mk"), device="cuda")
+    with torch.cuda.stream(s), torch.cuda.graph(graph):
+        g32.matmul(am, b, b_layout=bl, bias=bias, relu=True, out=out, workspace=ws)
+    out.zero_()
+    graph.replay()
+    torch.cuda.synchronize()
+    assert np.array_equal(_bits(out), want[:64])

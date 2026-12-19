@@ -9,7 +9,9 @@ data dependent ``if``, and one rank crashing while the others wait for it.
 record per call (sequence number, op, shapes, dtype, process group and the Python call site) to a
 per rank file in a shared directory. A hung collective cannot be used to talk to the other ranks,
 so files are the channel. A watchdog thread notices when a collective has made no progress for
-``timeout`` seconds, asks the other ranks to dump where they are, reads every rank's recent records
+``timeout`` seconds (on GPU tensors, NCCL: until the device finished it, read from a CUDA event
+recorded after the call, or the async work handle; the host returns from a NCCL call at once, so a
+hang shows on the device, and leaving the ``with`` block waits for every queued collective), asks the other ranks to dump where they are, reads every rank's recent records
 and prints a :class:`Diagnosis`: which rank is behind, the first sequence number where ranks
 disagree on op, shape or call site, and the source line where the divergence started.
 
@@ -141,6 +143,9 @@ class CollectiveRecorder:
         self._seq = 0
         self._gseq: Dict[str, int] = {}
         self._inflight: Optional[Tuple[int, float]] = None
+        # collectives on GPU tensors the host has queued and the device has not finished:
+        # (seq, CUDA event or async work handle, time queued), in call order
+        self._pending: Deque[Tuple[int, Any, float]] = deque()
         self._recent: Deque[str] = deque(maxlen=max(last_n * 8, 128))
         self._lines = 0
         self._reported = False
@@ -205,13 +210,14 @@ class CollectiveRecorder:
                 gseq = rec._gseq.get(group_key, 0)
                 rec._gseq[group_key] = gseq + 1
                 is_async = bool(bound.get("async_op"))
+                on_device = any(t.is_cuda for t in ts)
                 rec._write({
                     "kind": "call", "seq": seq, "gseq": gseq, "op": name,
                     "shapes": [list(t.shape) for t in ts[:8]],
                     "dtype": str(ts[0].dtype).replace("torch.", "") if ts else None,
                     "group": group_key, "group_ranks": group_ranks, "extra": extra,
                     "file": site[0], "line": site[1], "func": site[2], "code": site[3],
-                    "async": is_async,
+                    "async": is_async, "device": on_device,
                 })
                 if not is_async:
                     rec._inflight = (seq, time.time())
@@ -226,6 +232,9 @@ class CollectiveRecorder:
                 rec._trigger(f"collective seq {seq} ({name}) raised {type(e).__name__}", exit_process=False)
                 raise
             rec._local.depth = 0
+            if on_device:
+                rec._queue(seq, out if is_async else None, next(t for t in ts if t.is_cuda).device)
+                return out
             with rec._lock:
                 rec._inflight = None
                 rec._write({"kind": "done", "seq": seq})
@@ -252,10 +261,53 @@ class CollectiveRecorder:
             setattr(mod, name, orig)
         self._originals = {}
 
+    # -- device completion
+    def _queue(self, seq: int, work, device) -> None:
+        """A collective on GPU tensors returned on the host: done once the device finishes it. A
+        blocking call is followed on the current stream (torch makes it wait for the collective), so a
+        CUDA event recorded there completes after it; an async call is followed by its work handle."""
+        handle = work
+        if handle is None or not hasattr(handle, "is_completed"):
+            handle = torch.cuda.Event()
+            handle.record(torch.cuda.current_stream(device))
+        with self._lock:
+            self._inflight = None
+            self._pending.append((seq, handle, time.time()))
+            self._write({"kind": "queued", "seq": seq})
+
+    def _poll_device(self) -> Optional[Tuple[int, float]]:
+        """Write "done" for the queued collectives the device finished; returns the oldest unfinished one."""
+        with self._lock:
+            while self._pending:
+                seq, h, t = self._pending[0]
+                try:
+                    finished = h.query() if isinstance(h, torch.cuda.Event) else h.is_completed()
+                except Exception:  # noqa: BLE001  a failed collective counts as finished; its error surfaces in the caller
+                    finished = True
+                if not finished:
+                    return seq, t
+                self._pending.popleft()
+                self._write({"kind": "done", "seq": seq})
+        return None
+
+    def _drain(self) -> None:
+        """Wait until the device finished every queued collective; the watchdog diagnoses one that
+        never does (and with on_hang="exit" ends the process)."""
+        while self._pending and not (self._reported and self.on_hang == "report"):
+            if self._thread is None or not self._thread.is_alive():
+                self._poll_device()
+                if not self._pending:
+                    break
+            time.sleep(0.02)
+
     # -- watchdog
     def _watch(self) -> None:
         marker = os.path.join(self.directory, STALL_MARKER)
         while not self._stop.wait(0.1):
+            dev = self._poll_device()
+            if dev is not None and self._inflight is None and not self._reported \
+                    and time.time() - dev[1] > self.timeout:
+                self._inflight = dev
             inflight = self._inflight
             if inflight is not None and not self._reported and time.time() - inflight[1] > self.timeout:
                 self._trigger(f"collective seq {inflight[0]} made no progress for {self.timeout:g} s",
@@ -340,6 +392,7 @@ class CollectiveRecorder:
     def __exit__(self, exc_type, exc, tb):
         try:
             if exc is not None and exc is not self._collective_error:
+                self._poll_device()        # the queued collectives the device finished before the error
                 site = ("<unknown>", 0, "", "")
                 frames = list(traceback.walk_tb(tb))
                 for frame, lineno in frames[::-1]:
@@ -351,6 +404,7 @@ class CollectiveRecorder:
                              "error": f"{type(exc).__name__}: {str(exc)[:300]}",
                              "file": site[0], "line": site[1], "func": site[2], "code": site[3]})
             elif exc is None:
+                self._drain()
                 self._write({"kind": "finished", "calls": self._seq})
         finally:
             self._stop.set()
@@ -397,7 +451,11 @@ class RankState:
 
     @property
     def waiting_in(self) -> Optional[Dict[str, Any]]:
-        """The blocking call the rank has not finished, or None."""
+        """The blocking call the rank has not finished, or None. On GPU tensors (NCCL) the host runs ahead
+        of the device: the first call the device has not finished, async or not."""
+        for c in self.calls:
+            if c.get("device") and c["seq"] not in self.done:
+                return c
         c = self.last_call
         if c is not None and c["seq"] not in self.done and not c.get("async"):
             return c
@@ -621,7 +679,9 @@ def diagnose(directory: str, last_n: int = 10) -> Diagnosis:
     if crashed:
         r = min(crashed, key=lambda r: states[r].crash["t"])
         c = states[r].crash
-        waiting = {o: st.waiting_in for o, st in states.items() if st.waiting_in is not None}
+        # the crashed rank's own unfinished calls (device collectives it queued before raising) are not
+        # where the job waits: the other ranks' are
+        waiting = {o: st.waiting_in for o, st in states.items() if st.waiting_in is not None and not st.crash}
         wseq = None
         wtxt = ""
         if waiting:

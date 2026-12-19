@@ -105,7 +105,9 @@ def test_a_record_from_another_process_is_rechecked_where_there_is_room_now():
         cp([t.cuda() for t in inputs])
         print("RESULT", cp.compile_cache["verify"], cp.end_to_end_device, cp.verified, flush=True)
     ''').format(tests=os.path.dirname(os.path.abspath(__file__)))
-    env = dict(os.environ, TRUESTAR_VERIFY_DEVICE="gpu", TRUESTAR_CACHE_DIR=tempfile.mkdtemp(prefix="e2e_room_"))
+    # TRUESTAR_RECHECK=1: process 2 checks again (TS1355) instead of reusing the check receipt (TS1356)
+    env = dict(os.environ, TRUESTAR_VERIFY_DEVICE="gpu", TRUESTAR_CACHE_DIR=tempfile.mkdtemp(prefix="e2e_room_"),
+               TRUESTAR_RECHECK="1")
     got = []
     for mode in ("roomy", "tight"):
         r = subprocess.run([sys.executable, "-c", body, mode], env=env, capture_output=True, text=True, timeout=900)

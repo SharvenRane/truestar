@@ -225,15 +225,25 @@ class BucketLoader(Loader):
         return len(self) - start
 
     # ------------------------------------------------------------------ iteration
+    def _jobs(self, epoch: int, start: int) -> list:
+        """The jobs from batch ``start`` on: one per planned batch, this rank's share of it."""
+        plan = self.plan(epoch)
+        return [(epoch, k, shard(idx, self.rank, self.world)) for k, (_, idx) in enumerate(plan) if k >= start]
+
+    def _key(self, epoch: int, start: int) -> tuple:
+        return super()._key(epoch, start) + (self.bucket_fingerprint(),)
+
     def __iter__(self) -> Iterator[Any]:
         epoch, start = self.epoch, self.position
-        plan = self.plan(epoch)
-        jobs = [(epoch, k, shard(idx, self.rank, self.world)) for k, (_, idx) in enumerate(plan) if k >= start]
+        jobs = self._jobs(epoch, start)
         pool = self._executor()
-        results = (self._job(*j) for j in jobs) if pool is None else self._ordered(pool, jobs)
-        for k, batch in enumerate(results):
+        if pool is None:
+            results = ((self._job(*j), False) for j in jobs)
+        else:
+            results = self._ordered(pool, jobs, epoch, start)
+        for k, (batch, locked) in enumerate(results):
             self.position = start + k + 1
-            yield self._finish(batch)
+            yield self._finish(batch, locked)
         if self.epoch == epoch:
             self.epoch, self.position = epoch + 1, 0
 

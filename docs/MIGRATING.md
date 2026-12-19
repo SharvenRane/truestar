@@ -15,7 +15,7 @@ model you want to keep as it is first and rewrite later, or never.
 | under torch.compile | under Truestar |
 |---|---|
 | with default settings, a graph break runs the code it cannot trace in regular Python and compiles the parts around it | an import captures the whole forward or is refused with a TS code that names the op and your source line ([IR.md](IR.md)) |
-| a new input shape may recompile | one compile per declared range of sizes ([DYNAMIC_SHAPES.md](DYNAMIC_SHAPES.md)); `compile_count` says how many |
+| a new input shape may recompile | one compile per declared range of sizes ([DYNAMIC_SHAPES.md](DYNAMIC_SHAPES.md)); `compile_count` says how many; `compile_growing` compiles a new range, shape or Python branch on first use, each bitwise its static compile ([tutorial](tutorials/any_shape.md)) |
 | the compiled result is trusted as it comes | the first call per shape signature is checked against a float64 reference interpreter before it returns ([cookbook](cookbook/verify_float64.md)) |
 | a device to compile for | a device that cannot run is refused by name; outputs come back on the executor's device and never move to another one quietly ([COMPILER.md](COMPILER.md)) |
 | an exception | a Truestar error carries a code such as `TS861` and ends with its fix and the full URL of that code's row in [ERRORS.md](ERRORS.md) |
@@ -216,7 +216,7 @@ whole state, and a resumed run continues the uninterrupted one bit for bit
 | recompiles, `TORCH_LOGS="recompiles"` | `CompiledExecutor.compile_count`, `cp.report` | [COMPILER.md](COMPILER.md) |
 | `mode="reduce-overhead"` (CUDA graphs) | on by default for CUDA programs from the second call at a signature, checked bitwise against the ordinary call (TS801); `graphs="off"` turns it off | [COMPILER.md](COMPILER.md), Automatic graphs |
 | `mode="max-autotune"` | launch configs are tuned on a kernel's first launch and stored on disk; `TRUESTAR_TUNE=off` skips the search | [COMPILER.md](COMPILER.md) |
-| `TORCHINDUCTOR_CACHE_DIR` | `TRUESTAR_CACHE_DIR`; a cached record never replaces the float64 check of a new process (TS1355) | [COMPILER.md](COMPILER.md), Compile cache |
+| `TORCHINDUCTOR_CACHE_DIR` | `TRUESTAR_CACHE_DIR`; a cached record stands for the float64 check of a new process only through its sealed check receipt (TS1356; `TRUESTAR_RECHECK=1` checks again, TS1355) | [COMPILER.md](COMPILER.md), Compile cache |
 | `torch.use_deterministic_algorithms(True)` | `deterministic=True` on `compile_program` or `CompiledExecutor` | [cookbook](cookbook/cross_gpu_bitwise.md) |
 | `torch.backends.cuda.matmul.allow_tf32` | `allow_tf32=` (default: follows PyTorch's setting at every call) | [COMPILER.md](COMPILER.md) |
 | `torch.autocast` around a compiled step | `train_step(..., precision="bf16")` | [PORTING.md](PORTING.md) |

@@ -120,6 +120,11 @@ CODES: Dict[str, tuple] = {
               "`truestar kernel`: on the exact integers family the reference in the task's dtype returns the "
               "float64 result to the bit at every element, and the candidate does not: a fault below the "
               "derived tolerance (a constant written with too few digits, a needless rounding)."),
+    "TS212": (WARNING, "kernel_osum_cancels",
+              "A kernel's order free sum (osum) cancels below its grid: its first call error is over the fixed "
+              "relative tolerance and within the osum's proven bound, so the result is returned within that bound "
+              "(docs/SEMANTICS.md SEM-OSUM-1 and SEM-OSUM-3). Raised once per kernel with the row, the error, the "
+              "bound and the condition number."),
     "TS221": (ERROR, "certificate_step_invalid",
               "`truestar certs check`: an error certificate's proof does not check: a step claims a smaller "
               "bound than its rule gives, a side condition of the rule fails, or a step uses a fact that is "
@@ -238,7 +243,8 @@ CODES: Dict[str, tuple] = {
               "passed accept_ill_conditioned=True and an independent float32 evaluation of the same "
               "program is as far off float64 (within 4x); each output is named with its numbers."),
     "TS783": (WARNING, "near_tie_decisions_replayed",
-              "A verified float32 call took decisions (comparisons, argmax, max pool winners, top k routes) the other "
+              "A verified float32 call took decisions (comparisons, argmax, max pool winners, top k routes, stored "
+              "roundings to bfloat16 or float16) the other "
               "way than float64 on operands within float32 noise of each other; it was judged against "
               "the float64 reference taking those decisions. Each is named with its numbers in "
               "CompiledProgram.near_ties."),
@@ -625,6 +631,25 @@ CODES: Dict[str, tuple] = {
     "TS639": (INFO, "conform_baseline_identical",
               "Rerun after a change: outputs bit for bit identical to the recording; fingerprint "
               "changes are listed."),
+    # truestar evidence: the reproducibility evidence report (docs/EVIDENCE_REPORT.md)
+    "TS710": (ERROR, "evidence_input_invalid",
+              "An input to the evidence report cannot be used: missing, of an unknown kind, not a "
+              "Truestar .tstar artifact, or no conform bundle for the artifact was given."),
+    "TS711": (ERROR, "evidence_artifact_mismatch",
+              "A conform bundle was written for another artifact (sha256 differs); it is listed in the "
+              "integrity manifest and left out of every table."),
+    "TS712": (ERROR, "evidence_inputs_differ",
+              "A conform bundle holds other inputs or outputs than the first one, so its bits are not "
+              "compared; its float64 verdicts are still shown."),
+    "TS713": (ERROR, "evidence_bits_differ",
+              "The same runtime gave different bits for the same artifact and inputs in two machine runs."),
+    "TS714": (ERROR, "evidence_output_divergent",
+              "A runtime's output is DIVERGENT from the float64 result, far beyond its threshold."),
+    "TS715": (WARNING, "evidence_output_suspect",
+              "A runtime's output is SUSPECT: above its float64 threshold, not far above it."),
+    "TS716": (INFO, "evidence_one_host",
+              "Every bundle comes from one host, so the same bits table shows run to run repeatability, "
+              "not agreement across chips."),
     # truestar.nn, truestar.optim and train_step (docs/NN.md, docs/OPTIM.md)
     "TS760": (ERROR, "fit_bad_loss",
               "The loss function cannot make a training step: it is not a native function, has no "
@@ -1143,7 +1168,8 @@ CODES: Dict[str, tuple] = {
     "TS1350": (INFO, "compile_cache_hit",
                "A first call was accepted from a compile cache record that a verified call of this same "
                "process wrote or rechecked: the same kernel binaries ran and the outputs are bitwise equal to "
-               "the recorded ones. A record from another process is never accepted this way (TS1355)."),
+               "the recorded ones. A record from another process is accepted only through its check receipt "
+               "(TS1356)."),
     "TS1351": (WARNING, "compile_cache_entry_unreadable",
                "A compile cache entry failed to parse, has another format version or a wrong digest; it was "
                "ignored, deleted and is rebuilt."),
@@ -1157,9 +1183,22 @@ CODES: Dict[str, tuple] = {
                "A compile cache record existed for these inputs but the unchecked call launched other kernel "
                "binaries or returned other bits; the call was verified in full instead."),
     "TS1355": (INFO, "compile_cache_rechecked",
-               "A compile cache record from another process existed for this first call; the call was "
-               "verified against float64 again (a record never stands for a new process) and the record "
+               "A compile cache record from another process existed for this first call and "
+               "TRUESTAR_RECHECK=1 was set; the call was verified against float64 again and the record "
                "agreed with it: the same kernel binaries and the same output bits."),
+    "TS1356": (INFO, "check_receipt_reused",
+               "The float64 check of the first ever call with this exact key (program digest, kernel "
+               "binary digests, GPU model, driver, stack) stands for this first call: its sealed receipt "
+               "held, and this run launched the same kernel binaries and gave the recorded output bits. "
+               "The result records the reuse with the receipt's key and date."),
+    "TS1357": (WARNING, "check_receipt_refused",
+               "A check receipt was found for this first call but its seal does not hold (edited, made on "
+               "another machine, or the receipt key cannot be read); it was not reused, the call was checked "
+               "against float64 again and a new receipt written."),
+    "TS1358": (ERROR, "program_image_failed",
+               "A program image could not be used: a CUDA driver call of its loader failed, or an output "
+               "would land in a strided input or at a misaligned address. The call is not replayed from the "
+               "image; the plan path runs it as before (docs/COMPILER.md, Program images)."),
 
     "TS705": (ERROR, "spec_rows_variant",
               "The target's logits for a row depend on how many query rows the call has: speculative "
@@ -1925,6 +1964,12 @@ CODES: Dict[str, tuple] = {
     "TS1611": (ERROR, "lumen_spec_bits_differ",
                "The device bits of a Lumen kernel differ from the spec emulator (reserved for the runtime spec "
                "check)."),
+    "TS1612": (ERROR, "lumen_amd_isa_forbidden",
+               "The AMD ISA sieve found an instruction or a kernel descriptor mode in a Kiln code object that the "
+               "program did not ask for (an approximation, an unrequested fused multiply add, a denormal flush)."),
+    "TS1613": (ERROR, "lumen_amd_toolchain",
+               "The pinned ROCm LLVM that Kiln compiles with is missing or a different version, or one of its "
+               "compile steps failed."),
     "TS1650": (ERROR, "verify_out_of_memory",
                "The float64 verification (the derived tolerance of a program or of truestar.derive) would not fit "
                "in memory: its estimate or growth passed the host memory left free (TRUESTAR_VERIFY_RESERVE_MB) "
@@ -1966,8 +2011,10 @@ CODES: Dict[str, tuple] = {
     # folded contraction tiles (kernel/compiler.py), TS1790 to TS1799
     "TS1790": (WARNING, "folded_tile_refused",
                "A folded contraction's tuned or cached tile gave other bits than FOLDED_TILE on this GPU, driver and "
-               "Truestar (checked on seeded operands of the call's shapes before first use in every process), so the launch keeps "
-               "FOLDED_TILE: slower, the reference bits. TRUESTAR_FOLDED_TUNE=0 skips the tuning."),
+               "Truestar (checked on seeded operands of the call's shapes before first use in every process), so the "
+               "launch keeps FOLDED_TILE: slower, the reference bits. After a refused tuning pick the timed tiles that "
+               "beat the default, those on its K walk first (up to FOLDED_NEXT_TRIES), are checked the same way, and "
+               "the first that gives its bits runs without this warning. TRUESTAR_FOLDED_TUNE=0 skips the tuning."),
 
     # safe loading (docs/SAFE_LOADING.md), TS1980 to TS1989
     "TS1980": (ERROR, "pickle_refused",
@@ -2049,9 +2096,11 @@ CODES: Dict[str, tuple] = {
     "TS1831": (ERROR, "onpolicy_foreign_sample",
                "A sample's parameter digest is not the trainer's digest at the step it names: the sampler ran other weights than it claims (a missed or corrupt weight sync)."),
     "TS1832": (ERROR, "onpolicy_delta_mismatch",
-               "After a delta weight sync the sampler's weights do not hash to the trainer's digest; the delta was not applied to the weights it was made from, or was corrupted."),
+               "A weight sync does not fit the sampler: it was made from other weights than the sampler holds, or is malformed (nothing is written), or after it the sampler's weights do not hash to the trainer's digest (the sampler then holds no policy until a full sync)."),
     "TS1833": (ERROR, "onpolicy_cross_device_mismatch",
                "The trainer's logits or logprobs of a rollout sampled on another device (another GPU, vendor or machine) are not bitwise the sampler's: the KL divergence between the two policies is not 0."),
+    "TS1834": (ERROR, "onpolicy_gather_mismatch",
+               "Sharded weights (tensor parallel shards or expert parallel ranks) do not assemble one parameter tree: a replicated tensor differs between ranks, an expert is held by no rank, or the pieces do not fit together. Nothing is averaged or picked."),
     # compiled CPU kernels called from several threads (kernel/cpu_threads.py), TS1835 to TS1839
     "TS1835": (INFO, "cpu_launches_serialized",
                "numba runs on its workqueue threading layer (TBB and OpenMP did not load, or NUMBA_THREADING_LAYER asked for it), which aborts the process when two threads launch parallel kernels at once, so compiled CPU kernels called from several threads run one at a time (each still parallel inside). The bits are the same on every layer."),
@@ -2389,6 +2438,64 @@ CODES: Dict[str, tuple] = {
                "truestar vouch passed: a native function compiled and matched its shipped bits, a small model compiled and matched float64 within its bound on a verified first call, and two runs gave the same bits."),
     "TS2441": (ERROR, "vouch_step_failed",
                "A step of truestar vouch failed (native function, small model or two run certificate): the verdict names the step, its own code and the error; this install does not compute what this version promises, or could not run the check."),
+    # referee request log and standalone verify (truestar referee, docs/REFEREE.md), TS2600 to TS2609
+    "TS2600": (ERROR, "referee_log_refused",
+               "A referee request log is refused: the file cannot be read, its header names another format or a log version this Truestar does not read, a line is malformed or of an unknown kind, a program line's id is not the hash of its spec, a request id repeats, or a request names a program no earlier line defines."),
+    "TS2601": (ERROR, "referee_program_refused",
+               "A referee program spec is refused: another format or an unknown version, an unknown operation (matmul is not in version 1), a constant that is not a canonical hex float, a value read before it is written, or an op that does not build into exactly one Truestar kernel."),
+    # agent run replay (truestar agentlog, docs/REPLAY.md), TS2740 to TS2749
+    "TS2740": (ERROR, "agentlog_refused",
+               "An agent log is refused: the file cannot be read, its header names another format or a version this Truestar does not read, a line is malformed, out of order or of an unknown kind, or the model file defines no get_replay_model()."),
+    "TS2741": (ERROR, "agentlog_contract_differs",
+               "The agent log was made under another contract than this process: another kernel set ID, other bit settings (effective ID) or another Truestar version; replay is refused before any step runs unless compare_anyway is given."),
+    "TS2742": (ERROR, "agentlog_model_differs",
+               "The model given for replay is not the logged model: its weights sha256, config, executor or dtype differ from the log header; replay is refused unless compare_anyway is given."),
+    "TS2743": (ERROR, "agentlog_tampered",
+               "A step of the agent log does not hold together: its stored output bytes do not match their sha256, or its chain hash does not follow from the header and the steps before it (a byte edited, a step removed or reordered). The message names the step."),
+    "TS2744": (ERROR, "agentlog_reply_differs",
+               "A model call rerun here gave other reply bytes than the log holds (another token, other logprob bits or other output tensor bits); the report names the first divergent step and where in the reply it differs."),
+    "TS2745": (ERROR, "agentlog_agent_diverged",
+               "On a program replay the agent asked for another call than the log holds at that step: another kind of call, another model request, another tool or other tool arguments, a call past the last step, or it stopped before the last step."),
+    "TS2746": (INFO, "agentlog_reproduced",
+               "The agent log holds together and, when a model was given, every model call rerun here gave the logged reply bytes; tool outputs came from the log."),
+    # zero spread eval mode (truestar evalcert spread, docs/REPLAY.md), TS2750 to TS2759
+    "TS2750": (INFO, "eval_spread_zero",
+               "Every pass of the eval (each run at each batch size, the torch seed set before each) gave the same output bits for every sample: the spread of every metric is exactly 0."),
+    "TS2751": (ERROR, "eval_spread_nonzero",
+               "Passes of the eval gave different output bits: the report names the first sample that moved with its run and batch size, how many samples moved, and the spread of every metric."),
+    # numerics receipts, ML-BOM and SPDX AI profile (truestar attest numerics|mlbom|spdx, docs/ATTEST.md), TS2780 to TS2799
+    "TS2780": (ERROR, "numerics_bound_exceeded",
+               "truestar attest numerics ran the artifact and an output's relative error against the float64 reference (per output, against its largest float64 magnitude) is above the bound, or an output could not be compared; the receipt was still signed, with verdict FAIL."),
+    "TS2781": (ERROR, "mlbom_not_an_artifact",
+               "An ML-BOM or SPDX element was asked for a file that is not a Truestar artifact: no TRUESTAR magic, a failed file checksum, or a header that is not JSON or holds no program."),
+    "TS2782": (ERROR, "numerics_receipt_other_model",
+               "The numerics receipt given with --numerics verifies, but it names a model artifact with another sha256 than the file the BOM or SPDX element is written for."),
+    "TS2783": (ERROR, "spdx_not_ai_document",
+               "The input is not an SPDX 3.0.1 JSON-LD document (the 3.0.1 context and an @graph list) nor an ai_AIPackage element, or it holds no ai_AIPackage element."),
+    "TS2784": (ERROR, "spdx_aipackage_incomplete",
+               "An ai_AIPackage element lacks a field the SPDX 3.0.1 AI profile makes required (spdxId, creationInfo, name, releaseTime, suppliedBy, downloadLocation, packageVersion, primaryPurpose), or holds a value of the wrong form (an enumeration value, string list, DictionaryEntry or date time)."),
+    # serve receipts: per request conditions and their scope from docs/BITS_SCOPE.md (truestar.serve.receipt,
+    # docs/SERVE.md), TS2760 to TS2779
+    "TS2760": (ERROR, "serve_receipt_unreadable",
+               "A serve receipt is refused: the file is not JSON, holds no receipt (a response body keeps it under truestar.receipt), names another receipt schema, lacks a field, or names a condition this Truestar does not know."),
+    "TS2761": (ERROR, "serve_receipt_edited",
+               "A serve receipt's digest is not the sha256 of its schema, conditions, identity and output: the receipt was edited after the server wrote it."),
+    "TS2762": (INFO, "serve_receipts_same_bits",
+               "Two serve receipts of the same weights and request have the same output bits (tokens, logprobs, top logprobs); the conditions that differ between them are listed with their docs/BITS_SCOPE.md verdicts."),
+    "TS2763": (ERROR, "serve_receipt_unexplained_difference",
+               "Two serve receipts of the same weights and request have different output bits although every differing condition is one docs/BITS_SCOPE.md marks as keeping the bits, or none differs: a measured scope row does not hold here."),
+    "TS2764": (WARNING, "serve_receipt_difference_outside_scope",
+               "Two serve receipts of the same weights and request have different output bits, and the conditions that differ include some outside the measured scope of docs/BITS_SCOPE.md (the bits change, not measured, no promise, or does not apply); those are named as the explanation."),
+    "TS2765": (ERROR, "serve_receipts_not_comparable",
+               "Two serve receipts name different weights or different requests (prompt, limits, sampling or stops), so their outputs are not expected to be equal and no serving condition explains a difference."),
+    "TS2766": (ERROR, "serve_receipt_unfinished",
+               "A serve receipt was asked for a request that has not finished, failed, or was never submitted to an engine: there is no final output to put in it."),
+    "TS2720": (WARNING, "renamed_spelling",
+               "An old spelling was used: the `--json PATH` flag (now `--json-out PATH`) or the old progress switch, now TRUESTAR_LOG (`truestar switches` names it). It still works in this release and is removed in the next one."),
+    "TS2721": (ERROR, "sandbox_refused",
+               "The sandbox profile (`truestar --sandbox`) refused an action: a network connection or name lookup to another machine, a write outside the working directory, or a GPU request."),
+    "TS2722": (ERROR, "sandbox_timeout",
+               "The command ran past the sandbox profile's wall clock cap (`truestar --sandbox`, 900 s unless `--sandbox=SECONDS` sets another) and was stopped."),
 }
 
 

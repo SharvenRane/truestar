@@ -39,7 +39,7 @@ vexp32 and gelu32 with the scalar expressions on 1e6 each (12.6e6 float64 inputs
 the 2^32 float32 inputs for vexp32 and gelu32 in the slow tier), and the generated kernels with and
 without it; tests/test_cpu_math.py checks cpu_math against mpmath.
 
-Gated by cpu_backend.vexp_enabled(): every 64 bit x86 and arm machine. TRUESTAR_CPU_VEXP=0 turns it
+Gated by cpu_backend.vexp_enabled(): every 64 bit x86 and arm machine. cpu_backend.VEXP = False turns it
 off (the generated kernels then call the scalar cpu_math.exp in the loop: the same bits).
 """
 
@@ -60,7 +60,7 @@ EPS = 2.0 ** -64         # bound on |exp(x) / 2^n - (H + L)| of cpu_math.exp_cor
 
 def enabled() -> bool:
     """The generated kernels use vexp (cpu_backend.vexp_enabled: 64 bit x86 or arm,
-    TRUESTAR_CPU_VEXP not 0)."""
+    cpu_backend.VEXP on)."""
     from .cpu_backend import vexp_enabled
     return vexp_enabled()
 

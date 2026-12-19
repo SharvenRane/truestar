@@ -18,7 +18,7 @@ port) are in docs/PORT_ENGINES.md: `truestar port ref.py gguf:model.gguf`, `jax:
 ```
 truestar port reference_model.py candidate_model.py
 truestar port reference_model.py candidate_model.py --format agent    # JSON for coding agents
-truestar port reference_model.py candidate_model.py --json port.json  # also save the JSON
+truestar port reference_model.py candidate_model.py --json-out port.json  # also save the JSON
 ```
 
 `reference_model.py` defines `get_model()` and `get_inputs()` (optionally `get_kwargs()`), as for

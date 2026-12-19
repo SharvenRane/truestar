@@ -127,7 +127,7 @@ Reading it:
 
 ## Results: ops rows and train steps
 
-**Pending, Modal exhausted.** The ops run (`remote-ops`, every row and all six tools) ran for 41
+**Pending on the L4, Modal exhausted (five rows now measured on the L40S, below).** The ops run (`remote-ops`, every row and all six tools) ran for 41
 minutes on an L4 on 2026-11-27 and was stopped from the Modal CLI before it returned, and the Modal
 free credit then ran out, so no timed ops row exists yet. The harness now prints each finished row as
 a `ROW_JSON` line that `remote-ops` streams home as it happens, so a run stopped midway keeps every
@@ -146,6 +146,70 @@ Verification only, no timing claimed: smoke runs on the shared RTX 5070 Ti while
 The matmul row is the whole point in miniature: PyTorch's deterministic flags, Inductor's
 deterministic mode, and Truestar's default all leave the row dependent on the batch; only Truestar's
 `deterministic=True` makes it batch invariant.
+
+## Results: L40S, 2026-12-16 (row 05-25, dev record)
+
+The ranking GPU, clocks locked at 1500 MHz, torch 2.15.0+cu132, Triton 3.9.0, commit d8ce4bbb6, run by
+`scripts/bench_determinism.py ops` and `decode` on the box itself (not through Modal). Raw:
+[data/owed07/determinism_ops_l40s.json](data/owed07/determinism_ops_l40s.json),
+[data/owed07/determinism_decode_l40s.json](data/owed07/determinism_decode_l40s.json).
+
+Ops rows, 21 rounds, tools interleaved. The run hit its 100 minute cap during the max-autotune
+compiles of the resnet18 bfloat16 row, so that row and the two train steps are missing. All five
+finished rows are shown, the losses included.
+
+| row | tool | median ms (p10 to p90) | run to run | batch invariant | float64 max rel |
+|---|---|---|---|---|---|
+| MLP fp32, batch 512 | torch eager | 1.018 (0.962 to 1.049) | yes | **no** | 1.1e-06 |
+| | torch eager det | 1.011 (0.967 to 1.052) | yes | **no** | 1.1e-06 |
+| | compile max-autotune | 1.074 (1.018 to 1.114) | yes | **no** | 9.8e-07 |
+| | compile max-autotune det | 1.067 (1.024 to 1.114) | yes | **no** | 9.8e-07 |
+| | truestar default | 0.898 (0.897 to 0.898) | yes | yes | 3.3e-06 |
+| | truestar det | 1.176 (1.175 to 1.177) | yes | yes | 9.5e-07 |
+| MLP bf16, batch 512 | torch eager | 0.182 (0.182 to 0.182) | yes | **no** | 5.0e-03 |
+| | torch eager det | 0.182 (0.182 to 0.183) | yes | **no** | 5.0e-03 |
+| | compile max-autotune | 0.183 (0.182 to 0.183) | yes | **no** | 5.2e-03 |
+| | compile max-autotune det | 0.194 (0.194 to 0.195) | yes | **no** | 5.0e-03 |
+| | truestar default | 0.177 (0.177 to 0.177) | yes | yes | 3.7e-03 |
+| | truestar det | 0.191 (0.191 to 0.191) | yes | yes | 3.7e-03 |
+| TransformerEncoderLayer fp32, batch 32 | torch eager | 2.632 (2.628 to 2.633) | yes | **no** | 3.3e-07 |
+| | torch eager det | 2.668 (2.666 to 2.671) | yes | **no** | 3.3e-07 |
+| | compile max-autotune | 2.686 (2.683 to 2.688) | yes | **no** | 3.3e-07 |
+| | compile max-autotune det | 2.720 (2.716 to 2.722) | yes | **no** | 3.3e-07 |
+| | truestar default | 2.006 (1.964 to 2.079) | yes | yes | 3.3e-07 |
+| | truestar det | 2.074 (2.074 to 2.077) | yes | yes | 2.1e-07 |
+| TransformerEncoderLayer bf16, batch 32 | torch eager | 0.457 (0.456 to 0.460) | yes | **no** | 8.9e-03 |
+| | torch eager det | 0.490 (0.488 to 0.492) | yes | **no** | 8.9e-03 |
+| | compile max-autotune | 0.453 (0.452 to 0.456) | yes | **no** | 8.9e-03 |
+| | compile max-autotune det | 0.476 (0.473 to 0.479) | yes | **no** | 8.9e-03 |
+| | truestar default | 0.423 (0.415 to 0.432) | yes | yes | 7.4e-03 |
+| | truestar det | 0.420 (0.419 to 0.422) | yes | yes | 7.4e-03 |
+| resnet18 fp32, batch 32 | torch eager | 6.643 (6.639 to 6.650) | yes | **no** | 3.3e-07 |
+| | torch eager det | 7.276 (7.264 to 7.285) | yes | **no** | 3.7e-07 |
+| | compile max-autotune | 5.571 (5.565 to 5.578) | yes | **no** | 3.9e-07 |
+| | compile max-autotune det | 6.100 (6.096 to 6.105) | yes | **no** | 4.4e-07 |
+| | truestar default | 4.981 (4.973 to 4.988) | yes | yes | 8.3e-07 |
+| | truestar det | 4.973 (4.969 to 4.982) | yes | yes | 8.3e-07 |
+
+Every tool was run to run bitwise on this GPU; only the two Truestar modes were batch invariant (the
+first rows at batch 1 and 3 equal to the same rows inside the full batch). Truestar det against the
+best batch dependent tool: MLP fp32 0.86x (a loss: 1.176 ms against 1.011 ms), MLP bf16 0.95x, TEL fp32
+1.27x, TEL bf16 1.08x, resnet18 fp32 1.12x.
+
+Decode (the model of the Modal L4 section, prompt 32, 64 new tokens, 20 reps; vLLM and SGLang not run
+on this box):
+
+| method | dtype | batch | ms per token step median (p10 to p90) | tokens/s | run to run | batch invariant | float64 tokens equal |
+|---|---|---|---|---|---|---|---|
+| truestar | float32 | 1 | 1.915 (1.913 to 1.917) | 522 | yes | yes | 8/8 |
+| truestar | float32 | 8 | 1.997 (1.993 to 2.000) | 4005 | yes | yes | 8/8 |
+| truestar | float32 | 32 | 2.336 (2.335 to 2.338) | 13697 | yes | yes | 8/8 |
+| eager:float32 | float32 | 1 | 3.098 (3.087 to 3.105) | 323 | yes | NO | 8/8 |
+| eager:float32 | float32 | 8 | 3.196 (3.180 to 3.236) | 2503 | yes | NO | 8/8 |
+| eager:float32 | float32 | 32 | 3.244 (3.224 to 3.270) | 9864 | yes | NO | 8/8 |
+| eager-det:float32 | float32 | 1 | 3.270 (3.266 to 3.278) | 306 | yes | NO | 8/8 |
+| eager-det:float32 | float32 | 8 | 3.369 (3.361 to 3.381) | 2375 | yes | NO | 8/8 |
+| eager-det:float32 | float32 | 32 | 3.419 (3.413 to 3.425) | 9360 | yes | NO | 8/8 |
 
 ## Rerun
 

@@ -10,7 +10,7 @@ code are Truestar's own.
 
 ```
 truestar orderprobe --op linear --n 512 --rows 128 --cols 128 --backends torch:cuda,truestar:cuda
-truestar orderprobe --case transformer --backends torch:cuda --json gpu_a.json
+truestar orderprobe --case transformer --backends torch:cuda --json-out gpu_a.json
 truestar orderprobe compare gpu_a.json gpu_b.json
 ```
 
@@ -117,7 +117,7 @@ math. That a 26 SM GPU picks a different split is **inferred, not measured here*
 were not available to this run. To settle it, run on each GPU
 
 ```
-truestar orderprobe --case transformer --backends torch:cuda --json <gpu>.json
+truestar orderprobe --case transformer --backends torch:cuda --json-out <gpu>.json
 truestar orderprobe compare rtx5070ti.json <gpu>.json
 ```
 

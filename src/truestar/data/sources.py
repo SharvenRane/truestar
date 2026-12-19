@@ -15,6 +15,7 @@ from typing import Any, Callable, List, Optional, Sequence, Tuple
 
 import numpy as np
 
+from .collate import _empty, in_slot
 from .errors import raise_
 
 
@@ -82,7 +83,18 @@ class ArraySource:
             A contiguous numpy array ``a[indices]``, or a tuple of them for several arrays.
         """
         idx = np.asarray(indices, dtype=np.int64)
-        return self._pack([np.ascontiguousarray(a[idx]) for a in self.arrays])
+        n = len(self)
+        if not in_slot() or idx.ndim != 1 or not len(idx) or idx.min() < -n or idx.max() >= n:
+            return self._pack([np.ascontiguousarray(a[idx]) for a in self.arrays])
+        # inside a worker filling a slot: gathered straight into the slot (see
+        # collate.set_allocator); indices are in range, so "wrap" is plain indexing without numpy's
+        # buffered copy for mode="raise"
+        parts = []
+        for a in self.arrays:
+            out = _empty((len(idx),) + a.shape[1:], a.dtype)
+            np.take(a, idx, axis=0, out=out, mode="wrap")
+            parts.append(out)
+        return self._pack(parts)
 
     def fingerprint(self) -> str:
         """A short hash of the layout of the arrays, not their contents.

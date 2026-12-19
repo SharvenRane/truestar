@@ -1,0 +1,176 @@
+{
+  "schema_version": 1,
+  "tool": "truestar",
+  "command": "migrate-check compare",
+  "truestar_version": "0.5.0",
+  "torch_version": "2.15.0+cu132",
+  "status": "ok",
+  "exit_code": 0,
+  "source": {
+    "torch": "2.15.0+rocm10.2.0",
+    "hip": "7.17.26434",
+    "cuda": null,
+    "device": "cuda",
+    "gpu": "AMD Instinct MI300X VF",
+    "vendor": "amd"
+  },
+  "target": {
+    "torch": "2.15.0+cu132",
+    "hip": null,
+    "cuda": "13.2",
+    "device": "cuda",
+    "gpu": "NVIDIA L40S",
+    "vendor": "nvidia"
+  },
+  "model_file": "examples/migrate/encoder.py",
+  "model_file_matches_record": true,
+  "comparable": true,
+  "eager": {
+    "outputs": [
+      {
+        "name": "output0",
+        "status": "different",
+        "shape": [
+          8,
+          64,
+          16
+        ],
+        "dtype": "bfloat16",
+        "n_diff": 848,
+        "numel": 8192,
+        "max_ulp": 29654,
+        "max_abs": 0.0078125,
+        "max_rel": 1.0191627358490567,
+        "first_index": [
+          0,
+          10,
+          2
+        ],
+        "a_value": -0.40625,
+        "b_value": -0.404296875,
+        "err_a": null,
+        "err_b": null,
+        "note": ""
+      }
+    ],
+    "outputs_identical": false,
+    "modules_changed": 7,
+    "modules": 18,
+    "first_changed": {
+      "key": "blocks.0.n1#0",
+      "name": "blocks.0.n1",
+      "type": "LayerNorm",
+      "leaf": true,
+      "class": "noise",
+      "own": true,
+      "isolated": true,
+      "method": "replay",
+      "rel_err": 5.293193952381073e-09,
+      "max_abs": 9.5367431640625e-07,
+      "nonfinite_mismatch": false,
+      "shape_mismatch": false,
+      "noise_band": 0.04,
+      "precision_band": null,
+      "exact_recorded_rel_err": 0.001663259995077169,
+      "exact_current_rel_err": 0.0016632599950772615,
+      "error": null,
+      "ulp": [
+        {
+          "name": "out0",
+          "status": "different",
+          "shape": [
+            8,
+            64,
+            64
+          ],
+          "dtype": "bfloat16",
+          "n_diff": 1,
+          "numel": 32768,
+          "max_ulp": 1,
+          "max_abs": 9.5367431640625e-07,
+          "max_rel": 0.004,
+          "first_index": [
+            2,
+            3,
+            20
+          ],
+          "a_value": -0.0002384185791015625,
+          "b_value": -0.00023746490478515625,
+          "err_a": null,
+          "err_b": null,
+          "note": ""
+        }
+      ],
+      "bound": {
+        "source": "inside",
+        "target": "inside",
+        "verdict": "benign"
+      }
+    },
+    "blamed_op": null,
+    "classes": {
+      "identical": 8,
+      "noise": 7,
+      "precision": 0,
+      "divergent": 0,
+      "unchecked": 0,
+      "weights_differ": 0,
+      "inherited": 3
+    },
+    "leaf_verdicts": {
+      "benign": 7
+    },
+    "unjudged": [],
+    "leaves_judged": 7,
+    "leaves_changed": 7,
+    "defects": [],
+    "blamed_module": {
+      "key": "blocks.0.n1#0",
+      "name": "blocks.0.n1",
+      "type": "LayerNorm",
+      "leaf": true,
+      "class": "noise",
+      "own": true,
+      "isolated": true,
+      "method": "replay",
+      "rel_err": 5.293193952381073e-09,
+      "max_abs": 9.5367431640625e-07,
+      "nonfinite_mismatch": false,
+      "shape_mismatch": false,
+      "noise_band": 0.04,
+      "precision_band": null,
+      "exact_recorded_rel_err": 0.001663259995077169,
+      "exact_current_rel_err": 0.0016632599950772615,
+      "error": null
+    }
+  },
+  "truestar": {
+    "mode_source": "same_bits",
+    "mode_target": "same_bits",
+    "same_bits": true,
+    "outputs": [
+      {
+        "name": "output0",
+        "status": "identical",
+        "shape": [
+          8,
+          64,
+          16
+        ],
+        "dtype": "bfloat16",
+        "n_diff": 0,
+        "numel": 8192,
+        "max_ulp": null,
+        "max_abs": null,
+        "max_rel": null,
+        "first_index": null,
+        "a_value": null,
+        "b_value": null,
+        "err_a": null,
+        "err_b": null,
+        "note": ""
+      }
+    ]
+  },
+  "cannot_judge": []
+}

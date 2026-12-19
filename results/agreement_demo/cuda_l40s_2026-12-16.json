@@ -1,0 +1,35 @@
+{
+ "check": [
+  {
+   "backend": "cuda",
+   "codes": [
+    "TS010",
+    "TS013"
+   ],
+   "module": "fc2",
+   "module_error": 0.22596881023623322,
+   "op": "agreement_demo.tiled_linear.default",
+   "status": "divergent",
+   "threshold": 0.0001
+  }
+ ],
+ "check_s": 0.18804015299997445,
+ "fixed": false,
+ "hashes_agree": true,
+ "platform": "Linux-7.0.0-1018-aws-x86_64-with-glibc2.39",
+ "processor": "x86_64",
+ "runs": [
+  {
+   "device": "cuda:0",
+   "forward_s": 0.0034850160000132746,
+   "hash_s": 0.00013804200011691137,
+   "run": "cuda:0 (NVIDIA L40S)",
+   "sha256": "81fc389601180fc8607b3f4252d5729ce407a5cd6900feadb3b1a821776bce9b",
+   "threads": 4
+  }
+ ],
+ "schema": "truestar.agreement_demo/1",
+ "torch": "2.15.0+cu132",
+ "truestar": "0.5.0",
+ "when": "2026-12-17T02:00:33+0000"
+}

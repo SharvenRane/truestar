@@ -1,0 +1,248 @@
+{
+ "what": "erf and tanh inputs of synthetic GELUs the fast pairs do not certify (tests/test_gelu_recount.py)",
+ "how": "16 draws of 524,288 float32 pre activations, normal with standard deviation 2 (numpy default_rng(draw)); erf argument x / RN32(sqrt 2), tanh argument RN32(sqrt(2 / pi)) (x + 0.044715 x x x) in float32; the generated Triton pairs and _ro_sure through kernel/pairmirror.py; computed on an E2B CPU sandbox, run cf68f373e/cert1, 2026-12-16",
+ "inputs_per_draw": 524288,
+ "std": 2.0,
+ "bounds": {
+  "erf": {
+   "fast": 2.2737367544323206e-13,
+   "derived": 4.263256414560601e-14
+  },
+  "tanh": {
+   "fast": 2.2737367544323206e-13,
+   "derived": 7.105427357601002e-14
+  }
+ },
+ "draws": [
+  {
+   "draw": 0,
+   "erf": {
+    "live": 521735,
+    "fast": 1,
+    "derived": 1
+   },
+   "tanh": {
+    "live": 520669,
+    "fast": 5,
+    "derived": 2
+   }
+  },
+  {
+   "draw": 1,
+   "erf": {
+    "live": 521821,
+    "fast": 6,
+    "derived": 2
+   },
+   "tanh": {
+    "live": 520729,
+    "fast": 6,
+    "derived": 2
+   }
+  },
+  {
+   "draw": 2,
+   "erf": {
+    "live": 521828,
+    "fast": 4,
+    "derived": 0
+   },
+   "tanh": {
+    "live": 520720,
+    "fast": 6,
+    "derived": 3
+   }
+  },
+  {
+   "draw": 3,
+   "erf": {
+    "live": 521813,
+    "fast": 4,
+    "derived": 1
+   },
+   "tanh": {
+    "live": 520734,
+    "fast": 3,
+    "derived": 1
+   }
+  },
+  {
+   "draw": 4,
+   "erf": {
+    "live": 521845,
+    "fast": 5,
+    "derived": 2
+   },
+   "tanh": {
+    "live": 520759,
+    "fast": 2,
+    "derived": 1
+   }
+  },
+  {
+   "draw": 5,
+   "erf": {
+    "live": 521912,
+    "fast": 2,
+    "derived": 0
+   },
+   "tanh": {
+    "live": 520797,
+    "fast": 3,
+    "derived": 2
+   }
+  },
+  {
+   "draw": 6,
+   "erf": {
+    "live": 521868,
+    "fast": 2,
+    "derived": 0
+   },
+   "tanh": {
+    "live": 520740,
+    "fast": 0,
+    "derived": 0
+   }
+  },
+  {
+   "draw": 7,
+   "erf": {
+    "live": 521861,
+    "fast": 3,
+    "derived": 0
+   },
+   "tanh": {
+    "live": 520787,
+    "fast": 3,
+    "derived": 0
+   }
+  },
+  {
+   "draw": 8,
+   "erf": {
+    "live": 521841,
+    "fast": 4,
+    "derived": 2
+   },
+   "tanh": {
+    "live": 520757,
+    "fast": 3,
+    "derived": 2
+   }
+  },
+  {
+   "draw": 9,
+   "erf": {
+    "live": 521812,
+    "fast": 3,
+    "derived": 0
+   },
+   "tanh": {
+    "live": 520774,
+    "fast": 3,
+    "derived": 1
+   }
+  },
+  {
+   "draw": 10,
+   "erf": {
+    "live": 521762,
+    "fast": 4,
+    "derived": 0
+   },
+   "tanh": {
+    "live": 520665,
+    "fast": 4,
+    "derived": 2
+   }
+  },
+  {
+   "draw": 11,
+   "erf": {
+    "live": 521913,
+    "fast": 1,
+    "derived": 0
+   },
+   "tanh": {
+    "live": 520758,
+    "fast": 4,
+    "derived": 0
+   }
+  },
+  {
+   "draw": 12,
+   "erf": {
+    "live": 521910,
+    "fast": 2,
+    "derived": 0
+   },
+   "tanh": {
+    "live": 520808,
+    "fast": 4,
+    "derived": 3
+   }
+  },
+  {
+   "draw": 13,
+   "erf": {
+    "live": 521834,
+    "fast": 8,
+    "derived": 1
+   },
+   "tanh": {
+    "live": 520734,
+    "fast": 3,
+    "derived": 1
+   }
+  },
+  {
+   "draw": 14,
+   "erf": {
+    "live": 521855,
+    "fast": 2,
+    "derived": 0
+   },
+   "tanh": {
+    "live": 520820,
+    "fast": 0,
+    "derived": 0
+   }
+  },
+  {
+   "draw": 15,
+   "erf": {
+    "live": 521870,
+    "fast": 2,
+    "derived": 0
+   },
+   "tanh": {
+    "live": 520851,
+    "fast": 5,
+    "derived": 0
+   }
+  }
+ ],
+ "summary": {
+  "erf": {
+   "fast": {
+    "total": 53,
+    "per_draw": 3.31
+   },
+   "derived": {
+    "total": 9,
+    "per_draw": 0.56
+   }
+  },
+  "tanh": {
+   "fast": {
+    "total": 54,
+    "per_draw": 3.38
+   },
+   "derived": {
+    "total": 20,
+    "per_draw": 1.25
+   }
+  }
+ }
+}

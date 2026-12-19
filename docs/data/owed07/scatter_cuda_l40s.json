@@ -1,0 +1,73 @@
+{
+ "label": "dev record, not a ranking number",
+ "gpu": "NVIDIA L40S",
+ "torch": "2.15.0+cu132",
+ "reps": 30,
+ "rows": [
+  {
+   "V": 32768,
+   "H": 768,
+   "M": 2048,
+   "form": "rows",
+   "truestar_ms": 0.6781754999565237,
+   "torch_atomic_ms": 0.34722300000566975,
+   "torch_deterministic_ms": 0.5398970000101144,
+   "over_atomic": 0.5119957887418956,
+   "over_deterministic": 0.7961021889536352,
+   "repeat_same_bits": true,
+   "max_abs_err_vs_float64": 3.5762786865234375e-07
+  },
+  {
+   "V": 32768,
+   "H": 768,
+   "M": 8192,
+   "form": "rows",
+   "truestar_ms": 1.3324610000040593,
+   "torch_atomic_ms": 0.39695949999440927,
+   "torch_deterministic_ms": 0.6052895000152603,
+   "over_atomic": 0.297914535579803,
+   "over_deterministic": 0.4542643274462939,
+   "repeat_same_bits": true,
+   "max_abs_err_vs_float64": 6.854534149169922e-07
+  },
+  {
+   "V": 32768,
+   "H": 1024,
+   "M": 16384,
+   "form": "rows",
+   "truestar_ms": 2.3340039999766304,
+   "torch_atomic_ms": 0.6768759999431495,
+   "torch_deterministic_ms": 0.9201764999602347,
+   "over_atomic": 0.2900063581510258,
+   "over_deterministic": 0.3942480389791312,
+   "repeat_same_bits": true,
+   "max_abs_err_vs_float64": 7.152557373046875e-07
+  },
+  {
+   "V": 32768,
+   "H": 512,
+   "M": 32768,
+   "form": "rows",
+   "truestar_ms": 3.7974030000214043,
+   "torch_atomic_ms": 0.3919045000202459,
+   "torch_deterministic_ms": 0.4816309999569057,
+   "over_atomic": 0.10320329446678082,
+   "over_deterministic": 0.12683167942780657,
+   "repeat_same_bits": true,
+   "max_abs_err_vs_float64": 1.3485550880432129e-06
+  },
+  {
+   "V": 32768,
+   "H": 64,
+   "M": 32768,
+   "form": "rows",
+   "truestar_ms": 3.5224519999701442,
+   "torch_atomic_ms": 0.04633099996453893,
+   "torch_deterministic_ms": 0.1746740000498903,
+   "over_atomic": 0.013153053601562669,
+   "over_deterministic": 0.0495887523950279,
+   "repeat_same_bits": true,
+   "max_abs_err_vs_float64": 9.5367431640625e-07
+  }
+ ]
+}

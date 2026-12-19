@@ -75,7 +75,7 @@ def load(path: str) -> dict:
     """Read a fingerprint JSON file; a file of the first cross chip script is converted to the current schema.
 
     Args:
-        path: the JSON file written by ``truestar fingerprint --json``.
+        path: the JSON file written by ``truestar fingerprint --json-out``.
 
     Returns:
         The fingerprint document as a dict.

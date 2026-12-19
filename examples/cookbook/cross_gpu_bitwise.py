@@ -3,7 +3,7 @@
     python examples/cookbook/cross_gpu_bitwise.py        # CPU, about 2 s
     python examples/cookbook/cross_gpu_bitwise.py A.json B.json
 
-`truestar fingerprint --json fp.json` on a GPU hashes the raw output bytes of a few fixed models
+`truestar fingerprint --json-out fp.json` on a GPU hashes the raw output bytes of a few fixed models
 (same weight and input hashes everywhere) for Truestar's compiled executor in deterministic mode,
 and for eager PyTorch as the baseline. This script compares two such files. Without arguments it
 reads the two committed in docs/cross_chip/: an RTX 5070 Ti (Blackwell, Windows) and a Tesla T4

@@ -54,6 +54,14 @@ def rel(a, b):
     return (a[fin] - b[fin]).abs().max().item() / max(b[fin].abs().max().item(), 1e-300)
 
 
+@pytest.fixture(autouse=True)
+def _no_images(monkeypatch):
+    """Every call here must be checked where it runs: a program image (compiler/image.py) of a shared
+    compile cache answers a first call without building the plan, so a deliberately broken rule
+    would never be lowered and a check never run."""
+    monkeypatch.setenv("TRUESTAR_IMAGES", "0")
+
+
 @pytest.fixture
 def on(monkeypatch):
     """on("gpu") / on("cpu"): where every check's float64 reference runs."""

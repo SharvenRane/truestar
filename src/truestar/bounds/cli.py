@@ -21,6 +21,7 @@ import math
 import os
 import sys
 from typing import Any, Dict, List, Optional
+from ..outflags import add_json_out as _add_json_out
 
 EXIT_USAGE = 2
 
@@ -50,14 +51,14 @@ def add_parser(sub) -> None:
     c.add_argument("--eps", default="0,1e-4,1e-3,1e-2", help="comma separated radii for the widths (default "
                                                               "0,1e-4,1e-3,1e-2)")
     c.add_argument("--samples", type=int, default=256, help="random points per centre and radius (corners on top)")
-    c.add_argument("--json", dest="json_path", help="also write the JSON here")
+    _add_json_out(c, help="also write the JSON here")
     c.add_argument("--format", choices=("text", "agent"), default="text",
                    help="text: a report for people; agent: one JSON document on stdout (docs/AGENT_INTERFACE.md)")
     s = bs.add_parser("slopes", help="sweep K for every bounded tier claim and fit the log log slope")
     s.add_argument("--claims", default=None, help="comma separated claim names (default all)")
     s.add_argument("--trials", type=int, default=6, help="trials per K (the largest error is kept)")
     s.add_argument("--no-round-once", action="store_true", help="skip the round once claims (they need mpmath)")
-    s.add_argument("--json", dest="json_path", help="also write the JSON here")
+    _add_json_out(s, help="also write the JSON here")
     s.add_argument("--format", choices=("text", "agent"), default="text",
                    help="text: a report for people; agent: one JSON document on stdout (docs/AGENT_INTERFACE.md)")
 

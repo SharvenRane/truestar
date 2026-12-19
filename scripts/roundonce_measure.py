@@ -6,6 +6,7 @@
     PYTHONPATH=src python scripts/roundonce_measure.py native    # torch CPU vs CUDA float32
     PYTHONPATH=src python scripts/roundonce_measure.py kernels   # Triton vs numba vs torch bits
     PYTHONPATH=src python scripts/roundonce_measure.py speed     # elements per second on CUDA
+    PYTHONPATH=src python scripts/roundonce_measure.py trig      # cos and sin, CPU only, |x| <= 2^24
 
 Every subcommand merges its numbers into docs/data/roundonce_results.json. The mpmath reference
 (tests/roundonce_ref.py) runs in a process pool on the CPU; the GPU runs are short chunks.
@@ -31,7 +32,7 @@ import roundonce_ref as ref  # noqa: E402
 
 RESULTS = os.path.join(ROOT, "docs", "data", "roundonce_results.json")
 CACHE = os.environ.get("ROUNDONCE_CACHE", os.path.join(os.environ.get("TEMP", "/tmp"), "roundonce_cache"))
-FUNCS = ("exp", "log", "tanh", "erf", "rsqrt", "sigmoid", "expm1")
+FUNCS = ("exp", "log", "tanh", "erf", "rsqrt", "sigmoid", "expm1")   # cos, sin: the trig command (CPU)
 
 
 def save(section: str, data):
@@ -159,6 +160,8 @@ THRESH = {
     "rsqrt": [1.0, 4.0, 0.25, 1.1754944e-38, 1.4e-45, 3.4028235e38, 2.0],
     "sigmoid": [0.0, 16.635532, -87.33654, -103.27893, -103.97208, 88.72283, 1e-4],
     "expm1": [0.0, 0.5, -0.5, 1e-4, 88.72283, -17.32868, -38.0, 0.34657359, 1e-8],
+    "cos": [0.0, 2.4414062e-4, 0.78539819, 1.5707964, 3.1415927, 4.712389, 6.2831855, 355.0, 16777216.0],
+    "sin": [0.0, 2.4414062e-4, 0.78539819, 1.5707964, 3.1415927, 4.712389, 6.2831855, 355.0, 16777216.0],
 }
 
 
@@ -503,16 +506,110 @@ def cmd_speed(a):
     save("speed_cuda", out)
 
 
+# ---------------------------------------------------------------------------- cos and sin on the CPU
+
+def _ref_fmt_chunk(args):
+    name, xs, fmts = args
+    return [ref.reference(name, x, f) for x, f in zip(xs, fmts)]
+
+
+def _trig_chunk(args):
+    """One chunk of float32 bit patterns [lo, hi) with sign s: (inputs within the bound B of a float32
+    rounding midpoint, live input count, smallest |x - k pi/2| / |x| seen as float64)."""
+    name, lo, hi, s, B = args
+    import torch
+    torch.set_num_threads(1)
+    from truestar.kernel import roundonce as R
+    bits = torch.arange(lo, hi, dtype=torch.int64) | (s << 31)
+    x = (bits - (bits >= (1 << 31)).to(torch.int64) * (1 << 32)).to(torch.int32).view(torch.float32)
+    y = R.value64(name, x)
+    r = R.round_to(y, torch.float32).to(torch.float64)
+    ok = torch.isfinite(y) & (y.abs() > 2.0 ** -1000) & (x.abs() <= R.TRIG_MAX)
+    d = _midpoint_distance(torch, y, r)
+    # also every result below 2^-14 in size with |x| > 3/4: x next to a nonzero multiple of pi/2, where
+    # the reduction cancels most and the sampled bound is least representative; mpmath settles each one
+    f = ok & ((d <= B) | ((y.abs() < 2.0 ** -14) & (x.abs() > 0.75)))
+    return x[f].numpy().copy(), int(ok.sum())
+
+
+def cmd_trig(a):
+    """cos and sin (ROADMAP 05-27a) on the CPU, no GPU needed: the float64 error on a float32 sample
+    against mpmath, then every float32 input with |x| <= TRIG_MAX (both signs) through value64, the
+    inputs within B = max(16 x the sampled error, 2^-50) of a float32 rounding midpoint checked
+    against mpmath, and the float16 / bfloat16 inputs exhaustively against mpmath."""
+    import torch
+    from truestar.kernel import roundonce as R
+    workers = a.workers
+    out = {}
+    top = int(np.array([R.TRIG_MAX], dtype=np.float32).view(np.uint32)[0])     # 0x4B800000
+    for name in (a.only or ("cos", "sin")):
+        t0 = time.time()
+        xs = f32_sample(name)
+        xs = xs[np.abs(xs.astype(np.float64)) <= R.TRIG_MAX]
+        g = np.random.default_rng(5)
+        # RoPE angles: positions times frequencies 10000^(-2i/d), rounded as float32 products
+        pos = g.integers(0, 1 << 20, 20000).astype(np.float32)
+        inv = (10000.0 ** (-np.arange(0, 64, 2) / 64.0)).astype(np.float32)
+        xs = np.unique(np.concatenate([xs, (pos[:, None] * inv[None, g.integers(0, 32, 1)]).ravel()]))
+        v = R.value64(name, torch.from_numpy(xs.copy())).numpy()
+        rel = np.array(pool_map(_relerr_chunk, name, [xs.astype(np.float64).tolist(), v.tolist()], workers))
+        live = np.isfinite(v) & (np.abs(v) > 2.0 ** -1000)
+        rr = rel[live & np.isfinite(rel)]
+        emax = float(rr.max())
+        worst = float(xs[int(np.argmax(np.where(live & np.isfinite(rel), rel, -1)))])
+        B = max(16 * emax, 2.0 ** -50)
+        tsample = time.time() - t0
+        t0 = time.time()
+        step = 1 << 22
+        jobs = [(name, lo, min(lo + step, top + 1), s, B) for s in (0, 1) for lo in range(0, top + 1, step)]
+        flagged, n_live = [], 0
+        with ProcessPoolExecutor(max_workers=workers) as ex:
+            for fl, n in ex.map(_trig_chunk, jobs):
+                flagged.append(fl)
+                n_live += n
+        fl = np.concatenate(flagged) if flagged else np.zeros(0, np.float32)
+        tsweep = time.time() - t0
+        refv = np.array(pool_map(_ref_fmt_chunk, name, [fl.astype(np.float64).tolist(), ["float32"] * len(fl)],
+                                 workers)) if len(fl) else np.zeros(0)
+        got = R.apply(name, torch.from_numpy(fl.copy())).to(torch.float64).numpy()
+        mism = ~same_bits(got, refv)
+        small = {}
+        for fmt in ("float16", "bfloat16"):
+            x16 = all16(torch, fmt)
+            r16 = np.array(pool_map(_ref_fmt_chunk, name, [x16.to(torch.float64).numpy().tolist(), [fmt] * 65536],
+                                    workers))
+            y16 = R.apply(name, x16)
+            small[fmt] = {"mismatch": int((~same_bits(y16.to(torch.float64).numpy(), r16)).sum()),
+                          "sha256_bits": hashlib.sha256(y16.view(torch.int16).numpy().tobytes()).hexdigest()}
+        rec = {"domain_abs_max": R.TRIG_MAX, "sample_n": int(len(xs)), "sample_max_rel": emax,
+               "sample_max_rel_in_2^-53": emax / 2.0 ** -53, "sample_worst_input": worst,
+               "bound_B": B, "live_inputs": n_live, "flagged": int(len(fl)),
+               "flag_rule": "midpoint distance <= B, or |y| < 2^-14 with |x| > 3/4",
+               "flagged_mismatch": int(mism.sum()),
+               "mismatch_inputs_hex": [float(v).hex() for v in fl[mism][:200]],
+               "mismatch_answers_hex": [float(v).hex() for v in refv[mism][:200]],
+               "small_exhaustive": small, "sample_seconds": round(tsample, 1),
+               "sweep_seconds": round(tsweep, 1), "workers": workers}
+        out[name] = rec
+        print(name, json.dumps(rec)[:3000], flush=True)
+    prev = {}
+    if os.path.exists(RESULTS):
+        prev = json.load(open(RESULTS, encoding="utf-8")).get("trig_cpu_sweep", {})
+    prev.update(out)
+    save("trig_cpu_sweep", prev)
+
+
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("cmd", choices=["small", "f32err", "sweep", "native", "roportable", "kernels", "speed"])
+    ap.add_argument("cmd", choices=["small", "f32err", "sweep", "native", "roportable", "kernels", "speed", "trig"])
+    ap.add_argument("--workers", type=int, default=16, help="trig: CPU processes")
     ap.add_argument("--only", nargs="*")
     ap.add_argument("--n", type=int, default=1 << 24)
     ap.add_argument("--first", type=int, default=0, help="native: first chunk of 2^24 inputs")
     ap.add_argument("--last", type=int, default=256, help="native: end chunk (exclusive)")
     a = ap.parse_args()
     {"small": cmd_small, "f32err": cmd_f32err, "sweep": cmd_sweep, "native": cmd_native,
-     "roportable": cmd_ro_portable, "kernels": cmd_kernels, "speed": cmd_speed}[a.cmd](a)
+     "roportable": cmd_ro_portable, "kernels": cmd_kernels, "speed": cmd_speed, "trig": cmd_trig}[a.cmd](a)
 
 
 if __name__ == "__main__":

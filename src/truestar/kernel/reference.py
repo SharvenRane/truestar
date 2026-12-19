@@ -108,7 +108,22 @@ _UNARY = {
     "round32": lambda x: x,     # where a fused float32 value would be stored: no rounding in float64
     # a rounding to 16 bits is the identity in the float64 reference (ir.ROUND_OPS)
     "rnd_bfloat16": lambda x: x, "rnd_float16": lambda x: x,
+    # a model's cast to float8 E4M3 is computed exactly (ir.EXACT_ROUND_OPS)
+    "rnd_float8_e4m3fn": lambda x: round_to_f8e4m3(x),
 }
+
+
+def round_to_f8e4m3(x):
+    """float64 array x rounded to float32 and then to float8 E4M3 FN, as float64, by the IR's cast
+    rule (ir/reference.py, ir.EXACT_ROUND_OPS): nearest even on 3 mantissa bits, a fixed spacing of
+    2**-9 below 2**-6, a finite value past 448 saturates to +-448, an infinity or NaN gives NaN."""
+    with np.errstate(over="ignore", invalid="ignore"):
+        f = np.asarray(x, dtype=np.float32).astype(np.float64)
+        a = np.minimum(np.abs(f), 448.0)                     # NaN stays NaN, inf saturates (put back below)
+        _, e = np.frexp(a)                                   # a = m 2**e with 0.5 <= m < 1
+        q = np.ldexp(1.0, np.maximum(e, -5) - 4)             # the E4M3 spacing at a
+        r = np.rint(a / q) * q                               # a / q and r * q are exact
+        return np.where(np.isfinite(f), np.copysign(r, f), np.nan)
 
 
 def round_to_16(x, dtype: str):
@@ -603,6 +618,8 @@ def _t_unary():
         "tanh": torch.tanh, "abs": torch.abs, "not": torch.logical_not, "erf": torch.erf,
         "cos": torch.cos, "sin": torch.sin, "expm1": torch.expm1, "round32": lambda x: x,
         "rnd_bfloat16": lambda x: x, "rnd_float16": lambda x: x,
+        "rnd_float8_e4m3fn": lambda x: torch.where(torch.isfinite(x), x.float().clamp(-448.0, 448.0).to(
+            torch.float8_e4m3fn).to(x.dtype), torch.full_like(x, math.nan)),
     }
 
 

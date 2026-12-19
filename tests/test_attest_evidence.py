@@ -331,3 +331,12 @@ def test_cli_wrap_kernel_manifest_with_base(tmp_path, capsys):
                  "--format", "agent"]) == 0
     doc = json.loads(capsys.readouterr().out)
     assert doc["verdict"] == "IDENTICAL" and doc["kind"] == "kernelset"
+
+
+def test_a_manifest_in_kernel_diffs_current_format_is_a_kernel_manifest():
+    """0.6 (doc shell checks, docs/ATTEST.md kernelset v1): kernel_diff writes FORMAT 2 and attest
+    accepted only format 1, so `truestar attest wrap head.json` refused every real manifest."""
+    kd = _kernel_diff_module()
+    man = dict(_kernel_manifest(), format=kd.FORMAT)
+    assert X.kind_of(man) == "kernelset" and X.kernelset_inconsistent(man) is None
+    assert X.kind_of(dict(man, format=99)) is None

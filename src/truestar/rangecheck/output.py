@@ -115,11 +115,11 @@ def report_text(rep: "RangeReport", top: int = 12) -> str:
         for s in causes[:top]:
             lines.append(_site_line(s, fmt))
         if len(causes) > top:
-            lines.append(f"  ... {len(causes) - top} more (all in --json / --format agent)")
+            lines.append(f"  ... {len(causes) - top} more (all in --json-out / --format json)")
         if carried:
             mods = sorted({s.where.module or "<model>" for s in carried})
             lines.append(f"  carried: {len(carried)} values in {len(mods)} module(s) from {mods[0]} to "
-                         f"{mods[-1]} stay out of range (listed in --json / --format agent)")
+                         f"{mods[-1]} stay out of range (listed in --json-out / --format json)")
     if rep.attempts:
         lines.append("")
         lines.append("remedies (verified by emulating the target):")

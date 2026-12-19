@@ -612,7 +612,7 @@ def test_quant_linear_spec_strings():
     _, _, scale, data = _int4_leaves()
     x = sh.seeded(3, KIN, seed=1)
     for spec, msg in (("int3:g7", "unknown format"), ("int4:g48", "INT4 group must be"),
-                      ("nvfp4", "the native model runs"), ("mxfp4", "the native model runs"),
+                      ("nvfp4", "scale must be torch.uint8"), ("mxfp4", "scale must be torch.uint8"),
                       ("int4:g128", "not a multiple of 128")):
         e = ref_raises(qlin, x, data, scale, spec, cls=FrontendShapeError, code="shape_mismatch")
         assert msg in str(e), (spec, str(e))

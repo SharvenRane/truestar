@@ -280,6 +280,28 @@ Example:
     print(text.splitlines()[0])
 ```
 
+### CheckReport.summary_rows
+
+method: `summary_rows(self)`
+
+```text
+One row per backend for a compact view: backend, status, the worst module error against its
+bound (the checked module with the largest error to threshold ratio), that module, the final output
+error and the codes.
+
+Returns:
+    A list of dicts with keys backend, status, worst_error, bound, worst_module, output_error, codes
+    (errors are floats or None).
+Example:
+    import torch
+    import truestar
+
+    torch.manual_seed(0)
+    rows = truestar.check(torch.nn.Linear(4, 2), torch.randn(3, 4), backends=["cpu"]).summary_rows()
+    assert rows[0]["backend"] == "cpu" and rows[0]["status"] == "ok"
+    print(rows[0]["worst_error"], rows[0]["bound"])
+```
+
 ## BackendResult
 
 class: `BackendResult(backend, status='ok', layers=<_HAS_DEFAULT_FACTORY_CLASS>, first_divergent=None, first_divergent_op=None, output=None, decisions=0, flips=0, tie_flips=0, repro_path=None, op_repro_path=None, notes=<_HAS_DEFAULT_FACTORY_CLASS>, error='', issues=<_HAS_DEFAULT_FACTORY_CLASS>, blame_source=None, stack=None, extra=<_HAS_DEFAULT_FACTORY_CLASS>, precision=None)`

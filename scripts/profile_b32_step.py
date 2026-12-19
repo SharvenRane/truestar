@@ -8,7 +8,7 @@ before its samples; a sample is G calls and one sync; median and p10 to p90 over
 
 * the replayed CUDA graph of the compiled step with the inputs already on the GPU, for the four
   combinations of the decode step fusions (TRUESTAR_DECODE_FUSION) and the row bucket tiles
-  (TRUESTAR_FROZEN_WALK), each compiled in this process under its own setting;
+  (kernel.triton_backend.FROZEN_WALK), each compiled in this process under its own setting;
 * the same step as the runner calls it (four small host tensors moved to the GPU per call);
 * the eager PyTorch step of the same module, and torch.compile(mode="max-autotune") of it with
   --compile.
@@ -29,7 +29,7 @@ import time
 
 import torch
 
-# name, TRUESTAR_DECODE_FUSION, TRUESTAR_FROZEN_WALK, TRUESTAR_NATIVE_INDEX_COPY, tile table (all
+# name, TRUESTAR_DECODE_FUSION, triton_backend.FROZEN_WALK, gather_native.NATIVE_INDEX_COPY, tile table (all
 # read while a variant is built and its graphs are recorded). A tile table is a JSON string for
 # TRUESTAR_BUCKET_TILES (written to a temp file) or "" for the built in table.
 NARROW = '{"ieee": {"1": [16, 64, 16, null, 3], "4": [16, 64, 16, null, 3], "8": [16, 64, 16, null, 3], ' \
@@ -138,8 +138,11 @@ def main():
             os.environ["TRUESTAR_BUCKET_TILES"] = tf.name
         else:
             os.environ.pop("TRUESTAR_BUCKET_TILES", None)
-        os.environ["TRUESTAR_DECODE_FUSION"], os.environ["TRUESTAR_FROZEN_WALK"] = fus, walk
-        os.environ["TRUESTAR_NATIVE_INDEX_COPY"] = icopy
+        from truestar.kernel import triton_backend as TB
+        os.environ["TRUESTAR_DECODE_FUSION"] = fus
+        TB.FROZEN_WALK = walk != "0"
+        from truestar.compiler import gather_native as GN
+        GN.NATIVE_INDEX_COPY = icopy != "0"
         K.clear_memory_cache()
         t0 = time.perf_counter()
         r = StepRunner(m, "cuda")
@@ -155,8 +158,8 @@ def main():
         print(f"built {name}: {time.perf_counter() - t0:.1f} s, {nk} kernels + {nl} library steps", flush=True)
         runners[name] = (r, kp, vp, nk, nl)
     os.environ.pop("TRUESTAR_DECODE_FUSION", None)
-    os.environ.pop("TRUESTAR_FROZEN_WALK", None)
-    os.environ.pop("TRUESTAR_NATIVE_INDEX_COPY", None)
+    TB.FROZEN_WALK = True
+    GN.NATIVE_INDEX_COPY = True
     os.environ.pop("TRUESTAR_BUCKET_TILES", None)
     eag = StepRunner(m, "eager-cuda")
     ekp, evp = kfill.cuda().clone(), vfill.cuda().clone()

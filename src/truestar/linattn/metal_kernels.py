@@ -47,9 +47,8 @@ def available() -> bool:
 def _bv(dk: int, dv: int) -> int:
     """Value columns per threadgroup: dv rounded up to a power of two, at most BV_CAP, halved until
     the state slice and the chunk tiles fit in threadgroup memory. A column of the state never mixes
-    with another, so the width changes no bits; TRUESTAR_METAL_LA_BV sets the cap for measurements."""
-    import os
-    cap = int(os.environ.get("TRUESTAR_METAL_LA_BV", str(BV_CAP)))
+    with another, so the width changes no bits; BV_CAP is the cap (tests set it for measurements)."""
+    cap = int(BV_CAP)
     bv = 4
     while bv < min(cap, dv):
         bv *= 2

@@ -304,7 +304,24 @@ It is the counterpart of checkpointing every layer with `torch.utils.checkpoint`
 46.55 MiB against 63.6 MiB for PyTorch eager checkpointed per layer, at 17.6 ms a step against
 11.8 ms without recompute (tests/test_recompute_alias.py).
 
-On the same day the 75% row read "gradients not bitwise equal". The cause was not the recompute: a
+Two changes of 2026-12-09 (PLAN_06 M4, the A2 Llama rows) lower that floor:
+
+* The pass first walks a call that keeps its inputs, the walk the budget check makes. In a training
+  step there the end of the step holds every new param and optimizer state beside the old ones, and
+  no recompute lowers that, so the pass used to stop while a call that donates its inputs (how the
+  lowest peak is used) still stored activations over its own peak. Now, at `memory_budget="min"`
+  only, the pass goes on lowering the donated peak and refuses any recompute that raises the first
+  one (`recompute.apply_recompute`, `floor`; tests/test_recompute_alias.py). Other budgets are planned
+  as before.
+* A linear cross entropy step of a program with a memory budget holds the logits of 256 rows at a
+  time instead of a block of them, and its Lumen weight gradient adds each 256 row chunk of the
+  split order into the gradient as it comes instead of holding every chunk's partial: the same
+  products in the same order, so the same bits (`fused_ce._work_rows`, `_dw_fold`). For the Llama
+  head of the A2 rows (8192 classes, d 512, 2048 rows) that is about 184 MiB less workspace. Where the
+  order would differ (a bias, a block Lumen does not take, a block that is not a whole number of
+  chunks) the step keeps the block (tests/test_linear_ce_low_memory.py).
+
+On 2026-12-06 the 75% row read "gradients not bitwise equal". The cause was not the recompute: a
 library slot step's later calls handed Lumen a left factor stored [K, M] in place, while its first
 call copied it to row order (library._km_copy), so a weight gradient with more than 256 rows summed
 in another order after the first call. The bound launch now makes the same copy
@@ -438,7 +455,7 @@ out = run([x])
 `build_train_step` outputs the loss, the global gradient norm and a non finite flag over every
 gradient. The norm and the flag read every weight gradient, so the compiled step stores each one,
 even though the optimizer update already runs in the epilogue of the kernel that computes it
-(`TRUESTAR_WGRAD_UPDATE`). With `monitor=False` (no loss scaler, no clipping: both read the norm or
+(`compiler.lower.WGRAD_UPDATE`). With `monitor=False` (no loss scaler, no clipping: both read the norm or
 the flag) the flag checks the loss alone and `grad_norm` is NaN (not computed); nothing else reads a
 weight gradient, so none is stored:
 

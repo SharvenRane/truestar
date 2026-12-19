@@ -1,0 +1,187 @@
+{
+ "gpu": "NVIDIA L40S",
+ "torch": "2.15.0+cu132",
+ "prompt": 32,
+ "new": 64,
+ "reps": 20,
+ "methods": [
+  {
+   "method": "truestar",
+   "build_s": 46.2,
+   "dtype": "float32",
+   "info": {
+    "fallbacks": 0,
+    "deterministic": true
+   },
+   "batch_invariance": {
+    "8": {
+     "tokens_equal": 8,
+     "logprobs_bitwise": 8,
+     "of": 8,
+     "logprob_max_diff": 0.0
+    },
+    "32": {
+     "tokens_equal": 8,
+     "logprobs_bitwise": 8,
+     "of": 8,
+     "logprob_max_diff": 0.0
+    }
+   },
+   "batch_invariant": true,
+   "run_to_run_bitwise": true,
+   "float64": {
+    "requests": 8,
+    "tokens_equal": 8,
+    "logprob_max_error": 3.631202484788432e-05,
+    "differences": []
+   },
+   "time_s": {
+    "1": {
+     "median": 0.1225280309995469,
+     "p10": 0.1224200368998936,
+     "p90": 0.12265648300035537,
+     "min": 0.12235686099938903,
+     "n": 20,
+     "tokens_per_s": 522.3294578220772,
+     "ms_per_token_step": 1.9145004843679203
+    },
+    "8": {
+     "median": 0.1278346489998512,
+     "p10": 0.1275396167996405,
+     "p90": 0.1279971590997775,
+     "min": 0.12743422200037458,
+     "n": 20,
+     "tokens_per_s": 4005.173902426063,
+     "ms_per_token_step": 1.997416390622675
+    },
+    "32": {
+     "median": 0.14951939350021348,
+     "p10": 0.14942928889986434,
+     "p90": 0.14965042509966225,
+     "min": 0.1493887699998595,
+     "n": 20,
+     "tokens_per_s": 13697.219819160622,
+     "ms_per_token_step": 2.3362405234408357
+    }
+   }
+  },
+  {
+   "method": "eager:float32",
+   "build_s": 0.2,
+   "dtype": "float32",
+   "info": {
+    "flags": "none"
+   },
+   "batch_invariance": {
+    "8": {
+     "tokens_equal": 8,
+     "logprobs_bitwise": 0,
+     "of": 8,
+     "logprob_max_diff": 1.0013580322265625e-05
+    },
+    "32": {
+     "tokens_equal": 8,
+     "logprobs_bitwise": 0,
+     "of": 8,
+     "logprob_max_diff": 1.811981201171875e-05
+    }
+   },
+   "batch_invariant": false,
+   "run_to_run_bitwise": true,
+   "float64": {
+    "requests": 8,
+    "tokens_equal": 8,
+    "logprob_max_error": 2.4346600889568748e-05,
+    "differences": []
+   },
+   "time_s": {
+    "1": {
+     "median": 0.19829793249982686,
+     "p10": 0.1975389430002906,
+     "p90": 0.1987453173997892,
+     "min": 0.1974735840003632,
+     "n": 20,
+     "tokens_per_s": 322.74668320132827,
+     "ms_per_token_step": 3.0984051953097946
+    },
+    "8": {
+     "median": 0.20454218049962947,
+     "p10": 0.203525327900752,
+     "p90": 0.2070813170996189,
+     "min": 0.20337540500077012,
+     "n": 20,
+     "tokens_per_s": 2503.1511776659067,
+     "ms_per_token_step": 3.1959715703067104
+    },
+    "32": {
+     "median": 0.2076166749998265,
+     "p10": 0.20633478450008624,
+     "p90": 0.20928945760024362,
+     "min": 0.20607728800041514,
+     "n": 20,
+     "tokens_per_s": 9864.332910647527,
+     "ms_per_token_step": 3.244010546872289
+    }
+   }
+  },
+  {
+   "method": "eager-det:float32",
+   "build_s": 0.3,
+   "dtype": "float32",
+   "info": {
+    "flags": "use_deterministic_algorithms + cudnn.deterministic"
+   },
+   "batch_invariance": {
+    "8": {
+     "tokens_equal": 8,
+     "logprobs_bitwise": 0,
+     "of": 8,
+     "logprob_max_diff": 1.0013580322265625e-05
+    },
+    "32": {
+     "tokens_equal": 8,
+     "logprobs_bitwise": 0,
+     "of": 8,
+     "logprob_max_diff": 1.811981201171875e-05
+    }
+   },
+   "batch_invariant": false,
+   "run_to_run_bitwise": true,
+   "float64": {
+    "requests": 8,
+    "tokens_equal": 8,
+    "logprob_max_error": 2.4346600889568748e-05,
+    "differences": []
+   },
+   "time_s": {
+    "1": {
+     "median": 0.20928663950053306,
+     "p10": 0.20905376800046724,
+     "p90": 0.20979740509983458,
+     "min": 0.20882758300012938,
+     "n": 20,
+     "tokens_per_s": 305.80069589123,
+     "ms_per_token_step": 3.270103742195829
+    },
+    "8": {
+     "median": 0.21558952349960236,
+     "p10": 0.2151069335001921,
+     "p90": 0.21637793879936,
+     "min": 0.21476998500020272,
+     "n": 20,
+     "tokens_per_s": 2374.8834901105215,
+     "ms_per_token_step": 3.368586304681287
+    },
+    "32": {
+     "median": 0.21880183499979466,
+     "p10": 0.21841562479958157,
+     "p90": 0.21919870810024805,
+     "min": 0.21832169899971632,
+     "n": 20,
+     "tokens_per_s": 9360.067752639834,
+     "ms_per_token_step": 3.4187786718717916
+    }
+   }
+  }
+ ]
+}

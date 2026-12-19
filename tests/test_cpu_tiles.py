@@ -1,6 +1,6 @@
 """CPU kernel forms of kernel/cpu_backend.py: tiled contractions (vector and scalar forms),
 reduction chains (convolutions), hoisted inner contractions, flat rows, and the lean numba launch
-of kernel/compiler.py. Each kernel is compiled twice, with TRUESTAR_CPU_TILE=0 (the plain loop
+of kernel/compiler.py. Each kernel is compiled twice, with cpu_backend.TILE off (the plain loop
 nests from before) and with the default, and both must give the same bits on the same inputs,
 with infinities, signed zeros, subnormal and huge values; a NaN result is the one canonical quiet
 NaN in the new forms, in every form and at every batch size. On clean inputs every compiled
@@ -55,9 +55,9 @@ def same_as_old(old, new):
 def compile_both(k, monkeypatch):
     fs = []
     for tile in ("0", "1"):
-        monkeypatch.setenv("TRUESTAR_CPU_TILE", tile)
+        monkeypatch.setattr("truestar.kernel.cpu_backend.TILE", tile != "0")
         fs.append(K.compile(k, "cpu"))
-    monkeypatch.delenv("TRUESTAR_CPU_TILE")
+    monkeypatch.setattr("truestar.kernel.cpu_backend.TILE", True)
     return fs
 
 
@@ -167,11 +167,11 @@ def test_attention_scores_hoisted_same_bits(monkeypatch, n, nq):
     o = g.softmax((q @ k.T) * (D ** -0.5)) @ v
     fs, src = [], []
     for tile in ("0", "1"):
-        monkeypatch.setenv("TRUESTAR_CPU_TILE", tile)
+        monkeypatch.setattr("truestar.kernel.cpu_backend.TILE", tile != "0")
         f = g.compile({"o": o}, "cpu")
         fs.append(f)
         src.append("\n".join(ck.art.source for _, ck in f.kernels))
-    monkeypatch.delenv("TRUESTAR_CPU_TILE")
+    monkeypatch.setattr("truestar.kernel.cpu_backend.TILE", True)
     assert "hoisted inner contractions" in src[1] and "hoisted inner contractions" not in src[0]
     for special in (False, True):
         if special:
@@ -229,9 +229,9 @@ def test_flat_rows_layer_norm_same_bits(monkeypatch):
 
 def test_tiling_switch_restores_the_old_key(monkeypatch):
     k = linear(8)
-    monkeypatch.setenv("TRUESTAR_CPU_TILE", "0")
+    monkeypatch.setattr("truestar.kernel.cpu_backend.TILE", False)
     key_old = K.kernel_key(k, "cpu")
-    monkeypatch.delenv("TRUESTAR_CPU_TILE")
+    monkeypatch.setattr("truestar.kernel.cpu_backend.TILE", True)
     assert key_old != K.kernel_key(k, "cpu")
 
 
@@ -824,7 +824,7 @@ def linear64(Kd):
 
 @pytest.mark.parametrize("m,n,kd", [(1, 9, 33), (3, 8, 5), (4, 130, 17), (33, 64, 7), (64, 130, 96), (96, 257, 64)])
 def test_float64_linear_kernel_same_bits_as_the_loop_nests(monkeypatch, m, n, kd):
-    """A compiled float64 linear kernel: TRUESTAR_CPU_TILE=0 (plain loop nests) and the default (the
+    """A compiled float64 linear kernel: cpu_backend.TILE off (plain loop nests) and the default (the
     float64 register tiles through contract) give the same bits on clean inputs (first call check on)
     and on inputs with special values (check off), and the default form is the shared contraction."""
     old, new = compile_both(linear64(kd), monkeypatch)
@@ -943,7 +943,7 @@ def _conv64(stride, pad, C=5, O=64, H=9, W=9, KH=3):
 @pytest.mark.parametrize("stride,pad,kh", [(1, 1, 3), (2, 1, 3), (1, 0, 3), (1, 2, 5), (2, 0, 1), (1, 3, 7)])
 @pytest.mark.parametrize("batch", [1, 3])
 def test_float64_conv_kernel_same_bits_as_the_loop_nests(monkeypatch, stride, pad, kh, batch):
-    """A compiled float64 convolution kernel: TRUESTAR_CPU_TILE=0 (plain loop nests) and the default
+    """A compiled float64 convolution kernel: cpu_backend.TILE off (plain loop nests) and the default
     (float64 pixel pair tiles) give the same bits on clean inputs (first call check on) and on inputs
     with special values (check off)."""
     old, new = compile_both(_conv64(stride, pad, KH=kh), monkeypatch)
@@ -1223,7 +1223,7 @@ def test_swapped_roles_chunks_per_thread_same_bits(threads, m, n, kd):
 
 @pytest.mark.parametrize("m,n,kd", [(32, 7, 1025), (45, 13, 9), (64, 6, 64), (97, 61, 33)])
 def test_linear_swapped_widened_same_bits(monkeypatch, m, n, kd):
-    """Compiled linear kernels on the widened swapped roles: TRUESTAR_CPU_TILE=0 plain loop nests
+    """Compiled linear kernels on the widened swapped roles: cpu_backend.TILE off plain loop nests
     and the default give the same bits (clean inputs checked against float64, then special values)."""
     same_bits(linear(kd), monkeypatch, {"x": (m, kd), "w": (n, kd), "b": (n,)}, seed=m * 5 + n)
 

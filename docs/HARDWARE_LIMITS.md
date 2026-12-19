@@ -19,13 +19,16 @@ Sources read on 2026-12-07: CUDA Programming Guide (CUDA 13.4.1 archive), PTX IS
 | `cvt` to `.e4m3x2` / `.e5m2x2` and float8 `mma` require sm_89 | [PTX ISA 9.7.10.24 cvt, Target ISA Notes: "cvt with .e4m3x2/.e5m2x2 requires sm89 or higher."; 9.7.16.5.14 mma: ".e4m3 and .e5m2 alternate floating point type mma operation requires sm_89 or higher."](https://docs.nvidia.com/cuda/parallel-thread-execution/index.html#data-movement-and-conversion-instructions-cvt) | sm_75, sm_80, sm_86 (T4, A100, A10G) | `truestar.quant.kernels._need_cc` with `FP8_MIN_CC` = (8, 9); the float8 KV cache decode in `truestar.kvquant` | TS1890 before anything compiles (was Triton's CompilationError "type fp8e4nv not supported in this architecture") |
 | NCCL collectives abort at the process group timeout, 10 minutes by default for NCCL (30 for other backends), and the process crashes | [PyTorch 2.15 torch.distributed, `init_process_group`, `timeout`: "Default value is 10 minutes for NCCL and 30 minutes for other backends. This is the duration after which collectives will be aborted asynchronously and the process will crash."](https://docs.pytorch.org/docs/2.15/distributed.html) | any multi GPU job whose first call float64 checks on one rank run longer than the timeout (a 124M GPT data parallel step on 2 x T4, 2026-11-29) | first calls: `truestar.fitting.Step._fresh_call`; pipeline: `truestar.parallel.pipeline.PipelineStep._first_call_meet` | data parallel replicas meet through the key value store after every first call (`truestar.fitting.Step._met`) and the pipeline stages meet pair by pair before every send and receive of a first call step (`truestar.parallel.pipeline._PairMeet`), with the first call wait (6 h) and heartbeats instead of the collective timeout; a refusal travels with its code (ReplicaRefused), a dead or hung rank is TS1821 (`truestar.parallel.devices.DeviceComm.rendezvous`) |
 
-## Not claimed (open, needs a real T4)
+## Real T4 results (2026-12-16) and what stays open
 
-* Whether a T4 gives the same bits at 16 and 32 query rows (4 warps) for float32 attention at head dim
-  128: compared on an RTX 5060 with forced tiles only (`tests/test_t4_refusals.py`). OWED_GPU.md.
+* Measured 2026-12-16 on a real T4 (AWS g4dn.12xlarge, Triton 3.9.0, torch 2.15.0+cu132):
+  `tests/test_t4_refusals.py` passed, so float32 attention at head dim 128 gives the same bits at 16
+  and 32 query rows (4 warps) there. Not measured at other Triton versions.
 * On the Kaggle T4 (Triton 3.6.0) the symbolic and static batch means differed (`tests/test_mean_symbolic.py`);
-  under the T4 simulation with Triton 3.7.1 they agree. Not yet known whether the cause is Triton 3.6 or
-  the T4. OWED_GPU.md.
+  on the real T4 above (Triton 3.9.0) they agree, so the T4 itself is not the cause. Triton 3.6.0 was
+  not rerun on that box.
+* The first call meetings over NCCL (`tests/test_pipeline_first_call.py`,
+  `tests/test_first_step_meeting.py`, ranks on `cuda:0` and `cuda:1`) passed on the same box.
 * One default matmul (`tests/test_nvladder_gpu.py`, BM 128, BN 64, 8 warps, 2 stages) is TS700 on the
   real T4: the sm_75 code from Triton needs more shared memory than the simulation predicts. A named
   refusal, not a crash; a T4 tile for it would change bits on the T4 only (owner call).

@@ -19,8 +19,10 @@ over the kept vocabulary, the k1 and k3 estimates over the drawn tokens, and the
 on the same kind of device. ``--mode eager`` runs the same model source eagerly through PyTorch, the
 baseline. ``--mode same_bits`` adds the cross vendor mode (``same_bits=True``, docs/CROSS_VENDOR.md),
 which compiles every kernel with round once math; the built in policy is a RoPE decoder whose rotary
-tables use cos and sin, which have no round once form, so same_bits refuses it before anything
-compiles (TS1092, ``same_bits_blockers``). Round once cos and sin are planned for 0.5.
+tables use cos and sin, evaluated round once since 0.7 (ROADMAP 05-27a, kernel/roundonce.py, for angles
+up to 2^24). same_bits runs on GPUs (NVIDIA, AMD) through Triton; on the CPU it is refused (TS1330).
+A policy with another op without a round once form is refused before anything compiles (TS1092,
+``same_bits_blockers``).
 
 Exit codes of ``--score``: 0 every logit and logprob bitwise equal (KL exactly 0), 1 a difference
 (TS1833), 2 a refused or unreadable file.
@@ -54,7 +56,7 @@ A rollout file that cannot be scored: unreadable, another format, or built for a
 
 Args:
     code: the TS code (TS023 bad file or arguments, TS1831 the weights differ, TS1092 same_bits
-        asked for a policy with an op that has no round once form).
+        asked for a policy with an op that has no round once form, TS1330 same_bits on the CPU).
     message: what was refused.
 ```
 
@@ -67,7 +69,7 @@ The demo policy and sampling run both sides rebuild from the file's numbers.
 
 Args:
     dtype: "float32", "bfloat16" or "float16".
-    mode: "policy" (default), "eager" or "same_bits" (refused for a policy with RoPE, TS1092).
+    mode: "policy" (default), "eager" or "same_bits" (GPU only, TS1330 on the CPU).
     rows: prompts in the batch.
     steps: tokens generated after each prompt.
     seed: weights, prompts and draws all derive from it.
@@ -135,7 +137,8 @@ function: `round_once_blockers(program)`
 The nodes of an IR program whose op has no round once form (same_bits mode cannot compile them).
 
 An op counts when it is a kernel unary op that round once math neither certifies
-(``kernel.roundonce.FUNCTIONS``) nor computes exactly natively (``NATIVE_EXACT``): today cos and sin.
+(``kernel.roundonce.FUNCTIONS``) nor computes exactly natively (``NATIVE_EXACT``). Since round once
+cos and sin exist (05-27a) a RoPE decoder has none.
 Nested programs in a node's attributes (control flow bodies) are searched too.
 
 Args:
@@ -152,7 +155,7 @@ function: `same_bits_blockers(model)`
 Per onpolicy program of ``model`` (train, step), the ops ``--mode same_bits`` cannot compile.
 
 Builds the IR of the trainer's and the sampler's programs (no kernel is compiled) and runs
-``round_once_blockers`` on each. A RoPE decoder lists the cos and sin of its rotary table.
+``round_once_blockers`` on each. A RoPE decoder lists none (round once cos and sin).
 
 Args:
     model: a ``truestar.models.DecoderLM``.

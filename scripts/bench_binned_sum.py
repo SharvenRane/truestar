@@ -3,6 +3,7 @@ binned variant). CPU dev box only, not a ranking number: the ranking machine is 
 measures the numba kernels of a shared development box.
 
 Run: PYTHONPATH=src python scripts/bench_binned_sum.py [--threads 4] [--out results/order_free_sum/binned_cpu.json]
+GPU (the Triton kernels, a dev record, roadmap 04-07): add --device cuda.
 
 For a softmax (row sums of exp, the denominator), a weight gradient column sum (db[j] = sum_i g[i, j])
 and a plain row sum, each compiled for 'cpu' three ways: plain float32 sums, order_free=True (the
@@ -40,13 +41,15 @@ def kernels():
     return {"softmax": sm, "wgrad column sum": cs, "row sum": rs}
 
 
-def timed(fn, reps):
+def timed(fn, reps, sync=lambda: None):
     for _ in range(3):
         fn()
+    sync()
     ts = []
     for _ in range(reps):
         t0 = time.perf_counter()
         fn()
+        sync()
         ts.append((time.perf_counter() - t0) * 1e3)
     return statistics.median(ts)
 
@@ -56,38 +59,46 @@ def main():
     ap.add_argument("--threads", type=int, default=4)
     ap.add_argument("--reps", type=int, default=30)
     ap.add_argument("--out", default="")
+    ap.add_argument("--device", default="cpu", choices=("cpu", "cuda"),
+                    help="cuda: the Triton kernels on the GPU, timed with a device sync (a dev record)")
+    ap.add_argument("--shapes", default="4096x1024,1024x4096,64x65536")
     a = ap.parse_args()
     torch.set_num_threads(a.threads)
-    try:
-        import numba
-        numba.set_num_threads(a.threads)
-    except ImportError:
-        sys.exit("needs numba")
-    shapes = [(4096, 1024), (1024, 4096), (64, 65536)]
+    dev = a.device
+    sync = torch.cuda.synchronize if dev == "cuda" else (lambda: None)
+    if dev == "cpu":
+        try:
+            import numba
+            numba.set_num_threads(a.threads)
+        except ImportError:
+            sys.exit("needs numba")
+    shapes = [tuple(int(v) for v in s.split("x")) for s in a.shapes.split(",")]
     rows = []
     for name, k in kernels().items():
         for shape in shapes:
             g = torch.Generator().manual_seed(0)
-            x = torch.randn(shape, generator=g) * 4
-            fns = {"plain": K.compile(k, "cpu"), "anchored": K.compile(k, "cpu", order_free=True),
-                   "binned": K.compile(k, "cpu", order_free="binned")}
-            ms = {v: timed(lambda f=f: f(x=x), a.reps) for v, f in fns.items()}
+            x = (torch.randn(shape, generator=g) * 4).to(dev)
+            fns = {"plain": K.compile(k, dev), "anchored": K.compile(k, dev, order_free=True),
+                   "binned": K.compile(k, dev, order_free="binned")}
+            ms = {v: timed(lambda f=f: f(x=x), a.reps, sync) for v, f in fns.items()}
             yb, ya = fns["binned"](x=x), fns["anchored"](x=x)
             row = {"kernel": name, "shape": list(shape), "ms": {v: round(t, 3) for v, t in ms.items()},
                    "binned_over_anchored": round(ms["binned"] / ms["anchored"], 3),
                    "binned_over_plain": round(ms["binned"] / ms["plain"], 3),
                    "elements_differing_binned_vs_anchored": int((yb.view(torch.int32) != ya.view(torch.int32)).sum())}
             if name == "wgrad column sum":
-                perm = torch.randperm(shape[0], generator=g)
+                perm = torch.randperm(shape[0], generator=g).to(dev)
                 row["binned_same_bits_rows_permuted"] = bool(torch.equal(
                     fns["binned"](x=x[perm].contiguous()).view(torch.int32), yb.view(torch.int32)))
-                row["binned_equals_definition"] = bool(torch.equal(yb.view(torch.int32),
-                                                                   O.binned_sum(x, 0).view(torch.int32)))
+                row["binned_equals_definition"] = bool(torch.equal(
+                    yb.cpu().view(torch.int32), O.binned_sum(x.cpu(), 0).view(torch.int32)))
             rows.append(row)
             print(f"{name:18s} {str(shape):14s} plain {ms['plain']:8.3f}  anchored {ms['anchored']:8.3f}  "
                   f"binned {ms['binned']:8.3f} ms  binned/anchored {row['binned_over_anchored']:.2f}x")
-    out = {"label": "CPU dev box only, not a ranking number", "threads": a.threads, "reps": a.reps,
-           "machine": platform.processor() or platform.machine(), "torch": torch.__version__, "rows": rows}
+    machine = torch.cuda.get_device_name(0) if dev == "cuda" else (platform.processor() or platform.machine())
+    label = "dev record, not a ranking number" if dev == "cuda" else "CPU dev box only, not a ranking number"
+    out = {"label": label, "device": dev, "threads": a.threads, "reps": a.reps,
+           "machine": machine, "torch": torch.__version__, "rows": rows}
     if a.out:
         os.makedirs(os.path.dirname(a.out) or ".", exist_ok=True)
         with open(a.out, "w") as fh:

@@ -62,7 +62,7 @@ bits` and the examples that compile on the CPU need numba, so on a CPU start wit
 
 ```
 pip install "truestar[cpu-kernels]"  # numba, for the compiler's CPU kernels
-pip install "truestar[mcp]"          # official MCP SDK for `truestar mcp` (a builtin server is used without it)
+pip install "truestar[mcp]"          # official MCP SDK for `truestar mcp --impl sdk` (the default builtin server needs nothing)
 pip install "truestar[onnx]"         # `truestar export --to onnx` and ONNX Runtime backends
 pip install "truestar[litert]"       # `truestar export --to litert`
 pip install "truestar[executorch]"   # `truestar export --to executorch` (must match your torch)
@@ -173,6 +173,7 @@ it. Each doc ends with a Limits section.
 | Phone NPUs | hosted Snapdragon phones through Qualcomm AI Hub, judged against float64 | experimental: needs an AI Hub account | [QAIHUB](docs/QAIHUB.md), [NPU](docs/NPU.md) |
 | Import | PyTorch through `torch.export`; ONNX (one way, 64 op types) **0.2**; local Hugging Face decoder checkpoints from their `config.json` and safetensors | library | [IR](docs/IR.md), [ONNX_IMPORT](docs/ONNX_IMPORT.md), [MODELS](docs/MODELS.md), [MODEL_ZOO](docs/MODEL_ZOO.md) (the tested families) |
 | Check | `truestar check` and `--backward`, `record` and `diff`, `invariance`, `port`, `kernel`, `conform`, `range`, `fix`; agent JSON with stable `TS` codes | shipped | [GETTING_STARTED](docs/GETTING_STARTED.md), [KERNEL_CHECK](docs/KERNEL_CHECK.md) |
+| Evidence | `truestar evidence m.tstar a.tsgold b.tsgold`: one self contained HTML report for a `.tstar` artifact from its conform bundles (hashes, float64 verdicts, same bits across machines, versions, the rerun command, an integrity manifest) | library | [EVIDENCE_REPORT](docs/EVIDENCE_REPORT.md) |
 | Apple GPUs | a Metal backend for the compiled executor | library: run on a real Mac mini M2 (Metal tests 109 passed, 1 skipped) | [METAL](docs/METAL.md) |
 | AMD GPUs | ROCm code paths for gfx942, gfx1100 and gfx1103; the cross vendor mode | library: run on a Radeon 780M laptop iGPU (gfx1103, RDNA3): 19 of 19 kernel cases and 6 of 6 small programs bitwise equal to an RTX 5060; gfx942 (MI300X) and gfx1100 compile only, not run | [ROCM](docs/ROCM.md), [CROSS_VENDOR](docs/CROSS_VENDOR.md) |
 | TPUs | `truestar conform tpu` judges a fixed op battery from files written on the device; `truestar.tpu` is a hand written JAX integer version of the 19 cross vendor test cases | Truestar programs do not run on TPUs; the hand written JAX cases gave the RTX 5060 and Radeon 780M bits on XLA CPU (19 of 19) and on a Kaggle TPU v5e (18 of 19, the 19th a stale run) | [TPU](docs/TPU.md), [TPU_BACKEND](docs/TPU_BACKEND.md) |

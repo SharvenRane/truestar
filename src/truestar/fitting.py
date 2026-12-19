@@ -1443,13 +1443,14 @@ class Step:
         return self.init(p, ms)
 
 
-def train_step(loss_fn: NativeFunction, optimizer, *, params: str = "p", state: Optional[str] = None,
-               clip: Optional[float] = None, precision: Optional[str] = None, loss_scale="auto", executor=None,
-               static: Optional[Dict[str, Any]] = None, loop_memory: str = "auto", data_parallel=None,
+def train_step(loss_fn: NativeFunction, optimizer: Any, *, params: str = "p", state: Optional[str] = None,
+               clip: Optional[float] = None, precision: Optional[str] = None, loss_scale: Any = "auto",
+               executor: Any = None, static: Optional[Dict[str, Any]] = None, loop_memory: str = "auto",
+               data_parallel: Any = None,
                accumulate: int = 1, bucket_bytes: int = 25 << 20, check_replicas: int = 0, shard: int = 0,
                shard_gradients: bool = False, canonical_norm: bool = False,
-               clip_value: Optional[float] = None, clip_norm_type: float = 2.0, overlap="auto",
-               layers=None) -> Step:
+               clip_value: Optional[float] = None, clip_norm_type: float = 2.0, overlap: Union[str, bool] = "auto",
+               layers: Optional[Sequence[Tuple[str, Any]]] = None) -> Step:
     """Build the one program training step of ``loss_fn``: forward, backward, clipping and the optimizer update.
 
     ``step.init(params)`` makes the state, ``step(ts, *batch)`` returns the next state and a ``StepResult``

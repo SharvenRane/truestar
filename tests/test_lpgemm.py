@@ -12,12 +12,13 @@ CUDA = torch.cuda.is_available()
 
 
 def _runs(recipe):
-    """Skip an NVFP4 recipe below sm_90 and an FP8 one below sm_89, where the kernels are refused
-    with TS1890."""
+    """Skip an NVFP4 recipe below sm_100 (NVFP4_MIN_CC) and an FP8 one below sm_89, where the kernels are
+    refused with TS1890."""
+    from truestar.quant.kernels import NVFP4_MIN_CC
     if recipe in ("fp8", "fp8_channel"):        # truestar's Triton FP8 kernels (fp8_hybrid: cuBLASLt, below)
         need_fp8()
-    if recipe.startswith("nvfp4") and torch.cuda.get_device_capability() < (9, 0):
-        pytest.skip("NVFP4 kernels need sm_90 or newer; older GPUs refuse them with TS1890")
+    if recipe.startswith("nvfp4") and torch.cuda.get_device_capability() < NVFP4_MIN_CC:
+        pytest.skip("NVFP4 kernels need sm_100 or newer; older GPUs (sm_90 included) refuse them with TS1890")
     if recipe == "fp8_hybrid":
         from truestar.quant.fp8units import record_for
 

@@ -12,7 +12,7 @@ saved position. ``StreamLoader`` streams records from shard files with the same 
 ``FolderSource`` (a folder of files), ``LinesSource`` and ``JsonLinesSource`` (text and JSONL).
 ```
 
-23 public names, 23 with a docstring.
+24 public names, 24 with a docstring.
 
 | name | kind | first line |
 |---|---|---|
@@ -29,6 +29,7 @@ saved position. ``StreamLoader`` streams records from shard files with the same 
 | [`LinesSource`](#linessource) | class | One sample per line of a text file (UTF-8). ``parse`` maps the line (without its line |
 | [`JsonLinesSource`](#jsonlinessource) | class | A JSONL file: sample ``i`` is ``json.loads`` of line ``i``. |
 | [`RandomCropFlip`](#randomcropflip) | class | Pad an image ``[C, H, W]`` (or a ``(image, label, ...)`` sample) by ``pad`` zeros, crop it back to |
+| [`ScaleToFloat32`](#scaletofloat32) | class | Turn an integer image (or the image of a ``(image, label, ...)`` sample) into float32 |
 | [`key_ints`](#key_ints) | function | ``count`` integers in ``[0, high)`` from ``key``: exactly ``rng.generate("randint", (count,), |
 | [`collate`](#collate) | function | Stack a list of samples: tuples and lists field by field, dicts key by key, arrays and numbers |
 | [`to_torch`](#to_torch) | function | numpy arrays in ``batch`` as torch tensors (zero copy when the array is writable), optionally |
@@ -42,7 +43,7 @@ saved position. ``StreamLoader`` streams records from shard files with the same 
 
 ## Loader
 
-class: `Loader(source, batch_size, *, seed=0, shuffle=True, drop_last=False, rank=0, world=1, transform=None, collate=None, workers=0, mode='thread', prefetch=2, pin_memory=False, device=None, as_torch=True, shared_memory=True)`
+class: `Loader(source, batch_size, *, seed=0, shuffle=True, drop_last=False, rank=0, world=1, transform=None, collate=None, workers=0, mode='thread', prefetch=2, pin_memory=False, device=None, as_torch=True, shared_memory=True, device_scale=None, device_permute=None)`
 
 ```text
 Batches of ``source`` for one data parallel rank.
@@ -56,7 +57,17 @@ at most ``prefetch`` per worker; the output order never depends on them. ``pin_m
 tensors in page locked memory when CUDA is available (``self.pinned`` says whether it did) and
 ``device`` moves them there without blocking. ``shared_memory`` (process workers only): workers
 write batches of numeric arrays into a ring of shared memory slots that the loader maps without a
-copy, instead of pickling them through a pipe; the batches are the same bits either way.
+copy, instead of pickling them through a pipe; the batches are the same bits either way. With
+``pin_memory`` and ``device`` as well, the slots are page locked once when they are made and each
+batch is copied to the device straight from its slot; the slot goes back to the ring only after
+that copy has finished. ``device_scale={field: s}`` ships an integer field (uint8, int8, int16) as it is
+and turns it into float32 ``field * float32(s)`` where the batch lands (on ``device``, else on the
+CPU): the same bits as ``np.multiply(field, np.float32(s), dtype=np.float32)`` in the worker, with
+a quarter of the bytes on the way for uint8 images. ``device_permute={field: axes}`` reorders a
+field's batched axes where the batch lands, as one contiguous copy (``(0, 3, 1, 2)`` turns the
+workers' [N, H, W, C] images into [N, C, H, W], so the workers skip the transpose); with a
+``device_scale`` on the same field both run as one pass, with the same bits as the scale and then
+the transpose. Process workers start the next epoch's first batches while the current epoch drains.
 
 One ``for batch in loader`` serves the rest of the current epoch, then moves to the next epoch.
 
@@ -78,6 +89,12 @@ Args:
     device: where to move each batch, for example "cuda"; default None keeps it on the CPU.
     as_torch: True (default) gives torch tensors; False keeps numpy arrays.
     shared_memory: True (default; process workers only) passes batches through shared memory.
+    device_scale: None (default), or {field: scale} with field a tuple position (int), a dict key
+        (str), or None when a batch is one array; each such field (uint8, int8 or int16)
+        becomes float32 ``field * float32(scale)`` after the move to ``device``.
+    device_permute: None (default), or {field: axes} with field as for ``device_scale`` and axes a
+        permutation of the batched field's axes; the field becomes the contiguous permuted array
+        after the move to ``device``.
 Returns:
     The loader. Iterating it yields batches in the structure of a sample (a tensor, a tuple or a
     dict of tensors). ``len(loader)`` is the batches per epoch on this rank, ``epoch`` and
@@ -86,11 +103,13 @@ Returns:
     (or ``with``) stops the workers.
 Raises:
     TS1380 (DataError): for a bad setting (``batch_size``, ``world``, ``rank``, ``mode``,
-        ``workers`` or ``prefetch``).
+        ``workers``, ``prefetch``, ``device_scale`` or ``device_permute``).
     TS1381 (DataError): when the source is invalid, for example an array source read out of range.
     TS1384 (DataError): while iterating, when loading a batch raised or a worker process died;
         the message names the epoch, batch and samples.
-    TS1385 (DataError): while iterating, when the default collate cannot stack the samples.
+    TS1385 (DataError): while iterating, when the default collate cannot stack the samples, or a
+        ``device_scale`` field is missing or not a uint8, int8 or int16 array, or a
+        ``device_permute`` field is missing or has another number of dimensions.
     TS1382 (DataError): from ``load_state_dict``, when the saved position has other settings.
     TS1383 (DataError): from ``load_state_dict``, when the dataset changed.
 Example:
@@ -814,6 +833,44 @@ Args:
     keys: int64 array [N] with the key of every sample.
 Returns:
     The augmented images [N, C, H, W] in the input dtype, or the tuple with the other entries unchanged.
+```
+
+## ScaleToFloat32
+
+class: `ScaleToFloat32(scale=0.00392156862745098)`
+
+```text
+Turn an integer image (or the image of a ``(image, label, ...)`` sample) into float32
+``image * float32(scale)``, the usual ``/ 255`` of uint8 pixels. ``batch`` does a whole batch in one
+multiply, written straight into a process worker's slot, with the same bits as ``__call__`` on each
+sample (the product is elementwise and rounds once per value).
+
+Args:
+    scale: the factor, converted to float32 once (default 1/255).
+Example:
+    import numpy as np
+    from truestar.data import ScaleToFloat32
+
+    img = np.arange(12, dtype=np.uint8).reshape(3, 2, 2)
+    out = ScaleToFloat32()(img, 0)
+    assert out.dtype == np.float32
+    assert out.tobytes() == np.multiply(img, np.float32(1 / 255), dtype=np.float32).tobytes()
+    print(out.shape)
+```
+
+### ScaleToFloat32.batch
+
+method: `batch(self, sample, keys)`
+
+```text
+The whole batch [N, ...] (or a tuple whose first entry it is) at once, the same bits as
+``__call__`` per sample.
+
+Args:
+    sample: images [N, ...], or a tuple ``(images, label, ...)`` of batched arrays.
+    keys: int64 array [N] (unused: the conversion draws nothing).
+Returns:
+    float32 images [N, ...], or the tuple with the other entries unchanged.
 ```
 
 ## key_ints

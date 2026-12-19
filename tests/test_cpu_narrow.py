@@ -126,7 +126,7 @@ def test_narrow_form_catches_a_planted_order_change():
 def test_a_classifier_head_kernel_gives_the_loop_nest_bits(monkeypatch, acc):
     """The generated kernel of y = x w^T + b with 10 columns calls contract (narrow form; under
     the float32 contract kernel/cpu_mm32.mm32, its swapped roles) and gives the plain loop nests'
-    bits (TRUESTAR_CPU_TILE=0) of its contract, NaN and float32 overflow included (the first call's
+    bits (cpu_backend.TILE off) of its contract, NaN and float32 overflow included (the first call's
     check against float64 is off: an overflow to inf is the point here)."""
     import torch
     from truestar import kernel as K
@@ -138,9 +138,9 @@ def test_a_classifier_head_kernel_gives_the_loop_nest_bits(monkeypatch, acc):
     k = K.kernel("head", [K.output("y", (i, j), K.reduce_sum(r, x[i, r] * w[j, r]) + b[j])])
     fs = []
     for tile in ("0", "1"):
-        monkeypatch.setenv("TRUESTAR_CPU_TILE", tile)
+        monkeypatch.setattr("truestar.kernel.cpu_backend.TILE", tile != "0")
         fs.append(K.compile(k, "cpu"))
-    monkeypatch.delenv("TRUESTAR_CPU_TILE")
+    monkeypatch.setattr("truestar.kernel.cpu_backend.TILE", True)
     old, new = fs
     form = "_sh.contract(" if acc == "float64" else "_mm.mm32("
     assert form in new.art.source and form not in old.art.source

@@ -57,7 +57,20 @@ import time
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 
-SIDES = ("dtensor", "dtensor_compile", "manual", "truestar_tree", "truestar_tree_x16", "truestar_tree_b2")
+SIDES = ("dtensor", "dtensor_compile", "dtensor_compile_max", "manual", "truestar_tree", "truestar_tree_x16",
+         "truestar_tree_b2")
+# --layer row | column: one linear layer instead of the MLP, the per layer cost of each split.
+#   row     y = x W^T with W [d, ffn] (the down projection's shape, K = ffn split over the ranks): each rank
+#           holds x [M, ffn / W] and returns the full [M, d]; DTensor RowwiseParallel (an all reduce of
+#           the partial outputs), manual F.linear plus dist.all_reduce, Truestar TreeLinear(kind="row")
+#   column  y = x W^T with W [ffn, d] (gate's shape, N = ffn split): each rank holds the full x [M, d] and
+#           returns its own [M, ffn / W] columns, no bytes move; DTensor ColwiseParallel, manual F.linear,
+#           TreeLinear(kind="column")
+# Calls are not chained there (a layer's output is not its input's shape): each sample is ``--calls``
+# calls on the same input. A side name ending in _g (truestar sides only) replays the side as a CUDA
+# graph (treedot.capture, collectives inside); dtensor_compile_max is torch.compile(mode="max-autotune"),
+# which captures CUDA graphs itself.
+LAYERS = ("mlp", "row", "column")
 
 
 def full_weights(cfg, dev):
@@ -71,9 +84,117 @@ def full_weights(cfg, dev):
 
 
 def inputs(cfg, m, dev):
+    """The full input of a case: [m, d] for the MLP and a column layer, [m, ffn] for a row layer (each
+    rank then takes its own features, ``local_input``)."""
     import torch
     g = torch.Generator().manual_seed(77 + m)
-    return torch.randn(m, cfg["d"], generator=g).to(torch.bfloat16).to(dev)
+    width = cfg["ffn"] if cfg.get("layer") == "row" else cfg["d"]
+    return torch.randn(m, width, generator=g).to(torch.bfloat16).to(dev)
+
+
+def local_input(cfg, x, rank, world):
+    """This rank's input: its ffn / W features for a row layer, else the full x."""
+    if cfg.get("layer") != "row":
+        return x
+    kl = x.shape[1] // world
+    return x[:, rank * kl:(rank + 1) * kl].contiguous()
+
+
+def layer_weight(cfg, w):
+    """The one weight of a per layer case: down [d, ffn] for a row layer, gate [ffn, d] for a column one."""
+    gate, _, down = w
+    return down if cfg["layer"] == "row" else gate
+
+
+def _waited(y):
+    """DTensor's row output can be an async collective tensor: wait for it inside the call."""
+    w = getattr(y, "trigger_wait", None)
+    return w() if callable(w) else y
+
+
+def make_layer_side(name, cfg, w, rank, world, dev):
+    """One side of a per layer case (``--layer row`` or ``column``)."""
+    import torch
+    import torch.distributed as dist
+    import torch.nn as nn
+    import torch.nn.functional as F
+    W = layer_weight(cfg, w)
+    row = cfg["layer"] == "row"
+    if name.startswith("dtensor"):
+        from torch.distributed.device_mesh import init_device_mesh
+        from torch.distributed.tensor.parallel import ColwiseParallel, RowwiseParallel, parallelize_module
+
+        class One(nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.lin = nn.Linear(W.shape[1], W.shape[0], bias=False, dtype=W.dtype, device=W.device)
+                with torch.no_grad():
+                    self.lin.weight.copy_(W)
+
+            def forward(self, x):
+                return self.lin(x)
+
+        mesh = init_device_mesh("cuda", (world,))
+        mod = parallelize_module(One(), mesh, {"lin": RowwiseParallel() if row else ColwiseParallel()})
+        mod.eval()
+        if name == "dtensor_compile":
+            mod = torch.compile(mod)
+        elif name == "dtensor_compile_max":
+            mod = torch.compile(mod, mode="max-autotune")
+
+        def fn(x):
+            with torch.no_grad():
+                return _waited(mod(x))
+        return fn, {"torch": torch.__version__, "plan": "RowwiseParallel" if row else "ColwiseParallel"}
+    if name == "manual":
+        if row:
+            kl = W.shape[1] // world
+            wl = W[:, rank * kl:(rank + 1) * kl].contiguous()
+        else:
+            nl = W.shape[0] // world
+            wl = W[rank * nl:(rank + 1) * nl].contiguous()
+
+        def fn(x):
+            y = F.linear(x, wl)
+            if row and world > 1:
+                dist.all_reduce(y)
+            return y
+        return fn, {}
+    if name.startswith("truestar_tree"):
+        from truestar.parallel import treedot as TD
+        canon = tree_canon(name)
+        mover = TD.NcclMover() if (world > 1 and row) else None
+        layer = TD.TreeLinear(W, None, kind=cfg["layer"], tp=world, rank=rank, mover=mover, canon=canon)
+
+        def fn(x):
+            return layer(x)
+        fn.layer = layer
+        return fn, {"canon": {"groups": canon.groups, "blocks": canon.blocks, "exchange": str(canon.exchange)}}
+    raise ValueError(name)
+
+
+def tree_canon(name):
+    """The canonical tree a truestar_tree side names: _x16 Canon(8, 4, bf16), _b<B> Canon(8, B, bf16),
+    else Canon(8, 8) with a float32 exchange."""
+    import torch
+    from truestar.parallel import treedot as TD
+    tags = name.split("_")[2:]
+    blocks = next((int(t[1:]) for t in tags if t.startswith("b") and t[1:].isdigit()), None)
+    if blocks:
+        return TD.Canon(8, blocks, torch.bfloat16)
+    return TD.Canon(8, 4, torch.bfloat16) if "x16" in tags else TD.Canon(8, 8)
+
+
+def graphed(name, fn, x):
+    """A truestar side named ..._g replays as a CUDA graph recorded on this case's input shape."""
+    if not (name.startswith("truestar_tree") and "g" in name.split("_")[2:]):
+        return fn
+    from truestar.parallel import treedot as TD
+    run = TD.capture(fn, x)
+    for attr in ("mlp", "layer"):
+        if hasattr(fn, attr):
+            setattr(run, attr, getattr(fn, attr))
+    return run
 
 
 def torch_mlp(gate, up, down):
@@ -102,8 +223,10 @@ def make_side(name, cfg, w, rank, world, dev):
     import torch
     import torch.distributed as dist
     import torch.nn.functional as F
+    if cfg.get("layer", "mlp") != "mlp":
+        return make_layer_side(name, cfg, w, rank, world, dev)
     gate, up, down = w
-    if name in ("dtensor", "dtensor_compile"):
+    if name in ("dtensor", "dtensor_compile", "dtensor_compile_max"):
         from torch.distributed.device_mesh import init_device_mesh
         from torch.distributed.tensor.parallel import ColwiseParallel, RowwiseParallel, parallelize_module
         mesh = init_device_mesh("cuda", (world,))
@@ -112,6 +235,8 @@ def make_side(name, cfg, w, rank, world, dev):
         mod.eval()
         if name == "dtensor_compile":
             mod = torch.compile(mod)
+        elif name == "dtensor_compile_max":
+            mod = torch.compile(mod, mode="max-autotune")
 
         def fn(x):
             with torch.no_grad():
@@ -131,11 +256,7 @@ def make_side(name, cfg, w, rank, world, dev):
     if name.startswith("truestar_tree"):
         from truestar.parallel import treedot as TD
         tags = name.split("_")[2:]
-        blocks = next((int(t[1:]) for t in tags if t.startswith("b") and t[1:].isdigit()), None)
-        if blocks:
-            canon_down = TD.Canon(8, blocks, torch.bfloat16)
-        else:
-            canon_down = TD.Canon(8, 4, torch.bfloat16) if "x16" in tags else TD.Canon(8, 8)
+        canon_down = tree_canon(name)
         chunks = next((int(t[1:]) for t in tags if t.startswith("c") and t[1:].isdigit()), None)
         mover = TD.NcclMover() if world > 1 else None
         mlp = TD.TreeMLP(gate, up, down, tp=world, rank=rank, mover=mover, canon_down=canon_down)
@@ -157,7 +278,7 @@ def _splits(side: str, world: int) -> bool:
     return b is None or world <= b
 
 
-def _timed(fn, x, calls, dev):
+def _timed(fn, x, calls, dev, chain=True):
     import torch
     import torch.distributed as dist
     dist.barrier()
@@ -165,22 +286,38 @@ def _timed(fn, x, calls, dev):
     t0 = time.perf_counter()
     y = x
     for _ in range(calls):
-        y = fn(y)          # chained: each call consumes the last output, as in a stack of blocks
+        y = fn(y if chain else x)   # chained: each call consumes the last output, as in a stack of blocks
     torch.cuda.synchronize(dev)
     dt = torch.tensor([(time.perf_counter() - t0) * 1000.0 / calls], dtype=torch.float64, device=dev)
     dist.all_reduce(dt, op=dist.ReduceOp.MAX)
     return float(dt.item())
 
 
-def check_side(fn, cfg, w, x, rank, world, dev, rows):
-    """Bits digest on every rank and the float64 check on rank 0 (the first ``rows`` rows)."""
+def check_side(fn, cfg, w, x, rank, world, dev, rows, xfull=None):
+    """Bits digest on every rank and the float64 check on rank 0 (the first ``rows`` rows). A per layer
+    case passes this rank's input as x and the full input as xfull; a column layer's pieces are
+    gathered first, so every W hashes the full output."""
     import torch
     import torch.distributed as dist
     from truestar.parallel import treedot as TD
     y = fn(x)
     torch.cuda.synchronize(dev)
     digs = [None] * world
+    if cfg.get("layer", "mlp") == "column":
+        ys = [torch.empty_like(y) for _ in range(world)]
+        dist.all_gather(ys, y.contiguous())
+        y = torch.cat(ys, 1)           # the full output: the same bits at every W
     dist.all_gather_object(digs, TD.digest(y))
+    if cfg.get("layer", "mlp") != "mlp":
+        out = {"digest": digs[0], "ranks_agree": len(set(digs)) == 1}
+        if rank == 0:
+            r = min(rows, x.shape[0])
+            canon = fn.layer.canon
+            out["check_down"] = TD.check_linear(xfull[:r], layer_weight(cfg, w), None, y[:r], canon)
+            out["check_gated"] = {"worst_ratio": 0.0, "pass": True, "note": "per layer case: no gated GEMM"}
+            out["check_rows"] = r
+            out["float64_pass"] = out["check_down"]["pass"]
+        return out
     mlp = fn.mlp
     h = TD.gemm(x, mlp.gu, mlp.canon_in, gated=True)
     hs = [torch.empty_like(h) for _ in range(world)]
@@ -222,14 +359,17 @@ def worker(a):
             except Exception as exc:  # noqa: BLE001
                 errors[s] = f"{type(exc).__name__}: {exc}"
         for m in [int(t) for t in a.tokens.split(",")]:
-            x = inputs(cfg, m, dev)
+            xfull = inputs(cfg, m, dev)
+            x = local_input(cfg, xfull, rank, world)
+            chain = cfg.get("layer", "mlp") == "mlp"
             raw = {s: [] for s in fns}
-            warm, errs = {}, dict(errors)
+            warm, errs, cfns = {}, dict(errors), {}
             for s in list(fns):
                 try:
                     t0 = time.perf_counter()
+                    cfns[s] = graphed(s, fns[s], x)
                     for _ in range(a.warmup):
-                        fns[s](x)
+                        cfns[s](x)
                     torch.cuda.synchronize(dev)
                     warm[s] = round((time.perf_counter() - t0) * 1000.0, 1)
                 except Exception as exc:  # noqa: BLE001
@@ -240,11 +380,11 @@ def worker(a):
                 random.Random(f"round:{m}:{r}").shuffle(order)
                 for s in order:
                     for _ in range(a.reps):
-                        raw[s].append(_timed(fns[s], x, a.calls, dev))
+                        raw[s].append(_timed(cfns[s], x, a.calls, dev, chain))
             checks = {}
             for s in live:
                 if s.startswith("truestar"):
-                    checks[s] = check_side(fns[s], cfg, w, x, rank, world, dev, a.check_rows)
+                    checks[s] = check_side(cfns[s], cfg, w, x, rank, world, dev, a.check_rows, xfull)
             res = {}
             for s in sides:
                 if s in errs:
@@ -266,12 +406,18 @@ def worker(a):
     if rank == 0:
         with open(os.path.join(a.dir, "rank0.json"), "w", encoding="utf-8") as f:
             json.dump(out, f, default=str)
+    code = 1 if "error" in out else 0
     try:
         dist.barrier()
-        dist.destroy_process_group()
+        torch.cuda.synchronize(dev)
     except Exception:  # noqa: BLE001
         pass
-    return 1 if "error" in out else 0
+    # Leave without destroy_process_group: with CUDA graphs that recorded NCCL collectives still alive
+    # (the _g sides, and max-autotune's own graphs) it never returned on 4x A10G (W = 2 ranks sat 25 min
+    # after their results were written). Everything is on disk and every rank has passed the barrier.
+    sys.stdout.flush()
+    sys.stderr.flush()
+    os._exit(code)
 
 
 def run_world_size(a, world, cfg, d):
@@ -351,6 +497,7 @@ def main(argv=None):
     ap.add_argument("--sides", default=",".join(SIDES))
     ap.add_argument("--d", type=int, default=4096)
     ap.add_argument("--ffn", type=int, default=14336)
+    ap.add_argument("--layer", default="mlp", choices=LAYERS, help="mlp, or one row or column linear layer")
     ap.add_argument("--rounds", type=int, default=5)
     ap.add_argument("--reps", type=int, default=5)
     ap.add_argument("--calls", type=int, default=20, help="forward calls per sample")
@@ -368,9 +515,13 @@ def main(argv=None):
         return worker(a)
     import benchspec as BS
     import torch
-    cfg = {"d": a.d, "ffn": a.ffn}
+    cfg = {"d": a.d, "ffn": a.ffn, "layer": a.layer}
+    model = {"mlp": "gated MLP down(silu(gate x) * up x), bfloat16, no bias",
+             "row": f"one row parallel linear [{a.d}, {a.ffn}] (K {a.ffn} split), bfloat16, no bias",
+             "column": f"one column parallel linear [{a.ffn}, {a.d}] (N {a.ffn} split), bfloat16, no bias"}[a.layer]
+    label = {"mlp": "gated MLP", "row": "row linear", "column": "column linear"}[a.layer]
     ngpu = torch.cuda.device_count()
-    doc = {"bench": "tp_tree", "workload": dict(cfg, model="gated MLP down(silu(gate x) * up x), bfloat16, no bias",
+    doc = {"bench": "tp_tree", "workload": dict(cfg, model=model,
                                                 forward_only=True),
            "gpus": ngpu, "gpu": torch.cuda.get_device_name(0) if ngpu else None, "rounds": a.rounds,
            "reps": a.reps, "calls_per_sample": a.calls, "warmup": a.warmup, "sides": a.sides.split(","), "rows": []}
@@ -382,7 +533,7 @@ def main(argv=None):
         with tempfile.TemporaryDirectory(prefix="ts_tp_") as d:
             res = run_world_size(a, w, cfg, d)
         for m, c in (res.get("cases") or {}).items():
-            row = {"case": f"gated MLP d{a.d} ffn{a.ffn} bf16 tokens {m}", "tokens": int(m), "world": w,
+            row = {"case": f"{label} d{a.d} ffn{a.ffn} bf16 tokens {m}", "tokens": int(m), "world": w,
                    "sides": c["sides"], "checks": c["checks"], "peak_mib_rank0": c.get("peak_mib")}
             if pre is not None:
                 row["preflight"] = pre

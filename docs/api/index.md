@@ -14,7 +14,7 @@ New here? Start with [GETTING_STARTED.md](../GETTING_STARTED.md), then the
 | [`truestar.nn`](truestar_nn.md) | layers, initializers, losses and metrics for native models | 100 | 100 |
 | [`truestar.optim`](truestar_optim.md) | optimizers, learning rate schedules and gradient clipping | 39 | 39 |
 | [`truestar.ops`](truestar_ops.md) | tensor operations inside a native function | 78 | 78 |
-| [`truestar.data`](truestar_data.md) | deterministic data loading, sharding and resume | 23 | 23 |
+| [`truestar.data`](truestar_data.md) | deterministic data loading, sharding and resume | 24 | 24 |
 | [`truestar.rng`](truestar_rng.md) | keyed random numbers with the same bits on every backend | 12 | 12 |
 | [`truestar.compiler`](truestar_compiler.md) | the compiled executor and its verification | 16 | 16 |
 | [`truestar.models`](truestar_models.md) | Hugging Face decoder checkpoints built natively | 35 | 35 |
@@ -33,7 +33,7 @@ New here? Start with [GETTING_STARTED.md](../GETTING_STARTED.md), then the
 | [`truestar.track`](truestar_track.md) | experiment tracking: fit callbacks, rank 0 logging, MLflow and W&B | 9 | 9 |
 | [`truestar.testing`](truestar_testing.md) | fault injection layers and ops to validate a check setup | 2 | 2 |
 | [`truestar.manifest`](truestar_manifest.md) | run manifests and bit equality certificates | 8 | 8 |
-| [`truestar.kernelset`](truestar_kernelset.md) | the kernel set ID of the bit deciding code and the gate of bit affecting settings | 11 | 11 |
+| [`truestar.kernelset`](truestar_kernelset.md) | the kernel set ID of the bit deciding code and the gate of bit affecting settings | 13 | 13 |
 | [`truestar.attest`](truestar_attest.md) | signed in-toto attestations of Truestar evidence, build records, training challenges | 34 | 34 |
 | [`truestar.selftest`](truestar_selftest.md) | install time self test and the qualification kit record | 7 | 7 |
 | [`truestar.witness`](truestar_witness.md) | the one command outsider check: published corpus, one ulp tamper, OWED status | 10 | 10 |
@@ -51,7 +51,7 @@ New here? Start with [GETTING_STARTED.md](../GETTING_STARTED.md), then the
 | [`truestar.rlpair`](truestar_rlpair.md) | RL trainer and sampler logprobs compared | 19 | 19 |
 | [`truestar.rlpair_xvendor`](truestar_rlpair_xvendor.md) | RL rollout on one device or vendor, trainer on another | 14 | 14 |
 | [`truestar.changepack`](truestar_changepack.md) | upgrade packs that carry their own revalidation | 13 | 13 |
-| [`truestar.referee`](truestar_referee.md) | the CPU referee for verifiable inference | 12 | 12 |
+| [`truestar.referee`](truestar_referee.md) | the CPU referee for verifiable inference | 32 | 32 |
 | [`truestar.live`](truestar_live.md) | exact redundancy at run time: twin runs and lockstep votes | 23 | 23 |
 | [`truestar.medpath`](truestar_medpath.md) | a medical imaging inference path with the same bits end to end | 31 | 31 |
 | [`truestar.medpath.dicom`](truestar_medpath_dicom.md) | an integer only reader for uncompressed grayscale DICOM | 5 | 5 |
@@ -76,7 +76,7 @@ New here? Start with [GETTING_STARTED.md](../GETTING_STARTED.md), then the
 | [`truestar.invariants`](truestar_invariants.md) | run time checks of identities the math guarantees | 14 | 14 |
 | [`truestar.logitbound`](truestar_logitbound.md) | attention logit overflow proven ahead of time from the weights | 13 | 13 |
 | [`truestar.lpgemm`](truestar_lpgemm.md) | low precision GEMM training, every GEMM verified against float64 | 15 | 15 |
-| [`truestar.onpolicy`](truestar_onpolicy.md) | bitwise on policy RL on Truestar's own programs | 18 | 18 |
+| [`truestar.onpolicy`](truestar_onpolicy.md) | bitwise on policy RL on Truestar's own programs | 30 | 30 |
 | [`truestar.prefixcheck`](truestar_prefixcheck.md) | does a cached prefix give the bits of one full prefill | 3 | 3 |
 | [`truestar.prreceipt`](truestar_prreceipt.md) | PR receipts: record a command's verdict, verify it by rerunning | 18 | 18 |
 | [`truestar.gpuaudit`](truestar_gpuaudit.md) | GPU health audit by replay and float64 check | 6 | 6 |

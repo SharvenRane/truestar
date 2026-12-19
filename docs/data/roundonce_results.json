@@ -748,5 +748,61 @@
     "truestar_round_once_Geps": 2.83093419525335
    }
   }
+ },
+ "trig_cpu_sweep": {
+  "cos": {
+   "bound_B": 5.05484544688851e-15,
+   "domain_abs_max": 16777216.0,
+   "flag_rule": "midpoint distance <= B, or |y| < 2^-14 with |x| > 3/4",
+   "flagged": 16714,
+   "flagged_mismatch": 0,
+   "live_inputs": 2533359618,
+   "mismatch_answers_hex": [],
+   "mismatch_inputs_hex": [],
+   "sample_max_rel": 3.1592784043053187e-16,
+   "sample_max_rel_in_2^-53": 2.8456250088778177,
+   "sample_n": 87367,
+   "sample_seconds": 1.1,
+   "sample_worst_input": 1977.6956787109375,
+   "small_exhaustive": {
+    "bfloat16": {
+     "mismatch": 0,
+     "sha256_bits": "c03706af8323147b7c1987b0d63a52b3c48132a0c7d8a804ccca3690cc6e46f3"
+    },
+    "float16": {
+     "mismatch": 0,
+     "sha256_bits": "04631c5d39cd6ac2e07922ac9783f7bb135613652daaddbb9a95c73519e75c1f"
+    }
+   },
+   "sweep_seconds": 113.0,
+   "workers": 16
+  },
+  "sin": {
+   "bound_B": 4.725165620305457e-15,
+   "domain_abs_max": 16777216.0,
+   "flag_rule": "midpoint distance <= B, or |y| < 2^-14 with |x| > 3/4",
+   "flagged": 15372,
+   "flagged_mismatch": 0,
+   "live_inputs": 2533359616,
+   "mismatch_answers_hex": [],
+   "mismatch_inputs_hex": [],
+   "sample_max_rel": 2.9532285126909104e-16,
+   "sample_max_rel_in_2^-53": 2.6600317658589416,
+   "sample_n": 87367,
+   "sample_seconds": 0.2,
+   "sample_worst_input": 10508.4931640625,
+   "small_exhaustive": {
+    "bfloat16": {
+     "mismatch": 0,
+     "sha256_bits": "05a1a1f07a7434037f826b67588e60439c079189ec7f81fae0ce662fd41c144d"
+    },
+    "float16": {
+     "mismatch": 0,
+     "sha256_bits": "64be3022e5c203f44ed9e22270da52971b3022d0efb0f2a86e77a9a90756c2e3"
+    }
+   },
+   "sweep_seconds": 125.7,
+   "workers": 16
+  }
  }
 }

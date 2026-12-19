@@ -14,6 +14,12 @@ import tempfile
 import time
 
 import pytest
+import platform as _platform
+
+# torch's own CPU kernels on arm64 (torch 2.15 on a Graviton3, 0.6 J4, local_agents/DONE_06_L9.md):
+# strict, so a torch that fixes them fails here and the mark is removed
+_TORCH_ARM64 = pytest.mark.xfail(_platform.machine().lower() in ("arm64", "aarch64"), strict=True,
+                                 reason="torch on arm64: " + "float32 tanh up to 1324 ulp off (0.56 on x86_64)")
 import torch
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -199,6 +205,7 @@ def test_fault_demo_blames_the_cuda_only_layer(tmp_path):
     assert "layer3.1.bn2.1" in p.stdout
 
 
+@_TORCH_ARM64
 def test_backward_check_finds_what_the_forward_check_cannot(tmp_path):
     fwd = run(tmp_path, "check", ex("backward_model.py"), "--backends", "cpu", "--no-repro")
     assert fwd.returncode == 0, fwd.stdout + fwd.stderr

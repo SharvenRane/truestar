@@ -22,7 +22,7 @@ cp = compile_program(program, "cuda", "float16", portable_tensor_cores=True)
 cp = compile_program(program, "cuda", "float32", allow_tf32=True, portable_tensor_cores=True)
 ```
 ```
-truestar fingerprint --arms truestar_det,truestar_portable --json fp.json
+truestar fingerprint --arms truestar_det,truestar_portable --json-out fp.json
 ```
 
 ## Why

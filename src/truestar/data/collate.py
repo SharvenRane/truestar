@@ -7,6 +7,7 @@ and bools bool on every OS (numpy's default int is 32 bits on Windows with numpy
 
 from __future__ import annotations
 
+import contextlib
 import os
 from typing import Any, Callable, List, Optional
 
@@ -38,6 +39,23 @@ def set_allocator(alloc: Optional[Callable[[tuple, np.dtype], Optional[np.ndarra
     """Where the default collate allocates its numeric arrays (None: the usual memory)."""
     global _ALLOC
     _ALLOC = alloc
+
+
+def in_slot() -> bool:
+    """Whether numeric arrays are being allocated in a slot (a process worker filling a batch)."""
+    return _ALLOC is not None
+
+
+@contextlib.contextmanager
+def usual_memory():
+    """Inside: numeric arrays go to the usual memory, not to a slot (for intermediate arrays built
+    before the arrays that make up the batch)."""
+    global _ALLOC
+    saved, _ALLOC = _ALLOC, None
+    try:
+        yield
+    finally:
+        _ALLOC = saved
 
 
 _SCALARS = {bool: np.bool_, int: np.int64, float: np.float64}

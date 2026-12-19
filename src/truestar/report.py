@@ -153,3 +153,55 @@ def render_text(report: "CheckReport", top: int = 5) -> str:
     overall = LABEL[report.status]
     lines.append(f"overall: {overall}")
     return "\n".join(lines)
+
+
+_COLUMNS = ("backend", "status", "worst error", "bound", "worst module", "output error", "codes")
+
+
+def _summary_cells(report: "CheckReport") -> list:
+    """The compact table's rows as strings: one per backend (CheckReport.summary_rows)."""
+    return [[r["backend"], LABEL.get(r["status"], str(r["status"])), _e(r["worst_error"]), _e(r["bound"]),
+             r["worst_module"] or "-", _e(r["output_error"]), ", ".join(r["codes"]) or "-"]
+            for r in report.summary_rows()]
+
+
+def summary_html(report: "CheckReport") -> str:
+    """A check report as a compact HTML table for notebooks: the verdict, then per backend the worst module
+    error against its bound, the output error and the codes. Every string from the report is escaped.
+
+    Args:
+        report: the ``CheckReport``.
+
+    Returns:
+        An HTML fragment.
+    """
+    from html import escape
+
+    head = (f"<p><b>truestar check</b> {escape(str(report.model_name))} ({escape(str(report.dtype).replace('torch.', ''))}"
+            f", reference {escape(str(report.reference))}): <b>{escape(LABEL.get(report.status, str(report.status)))}</b>"
+            + (f", codes {escape(', '.join(report.codes))}" if report.codes else "") + "</p>")
+    rows = "".join("<tr>" + "".join(f"<td>{escape(str(c))}</td>" for c in cells) + "</tr>"
+                   for cells in _summary_cells(report))
+    table = ("<table><thead><tr>" + "".join(f"<th>{escape(c)}</th>" for c in _COLUMNS) + "</tr></thead><tbody>"
+             + rows + "</tbody></table>")
+    skipped = "".join(f"<p>{escape(line.strip())}</p>" for line in skipped_lines(report.skipped))
+    return "<div class=\"truestar-check\">" + head + table + skipped + "</div>"
+
+
+def summary_markdown(report: "CheckReport") -> str:
+    """The same compact table as Markdown (``|`` in a cell is escaped).
+
+    Args:
+        report: the ``CheckReport``.
+
+    Returns:
+        Markdown text.
+    """
+    def cell(s) -> str:
+        return str(s).replace("|", "\\|").replace("\n", " ")
+
+    lines = [f"**truestar check** {cell(report.model_name)}: **{cell(LABEL.get(report.status, report.status))}**", "",
+             "| " + " | ".join(_COLUMNS) + " |", "|" + "---|" * len(_COLUMNS)]
+    lines += ["| " + " | ".join(cell(c) for c in cells) + " |" for cells in _summary_cells(report)]
+    lines += [cell(line.strip()) for line in skipped_lines(report.skipped)]
+    return "\n".join(lines)

@@ -55,6 +55,8 @@ PYTHONPATH=src python scripts/rocm_compile_matrix.py --targets gfx942,gfx1100,gf
 PYTHONPATH=src python scripts/rocm_compile_matrix.py --candidates      # every tuning candidate
 ```
 
+The matrix builds up to 8 cases at once, each in its own process (`--jobs N` sets it, `--jobs 1` builds in order in one process); the rows and their order do not depend on it. With `--candidates` on an 8 vCPU box it took 171 s with 8 jobs against 613 s with one.
+
 Every result carries TS885: compiled and not run, so nothing about its values is verified.
 
 ## 2. Targets

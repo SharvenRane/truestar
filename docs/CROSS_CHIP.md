@@ -138,6 +138,67 @@ What this shows, and what it does not:
   three (80 passed, 80 skipped each: ROCm, Metal and the cross machine test); `tests/test_shared_fit.py`
   passed (11 of 11).
 
+## Same vendor records at one commit on torch 2.15: A10G, L4, L40S, H100
+
+`truestar fingerprint --fresh-cache` ran on 2026-12-10 at commit 45388195 (clean tree) on four AWS instances,
+each from an empty kernel, Triton and Inductor cache; the L4, the A10G and the H100 ran it a second time in a
+new process with a second empty cache and every row was equal to the first run:
+
+| GPU | architecture | SMs | driver | CUDA | torch | Triton | cuDNN | file |
+|---|---|---|---|---|---|---|---|---|
+| A10G (g5.2xlarge) | Ampere, cc 8.6 | 80 | 620.70.06 | 13.2 | 2.15.0+cu132 | 3.9.0 | 9.26 | [fp06_a10g.json](cross_chip/fp06_a10g.json) |
+| L4 (g6.xlarge) | Ada, cc 8.9 | 58 | 620.70.06 | 13.2 | 2.15.0+cu132 | 3.9.0 | 9.26 | [fp06_l4.json](cross_chip/fp06_l4.json) |
+| L40S (g6e.2xlarge) | Ada, cc 8.9 | 142 | 620.70.06 | 13.2 | 2.15.0+cu132 | 3.9.0 | 9.26 | [fp06_l40s.json](cross_chip/fp06_l40s.json) |
+| H100 (p5.4xlarge) | Hopper, cc 9.0 | 132 | 620.70.06 | 13.2 | 2.15.0+cu132 | 3.9.0 | 9.26 | [fp06_h100.json](cross_chip/fp06_h100.json) |
+
+Rows of 4 (batch 1, 7, 64, 256) whose output hashes are equal on the A10G, the L4 and the L40S. The
+`truestar_det` column is the claim; `tests/test_cross_chip_records.py` recomputes every cell from the files.
+
+| case | dtype | truestar_det | truestar_default | eager | inductor |
+|---|---|---|---|---|---|
+| mlp | float32 | **4 of 4** | 4 of 4 | 0 of 4 | 0 of 4 |
+| mlp | tf32 | **4 of 4** | 4 of 4 | 0 of 4 | 0 of 4 |
+| mlp | float16 | **4 of 4** | 4 of 4 | 0 of 4 | 0 of 4 |
+| mlp | bfloat16 | **4 of 4** | 4 of 4 | 1 of 4 | 1 of 4 |
+| transformer | float32 | **4 of 4** | 4 of 4 | 0 of 4 | 0 of 4 |
+| transformer | tf32 | **4 of 4** | 4 of 4 | 2 of 4 | 2 of 4 |
+| transformer | float16 | **4 of 4** | 4 of 4 | 3 of 4 | 3 of 4 |
+| transformer | bfloat16 | **4 of 4** | 4 of 4 | 3 of 4 | 3 of 4 |
+| llama_step | float32 | **4 of 4** | 4 of 4 | 0 of 4 | 0 of 4 |
+| llama_step | tf32 | **4 of 4** | 4 of 4 | 0 of 4 | 0 of 4 |
+| llama_step | float16 | **4 of 4** | 4 of 4 | 0 of 4 | 0 of 4 |
+| llama_step | bfloat16 | **4 of 4** | 4 of 4 | 1 of 4 | 1 of 4 |
+| resnet18 | float32 | **4 of 4** | 4 of 4 | 0 of 4 | 0 of 4 |
+| resnet18 | tf32 | **4 of 4** | 4 of 4 | 0 of 4 | 0 of 4 |
+| resnet18 | float16 | **4 of 4** | 4 of 4 | 0 of 4 | 0 of 4 |
+| resnet18 | bfloat16 | **4 of 4** | 4 of 4 | 2 of 4 | 0 of 4 |
+
+* Every Truestar row (67 deterministic, the three legacy cases included, and 64 default mode rows) gave the
+  same bits on sm_86 and sm_89 on this toolchain too, as on torch 2.11 and Triton 3.7.1 (the section above).
+* The H100 is another architecture: its deterministic rows are not claimed equal to these three (12 of 67
+  are). Across architectures the claim is the same bits mode, which gave the sm_120 bits on the H100 (the
+  H100 section below).
+* Run to run: every row of every arm equal in process on all four GPUs, and between the two processes where
+  the second ran.
+
+## H100 at one commit (2026-12-10)
+
+One H100 80GB HBM3 (sm_90, AWS p5.4xlarge in eu-west-2, driver 620.70.06, CUDA 13.2, torch 2.15.0+cu132,
+Triton 3.9.0) ran at commit 45388195, where every Truestar Triton dot on sm_90 takes mma.sync, as on the
+older GPUs (src/truestar/hopper_mma.py, tests/test_hopper_mma.py passed there).
+
+* Same bits mode (`scripts/xvendor_bits.py run` and `run-causal32`): all 19 cases and the 3 causal float32
+  attention cases gave the RTX 5060's (sm_120) hashes, run to run equal:
+  [xvendor_h100_06.json](cross_chip/xvendor_h100_06.json),
+  [xvendor_causal32_h100_06.json](cross_chip/xvendor_causal32_h100_06.json).
+  `tests/test_cross_chip_records.py` checks them case by case against the sm_120 files.
+* Default mode (`tests/test_xnvidia_default.py`): five cases equal the pin; float32 attention gives a hash
+  of its own on sm_90 (c3beba268dfd409b), as sm_86 and sm_89 do, pinned as `other_bits_on_cc` 9.0 in the
+  Triton 3.9.0 record.
+* `truestar fingerprint --fresh-cache`, twice in two processes with empty caches: every row run to run
+  equal. Its deterministic rows are not claimed equal to the A10G, L4 or L40S: across architectures only
+  the same bits mode is.
+
 ## The three GPUs
 
 | GPU | architecture | SMs | driver | CUDA | torch | Triton | cuDNN | OS | files |
@@ -234,7 +295,7 @@ run on it.
 ## Run it
 
 ```
-truestar fingerprint --json mine.json --fresh-cache
+truestar fingerprint --json-out mine.json --fresh-cache
 truestar fingerprint compare theirs.json mine.json
 ```
 

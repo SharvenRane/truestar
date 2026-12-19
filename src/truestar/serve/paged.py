@@ -17,7 +17,9 @@ not change a bit either, since a block whose scores are all masked to minus infi
 max unchanged, scales the running sums by exp(0) = 1 and adds exact zeros. So the fused kernel gives
 every row the same bits alone, batched, from the prefix cache or in a prefill chunk, as the
 gather and full width attention it replaces did, at a cost that grows with the row's own length
-instead of ``max_len``.
+instead of ``max_len``. float16 and bfloat16 pools cut the row's blocks into chunks of
+``PAGED_CHUNK_KEYS`` slots, one program per (row, KV head, chunk), and merge the chunks in order in a
+second kernel: the chunks too follow the row's position alone, so the same holds.
 
 The float64 reference (ir/reference.py) gathers the row's slots and runs a plain masked softmax in
 float64; the compiled program region checks the kernel against it on its first call, like every
@@ -199,6 +201,135 @@ def _cuda(q, kp, vp, table, pos, layer, block, scale):
     return out
 
 
+# 16 bit pools (float16, bfloat16): the row's blocks are cut into chunks of PAGED_CHUNK_KEYS slots (a
+# count of whole blocks, set by the block size alone), one program per (row, KV head, chunk) with the
+# query heads of the group on tensor core products, each chunk's running max, sum and weighted sum
+# stored, then merged in chunk order by one program per (row, KV head). The chunks and their order follow
+# the row's own position, so a row's bits stay the same alone, batched, under any table width or pool,
+# as the one program walk's do. One program per (row, KV head) left 32 programs on 142 SMs for 8 rows of
+# 4 KV heads; float32 keeps that walk (its bits unchanged). Measured 2026-12-10 on an L40S (1500 MHz,
+# graphed, 8 ragged rows of 640 to 4096 slots, 16 query heads over 4, D 128): see
+# local_agents/DONE_06_L4_S4.md.
+PAGED_CHUNK_KEYS = 256
+
+
+@functools.lru_cache(maxsize=None)
+def _triton_split_kernels():
+    import triton
+    import triton.language as tl
+
+    @triton.jit
+    def paged_part(q, kp, vp, table, pos, ws, layer, M, NB, NS, scale,
+                   H: tl.constexpr, HKV: tl.constexpr, G: tl.constexpr, D: tl.constexpr, BLK: tl.constexpr,
+                   NL: tl.constexpr, GP: tl.constexpr, DP: tl.constexpr, BP: tl.constexpr, CB: tl.constexpr):
+        n = tl.program_id(0)
+        g = tl.program_id(1)
+        c = tl.program_id(2)
+        p = tl.load(pos + n)
+        ok = (p >= 0) & (p < M * BLK)
+        nblk = tl.where(ok, p // BLK + 1, 0)
+        j0 = c * CB
+        if j0 < nblk:
+            gi = tl.arange(0, GP)
+            di = tl.arange(0, DP)
+            ti = tl.arange(0, BP)
+            gm = gi < G
+            dm = di < D
+            qrow = (n * H + g * G + gi).to(tl.int64)
+            qv = tl.load(q + qrow[:, None] * D + di[None, :], mask=gm[:, None] & dm[None, :], other=0.0)
+            m = tl.full([GP], float("-inf"), tl.float32)
+            l = tl.zeros([GP], tl.float32)
+            acc = tl.zeros([GP, DP], tl.float32)
+            bad = tl.zeros([GP], tl.int32)
+            for j in range(j0, tl.minimum(nblk, j0 + CB)):
+                b = tl.load(table + n.to(tl.int64) * M + j)
+                bok = (b >= 0) & (b < NB)
+                bad = tl.maximum(bad, tl.where(bok, 0, 1))
+                for t0 in range(0, BLK, BP):           # the block in tiles of BP slots, in order
+                    tt = t0 + ti
+                    tm = tt < BLK
+                    slot = tl.where(bok, b, 0).to(tl.int64) * BLK + tt
+                    base = ((slot * NL + layer) * HKV + g) * D
+                    kv = tl.load(kp + base[:, None] + di[None, :], mask=tm[:, None] & dm[None, :], other=0.0)
+                    s = tl.dot(qv, tl.trans(kv), input_precision="ieee") * scale
+                    s = tl.where((((j * BLK + tt) <= p) & tm)[None, :], s, float("-inf"))
+                    mn = tl.maximum(m, tl.max(s, axis=1))
+                    a = tl.exp(m - mn)
+                    e = tl.exp(s - mn[:, None])
+                    l = l * a + tl.sum(e, axis=1)
+                    vv = tl.load(vp + base[:, None] + di[None, :], mask=tm[:, None] & dm[None, :], other=0.0)
+                    acc = acc * a[:, None] + tl.dot(e.to(vv.dtype), vv, input_precision="ieee")
+                    m = mn
+            w = (((n.to(tl.int64) * HKV + g) * NS + c) * GP + gi) * (DP + 3)
+            tl.store(ws + w, m)
+            tl.store(ws + w + 1, l)
+            tl.store(ws + w + 2, bad.to(tl.float32))
+            tl.store(ws + w[:, None] + 3 + di[None, :], acc)
+
+    @triton.jit
+    def paged_merge(ws, pos, out, M, NS,
+                    H: tl.constexpr, HKV: tl.constexpr, G: tl.constexpr, D: tl.constexpr, BLK: tl.constexpr,
+                    GP: tl.constexpr, DP: tl.constexpr, CB: tl.constexpr):
+        n = tl.program_id(0)
+        g = tl.program_id(1)
+        p = tl.load(pos + n)
+        ok = (p >= 0) & (p < M * BLK)
+        nblk = tl.where(ok, p // BLK + 1, 0)
+        gi = tl.arange(0, GP)
+        di = tl.arange(0, DP)
+        gm = gi < G
+        dm = di < D
+        m = tl.full([GP], float("-inf"), tl.float32)
+        l = tl.zeros([GP], tl.float32)
+        acc = tl.zeros([GP, DP], tl.float32)
+        bad = tl.zeros([GP], tl.float32)
+        for c in range(0, (nblk + CB - 1) // CB):
+            w = (((n.to(tl.int64) * HKV + g) * NS + c) * GP + gi) * (DP + 3)
+            mc = tl.load(ws + w)
+            lc = tl.load(ws + w + 1)
+            bad = tl.maximum(bad, tl.load(ws + w + 2))
+            ac = tl.load(ws + w[:, None] + 3 + di[None, :])
+            mn = tl.maximum(m, mc)
+            a = tl.exp(m - mn)
+            b = tl.exp(mc - mn)
+            l = l * a + lc * b
+            acc = acc * a[:, None] + ac * b[:, None]
+            m = mn
+        o = acc / l[:, None]
+        o = tl.where((ok & (bad == 0))[:, None], o, float("nan"))
+        qrow = (n * H + g * G + gi).to(tl.int64)
+        tl.store(out + qrow[:, None] * D + di[None, :], o.to(out.dtype.element_ty), mask=gm[:, None] & dm[None, :])
+
+    return paged_part, paged_merge
+
+
+def _cuda16(q, kp, vp, table, pos, layer, block, scale):
+    """16 bit pools: the chunked walk (PAGED_CHUNK_KEYS) and its ordered merge."""
+    n, h, d = q.shape
+    hkv = kp.shape[2]
+    g = h // hkv
+    q = q.contiguous()
+    kp, vp = kp.contiguous(), vp.contiguous()
+    table = table.long().contiguous()
+    pos = pos.long().reshape(n).contiguous()
+    out = torch.empty_like(q)
+    if n == 0:
+        return out
+    blk = int(block)
+    cb = max(1, PAGED_CHUNK_KEYS // blk)
+    ns = -(-table.shape[1] // cb)
+    gp, dp = max(16, _pow2(g)), max(16, _pow2(d))
+    bp = min(64 if dp >= 128 else 128, max(16, _pow2(blk)))     # k and v tiles of at most 16 KB (bf16 D 128)
+    ws = torch.empty(n * hkv * ns * gp * (dp + 3), dtype=torch.float32, device=q.device)
+    part, merge = _triton_split_kernels()
+    part[(n, hkv, ns)](q, kp, vp, table, pos, ws, int(layer), table.shape[1], kp.shape[0] // blk, ns, float(scale),
+                       H=h, HKV=hkv, G=g, D=d, BLK=blk, NL=kp.shape[1], GP=gp, DP=dp, BP=bp, CB=cb,
+                       num_warps=4, num_stages=2, enable_fp_fusion=False)
+    merge[(n, hkv)](ws, pos, out, table.shape[1], ns, H=h, HKV=hkv, G=g, D=d, BLK=blk, GP=gp, DP=dp, CB=cb,
+                    num_warps=4, enable_fp_fusion=False)
+    return out
+
+
 # ----------------------------------------------------------------------------- CPU: numba
 
 
@@ -261,6 +392,8 @@ def paged_attention_kernel(q, kp, vp, table, pos, layer: int, block: int, scale:
     _check_layer(kp, layer)
     if q.device.type == "cuda" and q.dtype == torch.float32 and kp.dtype == torch.float32:
         return _cuda(q, kp, vp, table, pos, layer, block, scale)
+    if q.device.type == "cuda" and q.dtype in (torch.float16, torch.bfloat16) and kp.dtype == vp.dtype == q.dtype:
+        return _cuda16(q, kp, vp, table, pos, layer, block, scale)
     if q.device.type == "cpu":
         return _cpu(q, kp, vp, table, pos, layer, block, scale)
     return reference(q, kp, vp, table, pos, layer, block, scale).to(q.dtype)

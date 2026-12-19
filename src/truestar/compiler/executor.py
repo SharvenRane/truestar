@@ -113,7 +113,7 @@ def _options(device: str, dtype: str, allow_tf32: Optional[bool], hidden: Dict[s
 
 def compile_program(program: Program, device: str = "cuda", dtype: str = "float32", *,
                     verify: Optional[str] = None, allow_tf32: Optional[bool] = None, allow_fallback: bool = True,
-                    deterministic: Optional[bool] = None, memory_budget=None,
+                    deterministic: Optional[bool] = None, memory_budget: Any = None,
                     memory_dims: Optional[Dict[str, int]] = None, recompute: bool = False,
                     memory_reuse: bool = True, sentinels=None, sentinel_read: str = "call",
                     library: Sequence[str] = (), accept_ill_conditioned: bool = False, graphs: str = "auto",
@@ -377,11 +377,11 @@ class CompiledExecutor(Executor):
 
     def __init__(self, device: str = "cuda", dtype: str = "float32", *, verify: Optional[str] = None,
                  allow_tf32: Optional[bool] = None, allow_fallback: bool = True,
-                 deterministic: Optional[bool] = None, memory_budget=None,
+                 deterministic: Optional[bool] = None, memory_budget: Any = None,
                  memory_dims: Optional[Dict[str, int]] = None, recompute: bool = False, memory_reuse: bool = True,
-                 sentinels=None, sentinel_read: str = "call", library: Sequence[str] = (),
+                 sentinels: Any = None, sentinel_read: str = "call", library: Sequence[str] = (),
                  accept_ill_conditioned: bool = False, policy_invariant: bool = False, same_bits: bool = False,
-                 **hidden):
+                 **hidden: Any) -> None:
         self.options = _options(device, dtype, allow_tf32, hidden, deterministic, memory_reuse, sentinels,
                                 sentinel_read, library, accept_ill_conditioned, same_bits=same_bits,
                                 policy_invariant=policy_invariant)

@@ -50,6 +50,9 @@ from .lower import DimTable, KernelSpec, Lowering, NotLowerable, Options, kind_o
 STATS = {"programs": 0, "kernels": 0, "regions": 0}
 STALL_CHECK_FROM = 256     # while loops: first iteration at which a stalled loop is looked for
 STALL_CHECK_EVERY = 256
+# Convolution weight gradients and their updates on a second CUDA stream (Plan._side_ops): the same
+# launches on the same operands; False keeps them in the plain order (a measurement hook).
+WGRAD_STREAM = True
 
 
 class NearTieWarning(UserWarning):
@@ -241,7 +244,7 @@ class Runtime:
     """Per call facts shared by every step: evaluated dims, symbol bindings, the verify mode."""
 
     __slots__ = ("dims", "values", "bindings", "mode", "opts", "stats", "cache", "pending", "checked", "chk",
-                 "node", "timer", "update", "decisions", "quant_boundary", "on_output", "tight", "kenv",
+                 "node", "timer", "update", "decisions", "round16", "quant_boundary", "on_output", "tight", "kenv",
                  "after_step", "sorts", "project", "tails", "flag_arena")
 
     def __init__(self, table: DimTable, values: Tuple[int, ...], mode: str, opts: Options):
@@ -264,6 +267,8 @@ class Runtime:
         # during a verified run: id of every top level float comparison's value -> the decision this
         # run took (recorded by the region checks, from the values the step really received)
         self.decisions: Optional[Dict[int, Optional[torch.Tensor]]] = None
+        # during a verified run: id of every 16 bit rounding whose pick goes into decisions (_round16)
+        self.round16: Optional[set] = None
         # during a verified run: id of the output of every W8A8 quant_linear -> its float64 value from
         # the activations the device really fed it (recorded by its region check; the end to end
         # reference takes it, so the format's activation codes follow the device's float16 inputs at
@@ -318,8 +323,11 @@ class Runtime:
             # inside a CUDA graph capture (CompiledTrainStep(graph=True)): no host read is allowed.
             # The flags are copied to pinned host memory inside the graph and read after each replay
             # (CAPTURED_PENDING, train/compiled.py), so a bad index in a replay still raises.
-            host = torch.zeros(len(pending), dtype=torch.int32, pin_memory=True)
-            host.copy_(flags.to(torch.int32), non_blocking=True)
+            # A bool flag is copied as it is: one copy node and no conversion kernel per step
+            if flags.dtype != torch.bool:
+                flags = flags.to(torch.int32)
+            host = torch.zeros(len(pending), dtype=flags.dtype, pin_memory=True)
+            host.copy_(flags, non_blocking=True)
             CAPTURED_PENDING.append((host, [p[1:] for p in pending]))
             return
         if bool(flags.any()):
@@ -450,6 +458,15 @@ def _track_graphs() -> None:
 _track_graphs()
 
 
+def _receipt_binaries_match(rec: Dict[str, Any], col) -> bool:
+    """True when the kernel binaries a replay launched (``col.binaries``, by sha256, truestar._binsink)
+    are the ones the record's check receipt names; a record without a receipt names none to compare."""
+    r = rec.get("receipt")
+    if not isinstance(r, dict):
+        return True
+    return sorted(col.binaries) == r.get("binaries")
+
+
 def _no_live_cuda_graph() -> bool:
     """True when no stream is capturing and no torch.cuda.CUDAGraph object is alive in the process:
     by the objects _track_graphs saw made, or else by the garbage collector's object list (once per
@@ -492,16 +509,17 @@ def release_check_workspaces() -> None:
 FLIPS_HOST_FRACTION = 0.5    # share of the host's available memory the branch flip diagnosis may hold
 
 
-def _flips_over_budget(prog: Program, cpu_in) -> Optional[str]:
-    """None when the branch flip diagnosis (``_branch_flips``: a float64 reference run that keeps every
-    value) fits in FLIPS_HOST_FRACTION of the host memory available now, else the reason it is skipped.
-    No skip when the host cannot say what is available."""
+def _flips_over_budget(prog: Program, cpu_in, keep=()) -> Optional[str]:
+    """None when the branch flip diagnosis (``_branch_flips``: a float64 reference run that frees every
+    value after its last reader except ``keep``, the decisions and their operands) fits in
+    FLIPS_HOST_FRACTION of the host memory available now, else the reason it is skipped. No skip when
+    the host cannot say what is available."""
     from ..tolerance import _host_available
     avail = _host_available()
     if avail is None:
         return None
     try:
-        need = iref.all_values_bytes(prog, cpu_in)
+        need = iref.kept_peak_bytes(prog, cpu_in, keep)
     except Exception as exc:  # noqa: BLE001
         # as the GPU working set estimate (TS1655): the fault is named, and the diagnosis runs as before
         _verifier_fault("the float64 size of the branch decision diagnosis", exc)
@@ -509,9 +527,10 @@ def _flips_over_budget(prog: Program, cpu_in) -> Optional[str]:
     budget = int(FLIPS_HOST_FRACTION * avail)
     if need <= budget:
         return None
-    return (f"the branch decision diagnosis was skipped: its float64 reference run keeps every value of the "
-            f"program, about {need / 2 ** 30:.1f} GiB, over its budget of {budget / 2 ** 30:.1f} GiB "
-            f"({FLIPS_HOST_FRACTION:g} of the {avail / 2 ** 30:.1f} GiB of host memory available)")
+    return (f"the branch decision diagnosis was skipped: its float64 reference run, keeping the "
+            f"{len(keep)} decision values and operands, peaks at about {need / 2 ** 30:.1f} GiB, over its budget "
+            f"of {budget / 2 ** 30:.1f} GiB ({FLIPS_HOST_FRACTION:g} of the {avail / 2 ** 30:.1f} GiB of host "
+            f"memory available)")
 
 
 def _note_cut_accept(program: str, output: str, error: float, bar: float, cut: Dict[str, Any],
@@ -705,6 +724,10 @@ def saturate(t: torch.Tensor, dtype: torch.dtype) -> torch.Tensor:
     if t.dtype.itemsize <= torch.empty((), dtype=dtype).itemsize or t.numel() == 0:
         return t
     big = torch.finfo(dtype).max
+    if t.is_floating_point():
+        lo, hi = torch.aminmax(t)      # one pass: every entry within the range (a NaN or infinity fails this)
+        if bool((lo >= -big) & (hi <= big)):
+            return t
     finite = torch.isfinite(t)
     if not bool((finite & (t.abs() > big)).any()):
         return t
@@ -1356,7 +1379,8 @@ class WaitStep(Step):
 
 
 class AdapterStep(Step):
-    """Casts a bool or integer tensor to the float form kernels load."""
+    """Casts a bool or integer tensor to the float form kernels load; a bool tensor CUDA kernels read
+    as bytes (dtype torch.uint8, Lowering.bool_bytes) is a uint8 view, no copy."""
 
     kind = "adapter"
 
@@ -1371,7 +1395,44 @@ class AdapterStep(Step):
             env: the slot list of the running plan.
             rt: the bound runtime of the call.
         """
-        env[self.dst] = env[self.src].to(device=self.device, dtype=self.dtype)
+        x = env[self.src]
+        if self.dtype is torch.uint8 and x.dtype is torch.bool:
+            x = x.to(device=self.device)
+            if x.data_ptr() % 4:     # kernels read the bytes as aligned 32 bit words (triton_backend load)
+                x = x.clone()
+            env[self.dst] = x.view(torch.uint8)
+        else:
+            env[self.dst] = x.to(device=self.device, dtype=self.dtype)
+
+
+class MaskScanStep(Step):
+    """The live ranges of a boolean attention mask (attention_bwd.mask_scan): eight int32 arrays from
+    one read of the mask, the row ones read by the attention forward kernel, all eight by its
+    backward (IndexStep.ranges_slots). compiler/lower.py _shared_mask_scan plans it."""
+
+    kind = "adapter"
+
+    def __init__(self, name, src, outs, causal, device):
+        super().__init__(name)
+        self.src, self.outs, self.causal, self.device = src, list(outs), bool(causal), device
+        self.in_slots = [src]
+
+    def run(self, env, rt):
+        """Scan the mask in the source slot and write the eight arrays to the output slots.
+
+        Args:
+            env: the slot list of the running plan.
+            rt: the bound runtime of the call.
+        """
+        from .attention_bwd import mask_scan
+        for s, r in zip(self.outs, mask_scan(env[self.src].to(device=self.device), self.causal)):
+            env[s] = r
+
+    def dry(self, env):
+        """The dry run's arrays: zeros of the outputs' shape (no launch)."""
+        m = env[self.src]
+        for s in self.outs:
+            env[s] = torch.zeros(tuple(m.shape[:-1]), dtype=torch.int32, device=self.device)
 
 
 class ImplStep(Step):
@@ -2320,7 +2381,7 @@ def _index_causal_conv_state_jvp(rt, a, args):
     return [ty.to(x.dtype), tS.to(x.dtype)]
 
 
-def _index_attention_grad(rt, a, args, lse=None):
+def _index_attention_grad(rt, a, args, lse=None, ranges=None):
     """attention_grad (ir/attention_grad.py) through compiler/attention_bwd.py: Truestar's Triton
     kernels on CUDA (fixed order sums, no atomics), float32 torch blocks on the CPU. ``lse``: the
     forward kernel's log sum exp per query row, when it stored one (Lowering.request_lse)."""
@@ -2331,11 +2392,14 @@ def _index_attention_grad(rt, a, args, lse=None):
     portable = bool(getattr(o, "same_bits", False) or getattr(o, "portable_tensor_cores", False))
     order = a.get("out_order")      # the storage order its layout readers want (layout_chain.choose_source_orders)
     pz = bool(a.get("pos_zero", False))  # +0.0 for -0.0: read as a zero padded sum's view (layout_chain.merge_zero_cats)
+    mk = {"mask": args[5]} if len(args) > 5 and args[5] is not None else {}    # a boolean mask (6th operand)
+    if mk and ranges is not None:      # its ranges, scanned once for the forward (MaskScanStep)
+        mk["ranges"] = ranges
     if lse is not None:
         return [attention_grad(*args[:5], float(a["scale"]), bool(a["is_causal"]), tf32=tf32, lse=lse,
-                               portable=portable, out_order=order, pos_zero=pz)]
+                               portable=portable, out_order=order, pos_zero=pz, **mk)]
     return [attention_grad(*args[:5], float(a["scale"]), bool(a["is_causal"]), tf32=tf32, portable=portable,
-                           out_order=order, pos_zero=pz)]
+                           out_order=order, pos_zero=pz, **mk)]
 
 
 def _index_fused_cross_entropy(rt, a, args):
@@ -2354,7 +2418,20 @@ def _index_linear_cross_entropy(rt, a, args):
     return linear_cross_entropy(args[0], args[1], args[2], args[3], a["reduction"], int(a.get("ignore_index", -100)),
                                 grads=bool(a.get("grads", False)), tf32=tf32, out_dtype=a.get("out_dtype"),
                                 logits_dtype=a.get("logits_dtype"), cublas=bool(getattr(opts, "cublas", False)),
-                                grad_dtype=a.get("grad_dtype"))
+                                grad_dtype=a.get("grad_dtype"), work_rows=a.get("work_rows"))
+
+
+def _low_memory_steps(plan) -> None:
+    """A program compiled with a memory budget: each linear cross entropy step holds the logits of
+    fused_ce.LOW_WORK_ROWS rows at a time instead of a block of them (64 MiB of float32 logits), and
+    its weight gradient adds each chunk of Lumen's split order as it comes instead of holding every
+    chunk's partial at once (128 MiB for the Llama head of the A2 rows, 8192 classes). Where that would
+    change a bit, fused_ce._work_rows keeps the block (docs/MEMORY.md, The lowest peak). The memory plan
+    reads the same step attribute."""
+    from .fused_ce import LOW_WORK_ROWS
+    for st in plan.steps:
+        if isinstance(st, IndexStep) and st.node.op == "linear_cross_entropy":
+            st.attrs = dict(st.attrs, work_rows=LOW_WORK_ROWS)
 
 
 INDEX_IMPLS = {"linear_cross_entropy": _index_linear_cross_entropy, "attention_grad": _index_attention_grad, "sort": _index_sort, "topk": _index_topk, "gather": _index_gather,
@@ -2381,7 +2458,7 @@ INDEX_IMPLS = {"linear_cross_entropy": _index_linear_cross_entropy, "attention_g
 # recording then copies up to FLAG_ARENA of them to the host in one copy instead of one each. A decode
 # block's two KV cache writes had two copies of about 1.2 us each plus a launch gap (L40S, 2026-12-09).
 # 0 gives every verdict its own byte (one copy each).
-FLAG_ARENA = 16
+FLAG_ARENA = 64
 
 
 def _flag_slot(rt, device) -> torch.Tensor:
@@ -2402,6 +2479,7 @@ class IndexStep(Step):
 
     kind = "library"
     lse_slot = None      # attention_grad: the slot of the forward's log sum exp, when its kernel stores it
+    ranges_slots = None  # attention_grad: the slots of its mask's ranges, when the forward scanned them
 
     def __init__(self, name, node, in_slots, outs, device: str = ""):
         super().__init__(name, [node])
@@ -2476,7 +2554,12 @@ class IndexStep(Step):
                 if "form" in info:
                     self.forms.add(info["form"])
             else:
-                got = GN.gather(self.node.op, self.attrs, args, self.native)
+                # the verdict goes into this call's flag arena beside the index_copy verdicts (a decode
+                # step's embedding, rotary and mask rows): a CUDA graph recording copies them all to
+                # the host in one copy, with no stack kernel and no memset per read
+                arena = (_flag_slot(rt, args[0].device) if FLAG_ARENA and self.native == "triton"
+                         and isinstance(args[0], torch.Tensor) and args[0].is_cuda else None)
+                got = GN.gather(self.node.op, self.attrs, args, self.native, flag=arena)
             if got is not None:
                 out, flag, src = got
                 if self.node.op == "gather":
@@ -2486,10 +2569,11 @@ class IndexStep(Step):
                 env[self.outs[0]] = out
                 return
             self.torch_runs += 1
+        kw = {} if self.ranges_slots is None else {"ranges": [env[s] for s in self.ranges_slots]}
         if self.lse_slot is not None:       # attention_grad reading the forward's log sum exp
-            res = self.fn(rt, self.attrs, args, lse=env[self.lse_slot])
+            res = self.fn(rt, self.attrs, args, lse=env[self.lse_slot], **kw)
         else:
-            res = self.fn(rt, self.attrs, args)
+            res = self.fn(rt, self.attrs, args, **kw)
         for s, r in zip(self.outs, res):
             env[s] = r
 
@@ -2756,8 +2840,11 @@ class GroupCheck:
         keep = {id(v) for v, _, _ in outs}
         # a compared causal_conv_state family value is judged on its own node's inputs
         # (_conv_state_compare reads them after the whole reference ran): they stay too
+        # and so does a compared quant_linear's (_quant_bound reads its x and packed leaves after the
+        # reference ran; with drop=True on a GPU check device they were freed: TS1655 KeyError on every
+        # q, k, v projection of a GPTQ Qwen2.5 decode on the L40S, 12-16)
         for n in nodes:
-            if n.op in _CONV_STATE_OPS and id(n.outputs[0]) in keep:
+            if (n.op in _CONV_STATE_OPS or n.op == "quant_linear") and id(n.outputs[0]) in keep:
                 keep.update(id(x) for x in n.inputs if x is not None)
         last: Dict[int, int] = {}
         for i, node in enumerate(nodes):
@@ -2843,7 +2930,7 @@ class GroupCheck:
             res = list(res) if isinstance(res, (list, tuple)) else [res]
             for o, r in zip(node.outputs, res):
                 local[id(o)] = r
-                if rt.decisions is not None and id(o) in rt.decisions:
+                if rt.decisions is not None and id(o) in rt.decisions and not _round16(node):
                     if node.op in _ROUTE_DECISION_OPS and id(node.inputs[0]) not in {id(v) for v, _, _, _ in self.ext}:
                         continue       # a float64 recomputation of the scores, not what the step read
                     if node.op in _WINDOW_DECISION_OPS:          # the winner of each window of this run's x
@@ -2875,6 +2962,64 @@ class GroupCheck:
                 for vid in self.dead_after[i]:
                     local.pop(vid, None)
         return local
+
+    def _record_round16(self, env, rt) -> None:
+        """The grid neighbour each 16 bit rounding of this step picked (_round16), into rt.decisions.
+        A rounding the step stored is read from the stored value. One fused inside a kernel is never
+        stored, so its pick is the one a float32 evaluation of this group takes on the values the
+        step read (the reference implementations computing in float32): the kernel computes the same
+        operand in float32 from the same inputs, so the two picks can differ only where both operands
+        are within float32 noise of the midpoint. Each pick that differs from float64's is then
+        judged by the noise verdict (_noise_flip), and a pick the kernel did not take leaves its whole
+        16 bit step in the output, which the verdict refuses: never a looser verdict.
+
+        A rounding the plan folds into its readers (no kernel of its own: each reader rounds the
+        stored wider operand as it loads it) is a value this group reads: its pick is that stored
+        operand rounded to nearest even in the 16 bit dtype, which is what the readers compute."""
+        r16 = getattr(rt, "round16", None)
+        if not r16:
+            return
+        for v, kind, slot, const in self.ext:
+            if (id(v) in r16 and slot is not None and const is None and rt.decisions.get(id(v)) is None):
+                t = env[slot].detach()
+                if (not t.dtype.is_floating_point or t.dim() != len(v.type.shape)
+                        or any(isinstance(d, int) and d != s for d, s in zip(v.type.shape, t.shape))):
+                    continue
+                rt.decisions[id(v)] = kverify.to_host_f64(t.to(v.type.dtype))
+        mine = [n for n in self.nodes if id(n.outputs[0]) in r16 and rt.decisions.get(id(n.outputs[0])) is None]
+        if not mine:
+            return
+        stored = {id(v): slot for v, kind, slot in self.outs if kind == "f" and slot is not None}
+        for n in mine:
+            if id(n.outputs[0]) in stored:
+                rt.decisions[id(n.outputs[0])] = kverify.to_host_f64(env[stored[id(n.outputs[0])]].detach())
+        fused = {id(n.outputs[0]) for n in mine if id(n.outputs[0]) not in stored}
+        if not fused:
+            return
+        last = max(i for i, n in enumerate(self.nodes) if id(n.outputs[0]) in fused)
+        local: Dict[int, torch.Tensor] = {}
+        for v, kind, slot, const in self.ext:
+            t = const if const is not None else env[slot]
+            t = t.detach().to("cpu")
+            local[id(v)] = t.to(torch.float32) if t.dtype.is_floating_point else t
+        prev = iref.set_compute_dtype(torch.float32)
+        try:
+            dims = rt.dims
+            for i, (node, idxs) in enumerate(zip(self.nodes[:last + 1], self.shape_idx)):
+                args = iref._call_args(node, [None if x is None else local[id(x)] for x in node.inputs])
+                if node.op in iref._RESULT_TYPED and not node.outputs[0].type.dtype.is_floating_point:
+                    args = iref._in_result_dtype(node.op, args, node.outputs[0].type.dtype)
+                shapes = [tuple(dims[j] for j in idx) for idx in idxs]
+                res = iref.IMPLS[node.op](self.attrs[i], args, shapes[0] if len(shapes) == 1 else shapes)
+                res = list(res) if isinstance(res, (list, tuple)) else [res]
+                for o, r in zip(node.outputs, res):
+                    local[id(o)] = r.to(torch.float32) if r.dtype == torch.float64 else r
+                    if id(o) in fused:
+                        rt.decisions[id(o)] = r.detach().to(torch.float64)        # the CPU reference
+        except Exception as e:  # noqa: BLE001 (no float32 evaluation of the group: those picks stay unknown)
+            _verifier_fault(f"the float32 16 bit picks of a group of {self.nodes[0].op}", e)
+        finally:
+            iref.set_compute_dtype(prev)
 
     def _within_term_magnitude(self, v, env, rt, slot) -> bool:
         """For a value made by a sum like op (``_TERM_MAGNITUDE_OPS``) that failed the plain measure:
@@ -3060,6 +3205,8 @@ class GroupCheck:
             rt.stats["gpu_checks"] += 1
         self.device = dev
         rt.stats["checks"] += 1
+        if rt.decisions is not None:
+            self._record_round16(env, rt)
         worst = None
         for v, kind, slot in self.outs:
             tol = self.tols.get(id(v), self.tol)
@@ -3323,6 +3470,38 @@ _WINDOW_DECISION_OPS = ("max_pool2d_grad",)
 _ROUTE_DECISION_OPS = ("topk", "sort")
 # decisions read from input 0 alone
 _ONE_INPUT_DECISION_OPS = _INDEX_DECISION_OPS + _WINDOW_DECISION_OPS + _ROUTE_DECISION_OPS
+_SIXTEEN = (torch.bfloat16, torch.float16)
+
+
+def _round16(n) -> bool:
+    """A rounding to a 16 bit grid: a plain cast of a wider float value to bfloat16 or float16 (not an
+    emulate_precision rounding). Which grid point it picks is a decision: a correct float32 operand
+    can round to another point than float64's, and everything after it changes by 16 bit steps. A
+    verified call records the pick of the run (GroupCheck._record_round16) and the noise verdict
+    adjudicates each element that differs from float64's like any other decision (_noise_flip):
+    within float32 noise of the edge of the picked value's interval it is a near tie, named and
+    replayed; farther it is refused."""
+    if n.op != "cast" or not n.outputs or n.attrs.get("dtype") not in _SIXTEEN:
+        return False
+    if any(n.attrs.get(k) for k in ("profile", "toward_zero")) or n.attrs.get("random_round") is not None:
+        return False
+    x = n.inputs[0] if n.inputs else None
+    return (x is not None and x.type.dtype.is_floating_point and x.type.dtype not in _SIXTEEN
+            and torch.finfo(x.type.dtype).bits > 16)
+
+
+def _half_step(t: torch.Tensor, dt: torch.dtype) -> torch.Tensor:
+    """Half the spacing of 16 bit dtype ``dt`` at each |t| (float64): the most rounding to ``dt``
+    moves a value there (SEM-ARGMAX-6). Below the smallest normal the subnormal spacing; 0 for a
+    dtype with no 16 bit rounding."""
+    prec = {torch.bfloat16: (8, -126), torch.float16: (11, -14)}.get(dt)
+    a = t.abs().to(torch.float64)
+    if prec is None:
+        return torch.zeros_like(a)
+    p, emin = prec
+    _, e = torch.frexp(a)                        # a = m 2^e, m in [0.5, 1): the binade's exponent is e - 1
+    e = torch.where(a > 0, e - 1, torch.full_like(e, emin)).clamp_min(emin)
+    return torch.ldexp(torch.full_like(a, 0.5), e - (p - 1))
 
 
 def _decision_value(n):
@@ -3390,6 +3569,11 @@ def _describe_flips(flips: Sequence[Dict[str, Any]], most: int = 3) -> str:
     parts = []
     for f in flips[:most]:
         src = f" ({f['source']})" if f.get("source") else ""
+        if f["rhs"].endswith(" grid"):         # a 16 bit rounding (_round16): the two neighbours picked
+            parts.append(f"%{f['value']} = cast(%{f['lhs']}) to the {f['rhs']} on {f['count']} element(s), first at "
+                         f"{f['at']} where this run picked {f['lhs_value']:.6g} and float64 {f['rhs_value']:.6g}, "
+                         f"its operand {f['max_margin']:.2g} of the operands' rms from the edge of the picked value's interval{src}")
+            continue
         parts.append(f"%{f['value']} = {f['op']}(%{f['lhs']}, %{f['rhs']}) on {f['count']} element(s), first at "
                      f"{f['at']} where float64 has {f['lhs_value']:.3g} against {f['rhs_value']:.3g}, "
                      f"{f['margin']:.2g} of the operands' rms apart{src}")
@@ -3735,7 +3919,11 @@ class Plan:
             else:
                 after = rt.after_step
                 rt.tails = after is None
-                for cur, frees, ip, ipd, dfirst in self._ops:
+                warm = self._warm
+                if warm is None:
+                    warm = self._warm = _mod(".weight_warm").warm_plan(self) or False
+                side = None
+                for k, (cur, frees, ip, ipd, dfirst) in enumerate(self._ops):
                     # no in place candidate (ip and ipd both -1): _inplace_input would return -1
                     if ip.__class__ is int and ip < 0 and ipd < 0:
                         cur.run(env, rt)
@@ -3747,8 +3935,14 @@ class Plan:
                             cur.run(env, rt)
                     for s in frees:
                         env[s] = None
+                    if warm and k in warm:
+                        # the next large product's weights read into L2 on a second stream
+                        # (compiler/weight_warm.py): reads only, the same launches, the same bits
+                        side = _mod(".weight_warm").launch(warm[k])
                     if after is not None:
                         after(cur)
+                if side is not None:
+                    _mod(".weight_warm").join(side)
                 rt.tails = False
         except KernelMismatchError as e:
             raise self.kernel_mismatch(cur, e, env, rt) from e
@@ -3758,10 +3952,11 @@ class Plan:
         self._outputs_at_end(outs, hook)
         return outs
 
+    _warm: Any = None           # the weight read ahead plan (compiler/weight_warm.warm_plan); False: none
     _side: Any = None           # the side stream schedule (_side_ops); False: none
 
     def _side_ops(self):
-        """The weight gradient side stream schedule of this plan, or None (TRUESTAR_WGRAD_STREAM=0,
+        """The weight gradient side stream schedule of this plan, or None (WGRAD_STREAM False,
         not CUDA, or no weight gradient to move). A convolution's weight gradient and the optimizer
         update that reads it (ConvTailStep, or the MultiKernelStep update of AdamW) feed nothing
         else in the backward pass, so they run on a second stream, overlapping the input gradient
@@ -3783,7 +3978,7 @@ class Plan:
         if side is not None:
             return side or None
         self._side = False
-        if os.environ.get("TRUESTAR_WGRAD_STREAM", "1") == "0" or self.opts.torch_device.type != "cuda" \
+        if not WGRAD_STREAM or self.opts.torch_device.type != "cuda" \
                 or not self._ops:
             return None
         if any(getattr(st, "armed", None) for st in self.steps):
@@ -3905,7 +4100,7 @@ class Plan:
         tapes = self._tapes
         if tapes is None:
             CT = _cpu_tape()
-            why = CT.plan_reason(self) if CT.enabled() else "TRUESTAR_CPU_TAPE=0"
+            why = CT.plan_reason(self) if CT.enabled() else "cpu_tape.ENABLED is False"
             self.tape_refusals = {}
             if why is not None:
                 self.tape_refusals[()] = why
@@ -4057,6 +4252,8 @@ class Plan:
                     n += 1
                 elif type(cur).__name__ in self._DRY:
                     cur.run(env, rt)
+                elif type(cur).__name__ == "MaskScanStep":
+                    cur.dry(env)
                 elif not self._dry_index_copy(cur, env) or not self._dry_zeros(cur, env):
                     break
                 for s in frees:
@@ -4580,6 +4777,11 @@ class _Builder:
         self.steps.append((pos, step))
 
     def conv_grad(self, L, node):
+        gi = 1 if node.op == "conv2d_weight_grad" else 0
+        g = node.inputs[gi]
+        if g is not None and id(g) in L.vals and node.inputs[1 - gi] is not g:
+            from .conv_rules import cot_channels_last
+            cot_channels_last(L, L.vals[id(g)], tuple(g.type.shape))
         ins = self._ins(node)
         pos = L.tick()
         out = self._outs(node)[0]
@@ -4676,6 +4878,7 @@ class _Builder:
             # the forward attention kernel of the same q, k, v may store the rows' log sum exp for
             # this step (None, or dropped in build_plan, when it does not)
             step.lse_slot = L.request_lse(node)
+            step.ranges_slots = L.mask_scan_slots(node)
         if node.op == "linear_cross_entropy":   # sums over the rows, the classes and the width
             from .fused_ce import linear_tolerance_length
             tol = tol * max(1.0, math.log2(linear_tolerance_length(node.inputs[0].type.shape,
@@ -4761,8 +4964,12 @@ def _build_plan(prog: Program, opts: Options, table: DimTable, path: str, count:
     for spec in specs:
         steps.append((spec.root.pos if spec.pos is None else spec.pos, _kernel_step(plan, L, spec, carried_tol, count)))
     for lv in L.adapters:
-        dtype = torch.float32 if lv.kind == "i" else opts.torch_dtype
+        dtype = torch.float32 if lv.kind == "i" else torch.uint8 if lv.kind == "b" and L.bool_bytes() \
+            else opts.torch_dtype
         steps.append((lv.pos + 0.5, AdapterStep(f"%{lv.name}", lv.slot, lv.kslot, dtype, opts.torch_device)))
+    for mask, causal, lvs in L.mask_scans.values():
+        steps.append((lvs[0].pos, MaskScanStep(f"%{mask.name}.ranges", mask.slot, [x.slot for x in lvs], causal,
+                                               opts.torch_device)))
     steps.sort(key=lambda t: t[0])
     plan.steps = [s for _, s in steps]
     plan.template = [None] * L.nslots
@@ -4800,9 +5007,15 @@ def _cl_reader_ok(st, slot: int) -> bool:
     working depending on the layout: an elementwise kernel (no reduction: a Triton block reduction's
     tree follows the layout Triton picks from the strides of its loads), a convolution kernel (its
     sums run in a fixed tap and channel order, lumen/conv.py), or a weight gradient reading it as x
-    (compiler/conv_bwd.py reads both operands through their strides; its sums do not depend on them)."""
+    (compiler/conv_bwd.py reads both operands through their strides; its sums do not depend on them),
+    or either native gradient reading it as the cotangent (conv_rules.cot_channels_last)."""
     if isinstance(st, ConvGradStep):
-        return st.node.op == "conv2d_weight_grad" and st.in_slots[0] == slot and st.in_slots[1] != slot
+        # the native kernels read x and the cotangent through their strides (Winograd, float32 only,
+        # never sees a channels last value: those are 16 bit)
+        if st.in_slots[0] == st.in_slots[1] or st.winograd:
+            return False
+        return st.in_slots[1 if st.node.op == "conv2d_weight_grad" else 0] == slot or \
+            (st.node.op == "conv2d_weight_grad" and st.in_slots[0] == slot)
     if isinstance(st, RecomputeStep):
         return True                 # it runs its producer again, which reads what it read
     if not isinstance(st, KernelStep):
@@ -5026,6 +5239,36 @@ def verify_mode(override: Optional[str] = None) -> str:
     return kverify.verify_mode()
 
 
+# A program call read TRUESTAR_VERIFY (twice), TRUESTAR_LUMEN, TRUESTAR_VERIFY_SAMPLE and TRUESTAR_CHECKSUMS
+# through os.environ.get, which encodes the name and decodes the value on every read, plus an import
+# statement per call in kernel.compiler._call_env: about 15 us of a 0.7 ms CPU decode step on the S7
+# host (2026-12-16). On POSIX CPython os.environ keeps its bytes mapping in _data, the mapping get()
+# reads, so the raw values of the four names looked up there (the names encoded once) are a key that
+# changes with every change made through os.environ; what the call derives from them is memoized by
+# that key. Off POSIX the values are read with os.environ.get, the same key.
+_ENV_DATA = os.environ._data if (os.name == "posix" and isinstance(getattr(os.environ, "_data", None), dict)) else None
+_ENV_NAMES = ("TRUESTAR_VERIFY", "TRUESTAR_LUMEN", "TRUESTAR_VERIFY_SAMPLE", "TRUESTAR_CHECKSUMS")
+_ENV_KEYS = tuple(os.environ.encodekey(n) for n in _ENV_NAMES) if _ENV_DATA is not None else _ENV_NAMES
+_ENV_MEMO: Dict[tuple, tuple] = {}
+
+
+def _call_env_state() -> tuple:
+    """(the projection mode requested, the verify mode, kernel.compiler._call_env(mode)) for the
+    environment as it is now; the same values as reading each variable on this call."""
+    d = _ENV_DATA if _ENV_DATA is not None else os.environ
+    sig = tuple([d.get(k) for k in _ENV_KEYS])
+    hit = _ENV_MEMO.get(sig)
+    if hit is None:
+        v = os.environ.get("TRUESTAR_VERIFY")
+        mode = verify_mode()
+        # computed before it is stored: an invalid value raises on every call, as before
+        hit = (v is not None and "project" in v and _project_mod().requested(None), mode, K.compiler._call_env(mode))
+        if len(_ENV_MEMO) >= 64:
+            _ENV_MEMO.clear()
+        _ENV_MEMO[sig] = hit
+    return hit
+
+
 def torch_allows_tf32() -> bool:
     """True when PyTorch would run a float32 matmul on CUDA with TF32 right now.
 
@@ -5162,7 +5405,67 @@ class CompiledProgram:
         opts = replace(opts, cublas=self.follows_tf32, **self._wanted(opts))
         self._variants: Dict[Tuple[bool, bool], Dict[str, Any]] = {}
         self.compile_cache: Dict[str, Any] = {"verify": "not run"}   # what the first call took from truestar.compile_cache
-        self._build(opts)
+        # a program image of this program may answer the first call (compiler/image.py): the plan is
+        # then built only if something needs it (another signature, a refused receipt, .plan read)
+        self._image = None
+        self._image_rec = None
+        if not self._defer_build(opts):
+            self._build(opts)
+
+    _LAZY = frozenset(("plan", "report", "_clone"))
+
+    def __getattr__(self, name):
+        # only reached for attributes not set: the plan of a deferred build (_defer_build)
+        if name in CompiledProgram._LAZY and self.__dict__.get("_deferred"):
+            self._finish_build()
+            return self.__dict__[name]
+        raise AttributeError(f"{type(self).__name__!r} object has no attribute {name!r}")
+
+    def _defer_build(self, opts: Options) -> bool:
+        """True (the plan build waits) when this program, its options and the stack have a program image
+        directory (compiler/image.py); the first call then tries the image before building."""
+        if opts.device != "cuda" or self.memory_budget is not None or self.recompute or opts.checks:
+            return False
+        from . import image as IM
+        if not IM.enabled():
+            return False
+        try:
+            pk = IM.program_key(self, opts)
+        except Exception:  # noqa: BLE001 (a program the serializer refuses has no image)
+            return False
+        if pk is None or not (IM.images_dir() / pk).is_dir():
+            return False
+        self.opts = opts
+        self._image_pkey = pk
+        self._deferred = True
+        self._bound = {}
+        self.verified = False
+        self.max_error = 0.0
+        self.mixed_bounds = []
+        self.max_region_error = 0.0
+        self.end_to_end_device = None
+        self.conditioning = []
+        self.compile_seconds = 0.0
+        self.kernel_cache = {"memory_hits": 0, "disk_hits": 0, "misses": 0}
+        self.checks = None
+        self.recompute_report = []
+        self.memory_plan_at_compile = None
+        STATS["programs"] += 1
+        return True
+
+    def _finish_build(self) -> None:
+        """Build the plan of a deferred compile, keeping what the calls so far established."""
+        keep = {f: self.__dict__[f] for f in ("verified", "max_error", "max_region_error", "end_to_end_device",
+                                              "conditioning", "mixed_bounds")}
+        self._deferred = False
+        self._image = None
+        STATS["programs"] -= 1        # _build counts it
+        self._build(self.opts)
+        self.__dict__.update(keep)
+        if self.verified:
+            self.plan.checked = True
+            if self._image_rec is not None:
+                self._restore_step_errors(self._image_rec.get("step_errors"))
 
     def _build(self, opts: Options) -> None:
         t0 = time.perf_counter()
@@ -5170,6 +5473,8 @@ class CompiledProgram:
         prog = self.program
         self.opts = opts
         self.plan = build_plan(prog, opts, self.table, prog.name)
+        if self.memory_budget is not None:    # a memory budget: the small head workspace, the same bits
+            _low_memory_steps(self.plan)
         self._bound: Dict[Tuple, Runtime] = {}
         self._clone = any(self.plan.alias_out)
         self.verified = False
@@ -5216,7 +5521,8 @@ class CompiledProgram:
             if dims is not None:
                 if self.recompute == "greedy":
                     from .recompute import apply_recompute
-                    self.recompute_report = apply_recompute(self, self.memory_budget, dims)
+                    self.recompute_report = apply_recompute(self, self.memory_budget, dims,
+                                                            floor=self.memory_budget_min)
                     if self.memory_budget_min:     # run to the floor, then that total is the budget
                         self.memory_budget = M.plan_memory(self, dims).total_bytes
                 elif self.recompute:
@@ -5485,8 +5791,17 @@ class CompiledProgram:
         nothing reads input ``i`` afterwards) it does, else output ``j`` is copied into it at the end;
         ``last_update_inplace`` says which. Input ``i`` must be a contiguous tensor on the executor's
         device in its precision. The first call's checks compare against the input as it was."""
+        if self.__dict__.get("_deferred") or self.__dict__.get("_image") is not None:
+            outs = self._image_call(inputs, donate, update)
+            if outs is not None:
+                return outs
         hook = getattr(self, "_hook", None)
-        project = _project_mod().requested(self.verify) if self._project_env() else False
+        # a CPU program without its own verify setting reads the environment once (_call_env_state)
+        envs = _call_env_state() if self.verify is None and self.opts.device == "cpu" else None
+        if envs is not None:
+            project = envs[0]
+        else:
+            project = _project_mod().requested(self.verify) if self._project_env() else False
         if (self.auto_graphs and not self._in_auto and not donate and hook is None
                 and self.opts.device == "cuda" and not project):
             outs = self._auto_call(inputs, update)
@@ -5513,11 +5828,13 @@ class CompiledProgram:
             args = [t if (t.__class__ is torch.Tensor and t.dtype is idt and t.device == dev) else
                     (t.to(dev, idt) if t.device.type != "mps" and idt is not None else kverify.to_device(t, dev, idt))
                     if k == "f"
-                    else t.to(dev) for t, k, idt in zip(inputs, self._kinds, self._in_dtypes)]
+                    # an integer input already on the device: Tensor.to(dev) would return it (2 to 3 us)
+                    else (t if (t.__class__ is torch.Tensor and t.device == dev) else t.to(dev))
+                    for t, k, idt in zip(inputs, self._kinds, self._in_dtypes)]
         else:
             args = [kverify.to_device(t, dev, idt) if k == "f" else t.to(dev)
                     for t, k, idt in zip(inputs, self._kinds, self._in_dtypes)]
-        mode = verify_mode(self.verify)
+        mode = verify_mode(self.verify) if envs is None else envs[1]
         rt.mode = mode
         rt.project = project and mode == "first"
         rt.tight = self._writes_state
@@ -5564,7 +5881,7 @@ class CompiledProgram:
             anchor.__enter__()
         # the kernel layer's verify mode is the environment's (the program's only without an
         # override); set here, so the finally below always clears it
-        rt.kenv = K.compiler._call_env(mode if self.verify is None else None)
+        rt.kenv = K.compiler._call_env(mode if self.verify is None else None) if envs is None else envs[2]
         try:
             if not verifying:
                 if chk is not None and self.opts.sentinel_read == "deferred":
@@ -5576,6 +5893,10 @@ class CompiledProgram:
                 rt.raise_pending()
             else:
                 outs = self._first_call(inputs, args, rt, donate, upd, mode)
+                if K.compiler.folded_later():
+                    # folded tile checks a launch had no GPU room for: now, under the same
+                    # room rule, against the peak the whole call reached (kernel.compiler.settle_folded)
+                    K.compiler.settle_folded()
         finally:
             kverify.set_gpu_room(room)
             if anchor is not None:
@@ -5714,13 +6035,19 @@ class CompiledProgram:
     def _first_call(self, inputs, args, rt, own: bool, upd: Dict[int, int], mode: str) -> List[torch.Tensor]:
         """A verified call, through the persistent compile cache (truestar.compile_cache).
 
-        A record from another process never stands for this call (owner decision 2026-11-28): the
-        call is verified against float64, then compared with the record (the kernel binaries and
-        output bits, or the canary's for a signature keyed record): equal is TS1355
-        (``compile_cache["verify"] == "rechecked"``), different is TS1354 and the record is
-        rewritten. Only a record this process has verified itself (another compile of the same
-        program in this process) is accepted as before, when this call, run without the checks,
-        launches the recorded kernel binaries and returns the recorded output bits."""
+        The check runs on the first ever call per exact key (owner decision 2026-12-10): a record
+        of another process whose check receipt holds (compile_cache.receipt_refusal: sealed, the
+        same program, GPU model, driver and stack) stands for the check when this call, run
+        without the checks, launches the receipt's kernel binaries (by sha256) and returns the
+        recorded output bits (or the canary's for a signature keyed record): TS1356,
+        ``compile_cache["verify"] == "reused"`` with the receipt's key and date. A receipt whose
+        seal fails is refused (TS1357) and the call is checked and recorded again; any other
+        difference is TS1354 and the record is rewritten after a full check. With
+        TRUESTAR_RECHECK=1 a record of another process never stands for this call: the call is
+        verified against float64, then compared with the record: equal is TS1355
+        (``"rechecked"``), different is TS1354 and the record is rewritten. A record this process
+        has verified itself (another compile of the same program in this process) is accepted as
+        before, on the same binaries and output bits (TS1350)."""
         from .. import compile_cache as CC
         key, keyed = None, "inputs"
         # a call verified under the projection mode is never recorded: a record stands for the default checks
@@ -5734,21 +6061,50 @@ class CompiledProgram:
         self.compile_cache = {"verify": "off" if key is None else "miss", "key": key, "keyed": keyed}
         recheck = None
         if key is not None:
-            rec = CC.load(key)
+            got = CC.load_sealed(key)
+            rec, sealed = (None, False) if got is None else got
             if rec is not None and rec.get("keyed", "inputs") == keyed:
-                if not CC.checked_here(key):
-                    recheck = rec          # made by another process: verified below, then compared
-                else:
+                replay = CC.checked_here(key)
+                if not replay:
+                    why = CC.receipt_refusal(rec, sealed, CC.environment(self.opts.device),
+                                             CC.program_hash(self.program))
+                    if why is None:
+                        replay = True          # the receipt stands, if the run reproduces it
+                    elif CC.recheck_forced():
+                        recheck = rec          # verified below, then compared (TS1355)
+                    else:
+                        if rec.get("receipt") is not None:
+                            CC.receipt_warn(why, key)
+                        rec = None             # checked below as if there were no record, then rewritten
+                if replay:
                     outs = self._replay_verified(rec, inputs, args, rt)
                     if outs is not None:
+                        if not CC.checked_here(key):
+                            CC.mark_checked(key)
+                            r = rec["receipt"]
+                            CC.stats.hits -= 1     # (_accept_record counted it as a hit)
+                            CC.stats.reused += 1
+                            self.compile_cache.update(verify="reused", code="TS1356",
+                                                      receipt={"key": key, "date": r.get("date"),
+                                                               "binaries": len(r.get("binaries") or ())})
+                            # a process that reused a receipt writes the image a later one maps
+                            self._record_image(key, args, upd, rt, keyed, rec.get("kernels"), r.get("binaries") or ())
                         return outs
                     if keyed == "inputs":  # rerun from the inputs as they were before the replay wrote any
                         opts = self.opts
-                        args = [kverify.to_device(t, opts.torch_device, idt) if k == "f" else t.to(opts.torch_device)
-                                for t, k, idt in zip(inputs, self._kinds, self._in_dtypes)]
-                        # an updated input's argument must not be the saved copy itself: the rerun writes the
-                        # update into its argument, and the end to end check reads the saved copy afterwards
-                        args = [a.clone() if i in upd and a is t else a for i, (a, t) in enumerate(zip(args, inputs))]
+                        replayed, args = args, []
+                        for i, (t, k, idt, was) in enumerate(zip(inputs, self._kinds, self._in_dtypes, replayed)):
+                            if i in upd and was is not t and isinstance(was, torch.Tensor) and was.shape == t.shape:
+                                # the replay wrote its update into this very tensor: the saved values go back
+                                # into it, so the rerun holds no second device copy of the state (a capped
+                                # process has no room for one) and the saved copy stays the check's "before"
+                                was.copy_(t)
+                                args.append(was)
+                                continue
+                            a = kverify.to_device(t, opts.torch_device, idt) if k == "f" else t.to(opts.torch_device)
+                            # an updated input's argument must not be the saved copy itself: the rerun writes the
+                            # update into its argument, and the end to end check reads the saved copy afterwards
+                            args.append(a.clone() if i in upd and a is t else a)
             if recheck is None:
                 CC.stats.misses += 1
             ints = CC.pack_ints(args, self._kinds) if keyed == "signature" else None
@@ -5766,7 +6122,9 @@ class CompiledProgram:
             body = {"program": self.program.name, "keyed": keyed, "kernels": sorted(col.seen),
                     "max_error": self.max_error, "max_region_error": self.max_region_error,
                     "conditioning": self.conditioning,
-                    "near_ties": self.near_ties, "step_errors": self._step_errors()}
+                    "near_ties": self.near_ties, "step_errors": self._step_errors(),
+                    # the noise verdict of this check, reported again when a later call reuses it
+                    "noise_bounds": self.noise_bounds}
             if keyed == "signature":
                 try:
                     canary = self._canary(args, rt, ints, sorted(col.seen))
@@ -5778,8 +6136,13 @@ class CompiledProgram:
                 if canary is None:          # the canary launched other binaries: key on the values
                     return outs
                 body.update(canary=canary, ints=ints)
+                bins = self._canary_col.binaries      # what a later replay compares: its own canary run's
             else:
                 body["outputs"] = CC.tensor_digest(outs)
+                bins = col.binaries
+            # the check receipt (owner decision 2026-12-10): a later process reuses this check when
+            # its run launches these same binaries and reproduces these bits
+            body["receipt"] = CC.make_receipt(CC.environment(self.opts.device), CC.program_hash(self.program), bins)
             try:
                 CC.store(key, body)
                 CC.mark_checked(key)
@@ -5788,7 +6151,176 @@ class CompiledProgram:
                 import warnings
                 warnings.warn(f"[TS1353] truestar compile cache: could not write the program record ({e})",
                               CC.CompileCacheWarning, stacklevel=4)
+                return outs
+            self._record_image(key, args, upd, rt, keyed, body["kernels"], bins)
         return outs
+
+    def _record_image(self, key, args, upd, rt, keyed, kernels, bins) -> None:
+        """Write this call's program image (compiler/image.py) unless one exists; the reason it was
+        not written, if any, goes into ``compile_cache["image"]``. Never fails the call."""
+        from . import image as IM
+        if (not IM.enabled() or self.opts.device != "cuda" or self.memory_budget is not None or rt.chk is not None
+                or rt.project):
+            return
+        try:
+            pk = IM.program_key(self, self.opts)
+            if pk is None:
+                return
+            if IM.path_for(pk, key).exists():
+                self.compile_cache["image"] = "exists"
+                return
+            if IM.record_at_exit():
+                # off the caller's clock: the recording (one more run of the plan and two checked
+                # replays) waits for the process to end, on copies of this call's inputs
+                IM.defer_record(self, [a.detach().clone() if isinstance(a, torch.Tensor) else a for a in args],
+                                dict(upd), rt, key, list(kernels or ()), list(bins), keyed)
+                self.compile_cache["image"] = "at exit"
+                return
+            why = IM.record(self, args, upd, rt, key, kernels, bins, keyed)
+        except Exception as e:  # noqa: BLE001
+            why = f"{type(e).__name__}: {e}"
+            if isinstance(e, torch.cuda.OutOfMemoryError):
+                torch.cuda.empty_cache()
+        self.compile_cache["image"] = "stored" if why is None else f"not stored: {why}"
+
+    def _image_off(self):
+        """Leave the image path: build the plan if the build was deferred; the call goes on as usual."""
+        self._image = None
+        if self.__dict__.get("_deferred"):
+            self._finish_build()
+        return None
+
+    def _image_call(self, inputs, donate, update) -> Optional[List[torch.Tensor]]:
+        """The call answered by this program's image (compiler/image.py), or None for the ordinary path.
+
+        A first call: the program record's check receipt must stand (as for a plan replay of it), the
+        image must hold exactly the receipt's binaries (by sha256 of its bytes) and the record's kernels,
+        and its replay must give the recorded bits (the canary's for a signature keyed record, then the
+        call itself runs). The image answers the first call only; the next one builds the plan."""
+        from .. import compile_cache as CC
+        from . import image as IM
+        if donate or getattr(self, "_hook", None) is not None or self.opts.device != "cuda" or self.checks is not None:
+            return self._image_off()
+        mode = verify_mode(self.verify)
+        if mode != "first" or (self._project_env() and _project_mod().requested(self.verify)):
+            return self._image_off()
+        if self.follows_tf32 or self.follows_deterministic:
+            want = self._wanted(self.opts)
+            if any(getattr(self.opts, k) != v for k, v in want.items()):
+                return self._image_off()
+        dev = self.opts.torch_device
+        args = [t if (t.__class__ is torch.Tensor and t.dtype is idt and t.device == dev) else
+                (t.to(dev, idt) if idt is not None else kverify.to_device(t, dev, idt)) if k == "f"
+                else t.to(dev) for t, k, idt in zip(inputs, self._kinds, self._in_dtypes)]
+        upd = self._update_spec(inputs, update, donate)
+        img = self._image
+        if img is not None:
+            # a second call builds the plan: from here on the calls run as they always did, the
+            # automatic CUDA graph from the next one (an image replay is one launch per kernel)
+            return self._image_off()
+        else:
+            keyed = "inputs"
+            try:
+                if CC.keying() == "signature" and CC.canary_ok(self.program, args, self._kinds):
+                    keyed = "signature"
+                key = CC.verify_key(self, inputs, upd, mode, keyed)
+            except Exception:  # noqa: BLE001
+                key = None
+            if key is None:
+                return self._image_off()
+            img = IM.Image.load(IM.path_for(self._image_pkey, key))
+            if img is None or img.h.get("key") != key or img.h.get("keyed") != keyed or not img.fits(args) \
+                    or img.h["update"] != sorted([i, j] for i, j in upd.items()):
+                return self._image_off()
+            got = CC.load_sealed(key)
+            if got is None:
+                return self._image_off()
+            rec, sealed = got
+            if rec.get("keyed", "inputs") != keyed:
+                return self._image_off()
+            here = CC.checked_here(key)
+            if not here and CC.receipt_refusal(rec, sealed, CC.environment(self.opts.device),
+                                               CC.program_hash(self.program)) is not None:
+                return self._image_off()       # the ordinary path warns (TS1357) or checks again
+            r = rec.get("receipt") or {}
+            cov = img.h.get("covered")
+            if img.h.get("kernels") != rec.get("kernels") or not isinstance(cov, list) \
+                    or sorted(cov) != sorted(r.get("binaries") or ()) or not set(cov) <= set(img.binaries) \
+                    or not img.digests_hold():
+                return self._image_off()
+            try:       # the caller's state as it was, put back if the image's answer is refused
+                saved = {i: args[i].clone() for i in upd}
+            except torch.cuda.OutOfMemoryError:
+                torch.cuda.empty_cache()
+                return self._image_off()
+            try:
+                if keyed == "signature":
+                    cargs = CC.canary_inputs(args, self._kinds, rec.get("ints") or {})
+                    if not img.fits(cargs) or CC.fingerprint(img.run(cargs, dev)) != rec.get("canary"):
+                        CC.stats.mismatched += 1
+                        return self._image_off()
+                    outs = img.run(args, dev)
+                else:
+                    outs = img.run(args, dev)
+                    if CC.tensor_digest(outs) != rec.get("outputs"):
+                        CC.stats.mismatched += 1
+                        for i, t in saved.items():
+                            args[i].copy_(t)
+                        return self._image_off()
+            except (RuntimeError, ValueError, KeyError) as e:
+                if isinstance(e, torch.cuda.OutOfMemoryError):
+                    torch.cuda.empty_cache()
+                for i, t in saved.items():
+                    args[i].copy_(t)
+                return self._image_off()
+            self._accept_image(rec, key, keyed, here)
+            self._image = img
+        if any(img.h["alias_out"]):
+            outs = [o if (a and j in upd.values()) else (o.clone() if a else o)
+                    for j, (o, a) in enumerate(zip(outs, img.h["alias_out"]))]
+        if upd:
+            inplace = True
+            for i, j in upd.items():
+                t, o = inputs[i], outs[j]
+                if tuple(o.shape) != tuple(t.shape):
+                    raise ValueError(f"[TS1827] update: output {j} has shape {tuple(o.shape)}, input {i} {tuple(t.shape)}")
+                if o.data_ptr() != t.data_ptr():
+                    t.copy_(o)
+                    inplace = False
+                outs[j] = t
+            self.last_update_inplace = inplace
+        self.calls += 1
+        return outs
+
+    def _accept_image(self, rec, key, keyed, here) -> None:
+        """_accept_record for a call the image answered (no plan to mark)."""
+        from .. import compile_cache as CC
+        self._image_rec = rec
+        self.verified = True
+        self.max_error = max(self.max_error, float(rec.get("max_error", 0.0)))
+        self.max_region_error = max(self.max_region_error, float(rec.get("max_region_error", 0.0)))
+        self.end_to_end_device = "record"
+        cond = list(rec.get("conditioning") or [])
+        if cond:
+            self.conditioning.extend(cond)
+            import warnings
+            warnings.warn(IllConditionedWarning(
+                f"[TS782] compiled program {self.program.name!r}: {len(cond)} output(s) over the float64 bar "
+                f"accepted as ill conditioned (accept_ill_conditioned=True, from the compile cache record): "
+                + "; ".join(f"%{a['output']} error {a['error']:.3g}, bar {a['tolerance']:.3g}" for a in cond)),
+                stacklevel=5)
+        self.near_ties = list(rec.get("near_ties") or [])
+        self.noise_bounds = [dict(r) for r in rec.get("noise_bounds") or ()]
+        self._warn_near_ties(self.near_ties, stacklevel=6)
+        self.compile_cache = {"verify": "hit", "key": key, "keyed": keyed, "code": "TS1350", "image": "used"}
+        if here:
+            CC.stats.hits += 1
+        else:
+            CC.mark_checked(key)
+            CC.stats.reused += 1
+            r = rec["receipt"]
+            self.compile_cache.update(verify="reused", code="TS1356",
+                                      receipt={"key": key, "date": r.get("date"), "binaries": len(r.get("binaries") or ())})
 
     def _record_agrees(self, rec, outs, args, rt, kernels) -> bool:
         """After a verified call: does a record of another process say what this call did? The same
@@ -5836,7 +6368,7 @@ class CompiledProgram:
                 fp = self._canary(args, rt, rec.get("ints") or {}, rec.get("kernels"))
             except (KeyError, ValueError, RuntimeError, TypeError):    # a record whose ints do not fit
                 fp = None
-            if fp is None or fp != rec.get("canary"):
+            if fp is None or fp != rec.get("canary") or not _receipt_binaries_match(rec, self._canary_col):
                 CC.stats.mismatched += 1
                 self.compile_cache.update(verify="mismatch", code="TS1354")
                 return None
@@ -5858,7 +6390,8 @@ class CompiledProgram:
             rt.raise_pending()
         finally:
             rt.mode = "first"
-        if sorted(col.seen) != rec.get("kernels") or CC.tensor_digest(outs) != rec.get("outputs"):
+        if sorted(col.seen) != rec.get("kernels") or CC.tensor_digest(outs) != rec.get("outputs") \
+                or not _receipt_binaries_match(rec, col):
             CC.stats.mismatched += 1
             self.compile_cache.update(verify="mismatch", code="TS1354")
             return None
@@ -5886,6 +6419,7 @@ class CompiledProgram:
                 stacklevel=4)
         # the same output bits took the same decisions: the near ties of the recorded call are this call's
         self.near_ties = list(rec.get("near_ties") or [])
+        self.noise_bounds = [dict(r) for r in rec.get("noise_bounds") or ()]   # the check's noise verdict
         self._warn_near_ties(self.near_ties, stacklevel=5)
         self._restore_step_errors(rec.get("step_errors"))
         CC.stats.hits += 1
@@ -5915,14 +6449,18 @@ class CompiledProgram:
         ops = (_DECISION_OPS + _INDEX_DECISION_OPS + (_WINDOW_DECISION_OPS if self._window_replay() else ())
                + (_ROUTE_DECISION_OPS if self._route_replay() else ()))
         rt.decisions = {id(_decision_value(n)): None for n in self.program.nodes
-                        if n.op in ops and n.outputs
-                        and any(x is not None and x.type.dtype.is_floating_point for x in n.inputs)} or None
+                        if (n.op in ops and n.outputs
+                            and any(x is not None and x.type.dtype.is_floating_point for x in n.inputs))
+                        or (self._window_replay() and _round16(n))} or None
+        rt.round16 = ({id(n.outputs[0]) for n in self.program.nodes if _round16(n)}
+                      if rt.decisions and self._window_replay() else None)
         rt.quant_boundary = {id(n.outputs[0]): None for n in self.program.nodes
                              if n.op == "quant_linear" and n.outputs and _w8a8(n)} or None
         try:
             return self._verified_run_body(inputs, args, rt, own)
         finally:
             rt.decisions = None
+            rt.round16 = None
             rt.quant_boundary = None
 
     def _verified_run_body(self, inputs, args, rt, own: bool) -> List[torch.Tensor]:
@@ -5982,6 +6520,12 @@ class CompiledProgram:
         refs = None
         qb = {vid: t for vid, t in (rt.quant_boundary or {}).items() if t is not None} or None
         wins = {vid: t for vid, t in (rt.decisions or {}).items() if t is not None and vid in self._window_values()}
+        if self._sixteen():
+            # argmax and argmin of a 16 bit program: the index each kernel returned (its region check
+            # holds it to the first index of the values it read, bit for bit) is adjudicated by the
+            # proven band (SEM-ARGMAX-6) and replayed; a float32 program keeps the noise verdict
+            wins.update({vid: t for vid, t in (rt.decisions or {}).items()
+                         if t is not None and vid in self._index_values()})
         replayed = None                     # this run's winners, where one differs from float64 on a near tie
         self.near_ties = []
         if wins:
@@ -6352,6 +6896,8 @@ class CompiledProgram:
     @property
     def kernel_verify_seconds(self) -> float:
         """Time the kernel layer spent checking each kernel against its own float64 reference."""
+        if self.__dict__.get("_deferred"):
+            return 0.0      # no plan was built: no kernel ran a check
         return sum(s.ck.verify_seconds for _, s in self.plan.all_steps() if s.kind == "kernel")
 
     def _cut_verdict(self, i: int, inputs, outs, derived, v, error: float, replayed=None) -> bool:
@@ -6946,7 +7492,40 @@ class CompiledProgram:
             scale = rms(x64)
             lhs, rhs = float(lhs_t[at]), float(rhs_t[at])
             names = (n.inputs[0].name, f"dim {d}")
+        elif _round16(n):                     # a 16 bit rounding: the operand against the picked interval
+            x64, x32 = val(n.inputs[0], cap64), val(n.inputs[0], cap32)
+            if x64 is None or x32 is None or tuple(x64.shape) != tuple(got.shape):
+                return None
+            g64, n64 = got.to(torch.float64), nat.to(torch.float64)
+            diff = diff & ~(g64.isnan() & n64.isnan())          # two NaN are the same pick
+            count = int(diff.sum())
+            if not count:
+                return None
+            at = tuple(int(i) for i in diff.nonzero()[0])
+            # the edge of the interval that rounds to this run's pick, on the float64 operand's side:
+            # a correct float32 operand past that edge picks it. Its distance from the float64
+            # operand is the margin, judged against the float32 evaluation's noise as a comparison
+            # is (relative to the operand's rms: a tiny element whose float32 error spans several of
+            # its own grid steps is still within noise). For a neighbour of float64's pick the edge
+            # is their midpoint; a pick farther away has its edge farther away. Elsewhere the edge
+            # is the float64 operand itself, so d32 - d64 is the float32 evaluation's deviation on
+            # every element (the noise).
+            dt = n.attrs["dtype"]
+            g16 = got.to(dt)
+            toward = torch.where(x64 > g64, math.inf, -math.inf).to(dt)
+            nb = torch.nextafter(g16, toward).to(torch.float64)
+            edge = torch.where(diff, (g64 + nb) * 0.5, x64)
+            d64, d32 = x64 - edge, x32 - edge
+            off = ~torch.isfinite(edge) | (g16.to(torch.float64) != g64)     # no pick of this grid at all
+            d64 = torch.where(diff & off, torch.full_like(d64, math.inf), d64)
+            scale = rms(x64)
+            lhs, rhs = float(g64[at]), float(n64[at])
+            names = (n.inputs[0].name, f"{str(n.attrs['dtype']).replace('torch.', '')} grid")
         else:                                 # argmax / argmin: the value at each index
+            if self._sixteen():
+                # a 16 bit program: judged by the proven band from float64 alone (SEM-ARGMAX-6), no
+                # measured noise (a measured term would let a bad kernel widen its own tolerance)
+                return self._index_flip(n, o, got, nat, diff, count, val(n.inputs[0], cap64))
             x64, x32 = val(n.inputs[0], cap64), val(n.inputs[0], cap32)
             if x64 is None or x32 is None:
                 return None
@@ -6999,6 +7578,87 @@ class CompiledProgram:
         return {"value": o.name, "op": n.op, "lhs": names[0], "rhs": names[1], "count": count, "at": list(at),
                 "lhs_value": lhs, "rhs_value": rhs, "margin": rel(abs(lhs - rhs)), "max_margin": margin,
                 "noise": noise_rel, "near": near, "source": n.source}
+
+    def _index_values(self) -> set:
+        """id of every argmax and argmin output of a float operand: a 16 bit program adjudicates
+        their indices up front by the proven band (SEM-ARGMAX-6) and replays them."""
+        if getattr(self, "_index_ids", None) is None:
+            self._index_ids = {id(n.outputs[0]) for n in self.program.nodes
+                               if n.op in _INDEX_DECISION_OPS and n.outputs and n.inputs
+                               and n.inputs[0] is not None and n.inputs[0].type.dtype.is_floating_point}
+        return self._index_ids
+
+    def _producer_tolerance(self, v: Value) -> Optional[float]:
+        """The tolerance the region check of the step that produced ``v`` holds it to (the error bound
+        of that kernel, kernel/verify.py: |out - ref| <= tol * max(|ref|, floor)), or None when no
+        region check outputs ``v`` (a value made and consumed inside one region)."""
+        for _, st in self.plan.all_steps():
+            chk = getattr(st, "check", None)
+            for entry in getattr(chk, "outs", None) or ():
+                if entry[0] is v and entry[1] == "f":
+                    return float(chk.tols.get(id(v), chk.tol))
+        return None
+
+    def _index_flip(self, n: Node, o: Value, got, nat, diff, count: int, x64) -> Dict[str, Any]:
+        """SEM-ARGMAX-6: the argmax (argmin) indices of a 16 bit program that differ from float64's.
+        Each is a correct answer when its float64 value lies within the proven band of the float64
+        extreme: half a working dtype step at the extreme plus the error bound of the kernel that
+        produced the values (its region check tolerance times max(|extreme|, floor), the floor
+        FLOOR_DEFAULT times the rms, at most the largest magnitude, as kernel/verify.py states it).
+        Values equal after 16 bit rounding resolve to the first index (SEM-ARGMAX-2), so a correct
+        kernel may return an index float64 does not. Refused with ``near`` False: an index outside
+        the band, outside the searched slice, a NaN chosen against a number (or the reverse), or
+        values no region check bounds."""
+        dim = n.attrs.get("dim")
+        keep = n.attrs.get("keepdim", False)
+        sign = 1.0 if n.op == "argmax" else -1.0
+
+        def refusal(detail, at=None):
+            at = at if at is not None else tuple(int(i) for i in diff.nonzero()[0])
+            return {"value": o.name, "op": n.op, "lhs": n.inputs[0].name, "rhs": f"dim {dim}", "count": count,
+                    "at": list(at), "lhs_value": math.nan, "rhs_value": math.nan, "margin": math.inf,
+                    "max_margin": math.inf, "noise": 0.0, "near": False, "source": n.source,
+                    "detail": detail, "tie_rule": True}
+        if x64 is None:
+            return refusal("the float64 values it decided on are not available")
+        gi, ni = got.to(torch.int64).to(x64.device), nat.to(torch.int64).to(x64.device)
+        size = x64.numel() if dim is None else (x64.shape[dim % x64.dim()] if x64.dim() else 1)
+        if not bool(((gi >= 0) & (gi < size)).all()):
+            return refusal("an index lies outside the searched slice")
+        tol = self._producer_tolerance(n.inputs[0])
+        if tol is None:
+            return refusal(f"%{n.inputs[0].name} is made inside the region that decides on it, so no region "
+                           f"check bounds the values the kernel compared")
+
+        def take(x, idx):
+            if dim is None or x.dim() == 0:
+                return x.reshape(-1)[idx.reshape(-1)].reshape(idx.shape)
+            d = dim % x.dim()
+            ix = idx if keep else idx.unsqueeze(d)
+            g = x.gather(d, ix)
+            return g if keep else g.squeeze(d)
+        lhs_t, rhs_t = take(x64, gi), take(x64, ni)          # the chosen value, the float64 extreme
+        same = (lhs_t == rhs_t) | (lhs_t.isnan() & rhs_t.isnan())
+        short = torch.where(same, torch.zeros_like(lhs_t), sign * (rhs_t - lhs_t))
+        fin = x64[torch.isfinite(x64)]
+        rms = float(fin.pow(2).mean().sqrt()) if fin.numel() else 0.0
+        top = float(fin.abs().max()) if fin.numel() else 0.0
+        floor = max(min(kverify.FLOOR_DEFAULT * rms, top), kverify.SCALE_FLOOR)
+        band = _half_step(rhs_t, self.opts.torch_dtype) + tol * torch.clamp(rhs_t.abs(), min=floor)
+        g, b = short[diff], band[diff]
+        ok = torch.isfinite(g) & torch.isfinite(b) & (g <= b)
+        # a NaN against a number (short is NaN) is never a tie: the worst, refused
+        ratio = torch.where(torch.isfinite(g) & torch.isfinite(b), g / b.clamp_min(1e-300),
+                            torch.full_like(g, math.inf))
+        w = int(ratio.argmax())
+        at = tuple(int(i) for i in diff.nonzero()[w])
+        rel = (lambda q: q / rms if rms > 0 else (0.0 if q == 0 else math.inf))
+        gw, bw = float(g[w]), float(b[w])
+        return {"value": o.name, "op": n.op, "lhs": n.inputs[0].name, "rhs": f"dim {dim}", "count": count,
+                "at": list(at), "lhs_value": float(lhs_t[at]), "rhs_value": float(rhs_t[at]),
+                "margin": rel(abs(float(lhs_t[at]) - float(rhs_t[at]))), "max_margin": rel(gw),
+                "noise": rel(bw), "near": bool(ok.all()), "source": n.source, "tie_rule": True,
+                "short": gw, "band": bw, "tolerance": tol}
 
     def _local_noise(self, n: Node, x64, x32, d64, d32, lhs_t, rhs_t, scale: float, pair_idx=None):
         """(noise, floor) per decided element of an argmax, argmin or max pool gradient, or None when
@@ -7289,7 +7949,7 @@ class CompiledProgram:
         want = set()
         for n in dec_nodes:
             want.add(id(_decision_value(n)))
-            for x in n.inputs[:1 if n.op in _ONE_INPUT_DECISION_OPS else 2]:
+            for x in n.inputs[:1 if n.op in _ONE_INPUT_DECISION_OPS or _round16(n) else 2]:
                 if x is not None and id(x) not in known:
                     want.add(id(x))
         cap64: Dict[int, Any] = dict.fromkeys(want)
@@ -7317,14 +7977,17 @@ class CompiledProgram:
                 e32 = self._ref_run(prog, inputs, f32dev, dtype=torch.float32, overrides=over,
                                     capture=cap32 if want else None)
         elif any(differs(n) for n in dec_nodes):
-            try:
-                # mixed=True: the declared precision is the independent evaluation, not float32 everywhere
-                self._ref_run(self._scores_program(want) if (self.opts.mixed or self._sixteen()) else prog,
-                              inputs, f32dev,
-                              dtype=torch.float32, overrides=over, capture=cap32)
-            except Exception as e:  # noqa: BLE001 (no float32 evaluation: no measured noise, the floor alone)
-                _verifier_fault(f"the float32 scores of program {self.program.name!r}", e)
-                cap32 = cap64
+            if self._sixteen() and all(n.op in _INDEX_DECISION_OPS for n in dec_nodes if differs(n)):
+                pass        # only argmax / argmin differ: the proven band needs float64 alone (_index_flip)
+            else:
+                try:
+                    # mixed=True: the declared precision is the independent evaluation, not float32 everywhere
+                    self._ref_run(self._scores_program(want) if (self.opts.mixed or self._sixteen()) else prog,
+                                  inputs, f32dev,
+                                  dtype=torch.float32, overrides=over, capture=cap32)
+                except Exception as e:  # noqa: BLE001 (no float32 evaluation: no measured noise, the floor alone)
+                    _verifier_fault(f"the float32 scores of program {self.program.name!r}", e)
+                    cap32 = cap64
         else:
             return refs, None, []
         flips = [f for f in (self._noise_flip(n, taken, cap64, cap32, known, self._noise_factor())
@@ -7340,6 +8003,24 @@ class CompiledProgram:
         far = max(f["max_margin"] for f in bad)
         regions = (f"Every region matched its own reference on these inputs (largest region error "
                    f"{rt.stats['max_error']:.3g} over {rt.stats['checks']} checks)")
+        idx = [f for f in bad if f.get("tie_rule")]
+        if idx:
+            f = idx[0]
+            why = (f["detail"] if f.get("detail") else
+                   f"at {f['at']} the chosen index's float64 value {f['lhs_value']:.6g} is {f['short']:.3g} short of "
+                   f"the float64 extreme {f['rhs_value']:.6g}, beyond the proven band {f['band']:.3g} (half a "
+                   f"{self.opts.dtype} step at the extreme plus the error bound of the kernel that produced the "
+                   f"values, {f['tolerance']:.3g} x max(|extreme|, floor))")
+            raise ProgramMismatchError(
+                f"compiled program {prog.name!r} on {self.opts.device} ({self.opts.dtype}) does not match the "
+                f"float64 reference interpreter end to end.\n  %{f['value']} = {f['op']}(%{f['lhs']}) returned "
+                f"{sum(g['count'] for g in idx)} index(es) float64 does not choose: {why}. Tie rule "
+                f"(docs/SEMANTICS.md, SEM-ARGMAX-6): an index whose float64 value lies within that band of the "
+                f"float64 extreme is a correct answer, and among values equal after {self.opts.dtype} rounding the "
+                f"first index wins, as torch does; this one is neither. {regions}, so a value reaching the "
+                f"decision is wrong.\nThe result was not returned.",
+                program=prog.name, region=prog.name, op=f["op"], value=f["value"],
+                error=f.get("short", math.inf), tolerance=f.get("band", 0.0), stage="end_to_end", decisions=True)
         raise ProgramMismatchError(
             f"compiled program {prog.name!r} on {self.opts.device} ({self.opts.dtype}) does not match the "
             f"float64 reference interpreter end to end.\n  {sum(f['count'] for f in bad)} decision(s) went "
@@ -7358,7 +8039,10 @@ class CompiledProgram:
         warnings.warn(NearTieWarning(
             f"[TS783] compiled program {self.program.name!r}: {sum(f['count'] for f in flips)} decision(s) went "
             f"the other way than float64 on near ties (operands within {self._noise_name()} noise of each "
-            f"other) and were replayed in the float64 reference: {_describe_flips(flips)}"), stacklevel=stacklevel)
+            f"other) and were replayed in the float64 reference: {_describe_flips(flips)}"
+            + ("; argmax/argmin indices within the proven band of the float64 extreme, ties after 16 bit "
+               "rounding to the first index (SEM-ARGMAX-6)" if any(f.get("tie_rule") for f in flips) else "")),
+            stacklevel=stacklevel)
 
     def _producer(self, v: Value) -> str:
         for n in self.program.nodes:
@@ -7380,19 +8064,29 @@ class CompiledProgram:
         ``replayed`` holds those both reference runs take."""
         self._flips_skipped = None
         windows = self._window_values()
+        # 16 bit roundings are judged by the noise verdict alone (_noise_flip): never replayed unjudged here
+        windows = windows | {id(n.outputs[0]) for n in self.program.nodes if _round16(n)}
         taken = {vid: t for vid, t in (decisions or {}).items() if t is not None and vid not in windows}
         if not taken:
             return [], None
         cpu_in = [t.detach().cpu() for t in inputs]
-        skip = _flips_over_budget(self._reference_program(), cpu_in)
+        # the run keeps only what the comparison below reads (each recorded decision and its two
+        # operands) and frees every other value after its last reader. Keeping every value instead
+        # held 159.7 GiB of float64 on the S1 GPT-124M training step (15.2 GiB freed), which killed
+        # the process on a 124 GB host (2026-12-09, PRETIME_S1_GPT_VIT.md).
+        keep = set()
+        for n in self.program.nodes:
+            if n.outputs and id(n.outputs[0]) in taken and n.op in _DECISION_OPS:
+                keep.add(n.outputs[0].name)
+                keep.update(x.name for x in n.inputs[:2] if x is not None)
+        skip = _flips_over_budget(self._reference_program(), cpu_in, keep)
         if skip is not None:
-            # every float64 value of the program at once would not fit on this host: the diagnosis is
-            # skipped instead of the process being killed for memory (S1 GPT-124M step: 127 GB on a
-            # 124 GB host, 2026-12-09). No decision is then accepted as a near tie: the caller judges
-            # the output by the cut verdict (mixed precision) or raises the end to end mismatch.
+            # even that run would not fit on this host: the diagnosis is skipped instead of the
+            # process being killed for memory. No decision is then accepted as a near tie: the caller
+            # judges the output by the cut verdict (mixed precision) or raises the end to end mismatch.
             self._flips_skipped = skip
             return [], None
-        first, named = iref.run(self._reference_program(), *cpu_in, return_all=True, overrides=replayed)
+        first, named = iref.run(self._reference_program(), *cpu_in, keep=keep, overrides=replayed)
         known: Dict[int, torch.Tensor] = {id(v): t for v, t in zip(self.program.inputs, cpu_in)}
         for p in self.program.params:
             known[id(p)] = self.program.param_data[p.name]

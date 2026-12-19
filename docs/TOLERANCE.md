@@ -497,6 +497,41 @@ itself passes and is not called a code generator bug.
 
 Measured on the fair benchmark's 12 training configs and a Llama style full fine tune step: results/pc-trainverify/README.md.
 
+### Order free sums: the proven bound of the osum (2026-12-09)
+
+A kernel output that is exactly one float32 order free sum (`osum`, an order free kernel's row sum;
+the term a load, or a product of two loads, under exact selections) is judged by the bound the osum
+itself proves (docs/SEMANTICS.md SEM-OSUM-1, `ordersum.error_bound`), element by element, instead of
+the fixed relative tolerance. For a row of n terms whose largest finite term has the biased exponent
+field emax (at least 1), with L = emax - 165, A the float64 sum of the term sizes and R the float64
+reference:
+
+    |out - R| <= n 2^(L-1) + ulp32(max(|out|, |R|)) / 2 + 2^-149 + gamma A / (1 - gamma)
+                 [+ 2^-24 A + n 2^-150 when the term is a product]
+
+with gamma = (n - 1) 2^-53 / (1 - (n - 1) 2^-53), the worst case of the float64 reference's own sum in
+any order. The first two terms are the osum's contract (one rounding per term onto the row's grid,
+one rounding of the exact integer total); the gamma term is the reference's own error, and the
+product term is the float32 rounding of a product before it is put on the grid. The bar scales
+with the row's top term and its length, never with the result, so a row that cancels is judged by
+the size of what it added. It is a worst case, so a correct osum is never refused by it, and it
+is tighter than the fixed tolerance wherever the row does not cancel: an osum off by 1e-6
+relative (inside the fixed 6e-5 at width 4096) is refused. No rescue (derived run, magnitude of the
+terms) lifts it. A NaN, an infinity or a shape difference keeps the verdict of the size check. An
+output that passes only through this bound (its error is over the fixed relative tolerance) is
+never silent: the check warns once per kernel with TS212 (`verify.OsumCancellationWarning`), naming
+the output, the row, the error, the bound, the condition number sum |t| / |sum| and the binned
+(exact, still order free) sum as the way to get the exact result.
+
+Why: a referee chain ending in the row sum of a layer norm output at width 4096 (rows that sum to
+about 1e-6 from terms of size 1) was refused with "relative error 3.4e-4 > tolerance 6e-5" while
+its osum was bit for bit the definition and its error a few percent of the bound above. The
+magnitude rescue that judges a cancelling plain sum by its terms never ran for it: the magnitude
+kernel is only built for a kernel with a plain `sum` (an order free kernel has only `osum`).
+Refused by the new bar on the same rows (tests/test_osum_bar.py): one term dropped, one term
+counted twice, a float32 sequential or torch sum in place of the osum, the grid cut to 30 or 24
+bits. Measured numbers: local_agents/DONE_06_OSUMBAR.md.
+
 ## Slope tests of the bounds (2026-12-05)
 
 `truestar bounds slopes` sweeps K from 2^4 to 2^16 for the worst case and probable bounds of

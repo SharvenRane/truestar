@@ -89,6 +89,69 @@ def test_memory_budget_min_recomputes_to_the_floor_with_the_same_bits(dev):
         assert all(torch.equal(a, b) for a, b in zip(got, ref))
 
 
+def _mlp_train_step():
+    """A deep MLP trained by SGD with momentum and no monitor: its params and state (16 MiB) are half
+    its stored activations (32 MiB of tanh outputs at B=2048). The pass recomputes activations down to
+    the end of a call that keeps its inputs, where every new param and momentum sits beside the old
+    ones: a peak no recompute lowers."""
+    torch.manual_seed(0)
+    layers = []
+    for _ in range(8):
+        layers += [torch.nn.Linear(512, 512), torch.nn.Tanh()]
+    model = torch.nn.Sequential(*layers).eval()
+    prog = ir.import_module(copy.deepcopy(model), (torch.randn(2, 512),), dynamic_shapes=({0: Dim("B", max=4096)},))
+    st = T.build_train_step(prog, T.MSE(), T.SGD(1e-2, momentum=0.9), params=model, monitor=False)
+    g = torch.Generator().manual_seed(2)
+    data = [torch.randn(2048, 512, generator=g), torch.randn(2048, 512, generator=g)]
+    inputs = []
+    for v in st.program.inputs:
+        if v.name in st.initial:
+            inputs.append(st.initial[v.name].clone())
+        elif v.name == "lr":
+            inputs.append(torch.tensor(1e-2))
+        else:
+            inputs.append(data.pop(0))
+    assert not data
+    return st, inputs
+
+
+@pytest.mark.parametrize("dev", DEVICES)
+def test_memory_budget_min_goes_on_to_the_peak_of_a_donated_call_with_the_same_bits(dev, monkeypatch):
+    """memory_budget="min" (recompute.apply_recompute, floor): after the floor of a call that keeps its
+    inputs, the pass lowers the peak of a call that donates them, never raising the first. Here the
+    first floor is the end of the step, so the pass used to stop with half the activations stored. On
+    the CPU every weight is updated after all of its gradients, so both walks end at the gradients and
+    the first part already recomputes every activation: there the floor must only change nothing."""
+    from truestar.compiler import recompute as RC
+    st, inputs = _mlp_train_step()
+    inputs = [t.to(dev) for t in inputs]
+    kw = dict(memory_budget="min", memory_dims={"B": 2048}, recompute=True, accept_ill_conditioned=True,
+              graphs="off")
+    cp = compile_program(st.program, dev, "float32", **kw)
+    orig = RC.apply_recompute
+    monkeypatch.setattr(RC, "apply_recompute", lambda *a, **k: orig(*a, **dict(k, floor=False)))
+    old = compile_program(st.program, dev, "float32", **kw)
+    monkeypatch.setattr(RC, "apply_recompute", orig)
+    kept, kept_old = cp.memory_plan({"B": 2048}), old.memory_plan({"B": 2048})
+    don, don_old = cp.memory_plan({"B": 2048}, donate=True), old.memory_plan({"B": 2048}, donate=True)
+    assert kept.peak_bytes <= kept_old.peak_bytes
+    assert cp.memory_budget == kept.total_bytes
+    assert don.peak_bytes <= don_old.peak_bytes
+    if dev == "cuda":            # each weight updated in the epilogue of its gradient kernel
+        assert len(cp.recompute_report) > len(old.recompute_report)
+        assert don.peak_bytes < 0.75 * don_old.peak_bytes, (don.peak_bytes, don_old.peak_bytes)
+    base = compile_program(st.program, dev, "float32", accept_ill_conditioned=True, graphs="off")
+    ref = base([t.clone() for t in inputs])
+
+    def bits(t):           # grad_norm is NaN without the monitor: compare the stored bytes
+        return t.detach().cpu().contiguous().reshape(-1).view(torch.uint8)
+
+    for _ in range(2):           # the first call is a check run (TS421), the second is not
+        got = cp([t.clone() for t in inputs], donate=True)
+        assert len(got) == len(ref)
+        assert all(a.dtype == b.dtype and torch.equal(bits(a), bits(b)) for a, b in zip(got, ref))
+
+
 def test_memory_budget_min_needs_recompute_and_dims():
     from truestar.ir.core import IRError
     gp, _ = _lm_step()

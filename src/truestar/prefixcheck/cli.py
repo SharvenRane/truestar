@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import json
 import sys
+from ..outflags import add_json_out as _add_json_out
 
 EXIT_OK, EXIT_FINDING, EXIT_USAGE = 0, 1, 2
 
@@ -28,7 +29,7 @@ def add_parser(sub) -> None:
     p.add_argument("cached", help="logits of the cached prefix run at the same tokens")
     p.add_argument("--reference", help="float64 reference logits, to tell rounding from a less accurate path")
     p.add_argument("--tolerance", type=float, default=None, help="TS703 extra relative error allowed")
-    p.add_argument("--json", dest="json_path", help="also write the report as JSON here")
+    _add_json_out(p, help="also write the report as JSON here")
     p.add_argument("--format", choices=("text", "agent"), default="text",
                    help="text: a report for people; agent: one JSON document on stdout (docs/AGENT_INTERFACE.md)")
     p.add_argument("--allow-pickle", action="store_true",

@@ -25,7 +25,6 @@ pad value belongs to a stored tensor, not to an expression.
 from __future__ import annotations
 
 import math
-import os
 from typing import List, Optional, Sequence, Tuple
 
 import torch
@@ -188,6 +187,33 @@ def act_channels_last(L, x, xshape) -> bool:
     return True
 
 
+def cot_channels_last(L, g, gshape) -> bool:
+    """True when the cotangent ``g`` of a convolution's output, read by the native input and weight
+    gradients (compiler/conv_bwd.py), is to be stored channels last, as act_channels_last stores an
+    activation: a 16 bit value of fixed channels and image sizes, computed by a kernel, on CUDA.
+    Both gradients take a channels last cotangent (the weight gradient's class layout and most
+    input gradient tiles, conv_bwd.dgrad_rule), and each made its own copy of it, one launch and
+    one pass over the cotangent each; stored that way by the kernel that computes it, neither
+    copies. Both read their operands through strides in a fixed order of their sums, so the bits
+    do not depend on the layout; runtime.cl_conflicts lowers the program again with the plain
+    layout when another kind of step reads the value (tests/test_cot_channels_last.py).
+    TRUESTAR_FUSE_SKIP=cotcl keeps every cotangent in the plain order."""
+    if L.opts.device != "cuda" or L._skip("cotcl"):
+        return False
+    if g.leaf or g.fn is None or g.kind != "f" or g.contract or g.heavy or len(gshape) != 4:
+        return False
+    if not _fixed_image(gshape) or gshape[1] < 16 or gshape[1] % 8:
+        return False
+    if (g.fdtype or L.opts.dtype) not in ("bfloat16", "float16"):
+        return False
+    if g.value is None or g.value.name in L.cl_refused:
+        return False
+    if not g.cl_store:
+        g.cl_store = True
+        L.marks.append((len(L.lvs), g, "cl_store", False))
+    return True
+
+
 SMALL_IMAGE = 16 * 16     # pixels per channel at or below which a GEMM operand image is read channels last
 
 
@@ -242,13 +268,15 @@ def _cpu_channel_lanes(L, node, wshape) -> bool:
 
 
 CPU_BLOCK_PIXELS = 256     # most output pixels of a many pixel 3 x 3 conv with its weight in blocks
+POOL_WINNERS = True        # the max pool gradient as two kernels (winners, then cells); False: one
+CPU_DS_BLOCKS = True       # 1 x 1 conv weights in blocks (_cpu_weight_blocks); False: the earlier layouts
 
 
 def _cpu_ds_blocks() -> bool:
     """Whether a float32 CPU program's 1 x 1 convs keep their weight in blocks (_cpu_weight_blocks):
-    TRUESTAR_CPU_DS_BLOCKS, default on; 0 keeps the earlier layouts (the weight rows contiguous
-    for at most 32 output pixels, the output channel contiguous for more) for timing."""
-    return os.environ.get("TRUESTAR_CPU_DS_BLOCKS", "1").strip().lower() not in ("0", "off", "false", "no")
+    CPU_DS_BLOCKS, default on; False keeps the earlier layouts (the weight rows contiguous for at
+    most 32 output pixels, the output channel contiguous for more) for timing."""
+    return CPU_DS_BLOCKS
 
 
 def _cpu_many_pixel_blocks(L, node, wshape) -> bool:
@@ -859,7 +887,7 @@ def _max_pool2d_grad(L, node):
     winner was computed again inside the cell kernel for every tap of every cell (k * k windows of
     2 k * k loads each, 162 loads per cell at 3 x 3) though only ceil(k / s)^2 windows can contain a
     cell; now each window is decided once. The cell sum is the same sum in the same order, so the
-    bits are the old kernel's. TRUESTAR_POOL_WINNERS=0 keeps the one kernel form."""
+    bits are the old kernel's. POOL_WINNERS False keeps the one kernel form."""
     xv, gv = node.inputs
     x = L.strided_operand(xv)
     g = L.strided_operand(gv)
@@ -868,7 +896,7 @@ def _max_pool2d_grad(L, node):
     OH, OW = _ints("max_pool2d output sizes", g.shape[-2:])
     out = L.shape_of(node.output)
     BIG = float(kh * kw)
-    winners_on = os.environ.get("TRUESTAR_POOL_WINNERS", "1").strip().lower() not in ("0", "off", "false", "no")
+    winners_on = bool(POOL_WINNERS)
 
     def first_max(lead, hbase, wbase, tag, mx=None):
         """(row major index of the first maximum, -1 for a NaN window) of the window whose top left

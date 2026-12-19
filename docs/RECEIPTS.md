@@ -25,7 +25,7 @@ flag (same output, same exit code); the receipt is written after it.
 | `root` | the working folder the command ran in, relative to the receipt's own folder |
 | `portable` | false when an argument named a path outside the working folder (kept as given; stderr says so) |
 | `inputs` | `path` and `sha256` of every file the command reads by its contract: the model file; for `bits check` BITS.json, the model file it names, its dump and the acknowledgement file; for `certify --verify` the certificate |
-| `outputs` | the files the command wrote (`-o`, `--json`, a BITS.pt dump) with their sha256 |
+| `outputs` | the files the command wrote (`-o`, `--json-out`, a BITS.pt dump) with their sha256 |
 | `verdict` | `status` (ok, finding or error) and `exit_code` (0, 1 or 2) |
 | `result` | the part of the report that decides the verdict, see below |
 | `result_sha256` | sha256 of the canonical JSON of `result` |

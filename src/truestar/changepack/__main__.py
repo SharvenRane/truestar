@@ -1,4 +1,5 @@
-"""``python -m truestar.changepack compare BEFORE.json AFTER.json [--key FILE] [--md OUT] [--json OUT]``.
+"""``python -m truestar.changepack compare BEFORE.json AFTER.json [--key FILE] [--md OUT] [--json-out OUT]
+[--format text|json]``.
 
 Exit code: 0 IDENTICAL or BOUNDED, 1 REVALIDATE, MODEL_CHANGED or INPUTS_CHANGED, 2 usage error."""
 
@@ -8,6 +9,7 @@ import os
 import sys
 
 from .pack import compare, load
+from ..outflags import add_json_out as _add_json_out, unify as _unify
 
 
 def main(argv=None) -> int:
@@ -22,8 +24,10 @@ def main(argv=None) -> int:
     c.add_argument("--integrity-only", action="store_true",
                    help="no key: check digests only and say so (without it, no key = REVALIDATE, unsigned)")
     c.add_argument("--md", help="write the Markdown report here")
-    c.add_argument("--json", help="write the JSON report here")
-    a = ap.parse_args(argv)
+    _add_json_out(c, help="write the JSON report here", dest="json")
+    c.add_argument("--format", choices=("text", "json"), default="text",
+                   help="text: the Markdown report (default); json: the JSON report on stdout")
+    a = _unify(ap).parse_args(argv)
     key = open(a.key, "rb").read().rstrip(b"\r\n") if a.key else None  # only the line ending: a key may end in spaces
     b, f = load(a.before), load(a.after)
 
@@ -38,7 +42,7 @@ def main(argv=None) -> int:
         open(a.md, "w", encoding="utf-8").write(md)
     if a.json:
         json.dump(rep.to_dict(), open(a.json, "w", encoding="utf-8"), indent=1)
-    print(md)
+    print(json.dumps(rep.to_dict(), indent=1) if a.format == "json" else md)
     return 0 if rep.verdict in ("IDENTICAL", "BOUNDED") else 1
 
 

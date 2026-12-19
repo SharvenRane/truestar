@@ -9,6 +9,7 @@ from __future__ import annotations
 import numpy as np
 
 from .. import rng
+from .collate import _empty, in_slot
 from .order import mix_array
 
 
@@ -108,11 +109,55 @@ class RandomCropFlip:
         flip = key_ints_batch(keys, 1, 2, "truestar.data/flip")[:, 0].astype(bool)
         padded = np.zeros((n, c, h + 2 * p, w + 2 * p), dtype=imgs.dtype)
         padded[:, :, p:p + h, p:p + w] = imgs
-        out = np.empty_like(imgs)
+        out = _empty(imgs.shape, imgs.dtype) if in_slot() else np.empty_like(imgs)   # in a worker's slot
         for j, ((dy, dx), f) in enumerate(zip(off.tolist(), flip.tolist())):
             crop = padded[j, :, dy:dy + h, dx:dx + w]
             out[j] = crop[:, :, ::-1] if f else crop
         return (out,) + tuple(rest) if rest is not None else out
 
 
-__all__ = ["RandomCropFlip", "key_ints", "key_ints_batch"]
+class ScaleToFloat32:
+    """Turn an integer image (or the image of a ``(image, label, ...)`` sample) into float32
+    ``image * float32(scale)``, the usual ``/ 255`` of uint8 pixels. ``batch`` does a whole batch in one
+    multiply, written straight into a process worker's slot, with the same bits as ``__call__`` on each
+    sample (the product is elementwise and rounds once per value).
+
+    Args:
+        scale: the factor, converted to float32 once (default 1/255).
+    Example:
+        import numpy as np
+        from truestar.data import ScaleToFloat32
+
+        img = np.arange(12, dtype=np.uint8).reshape(3, 2, 2)
+        out = ScaleToFloat32()(img, 0)
+        assert out.dtype == np.float32
+        assert out.tobytes() == np.multiply(img, np.float32(1 / 255), dtype=np.float32).tobytes()
+        print(out.shape)
+    """
+
+    def __init__(self, scale: float = 1 / 255):
+        self.scale = np.float32(scale)
+
+    def __call__(self, sample, key: int):
+        img, rest = (sample[0], sample[1:]) if isinstance(sample, tuple) else (sample, None)
+        out = np.multiply(img, self.scale, dtype=np.float32)
+        return (out,) + tuple(rest) if rest is not None else out
+
+    def batch(self, sample, keys: np.ndarray):
+        """The whole batch [N, ...] (or a tuple whose first entry it is) at once, the same bits as
+        ``__call__`` per sample.
+
+        Args:
+            sample: images [N, ...], or a tuple ``(images, label, ...)`` of batched arrays.
+            keys: int64 array [N] (unused: the conversion draws nothing).
+        Returns:
+            float32 images [N, ...], or the tuple with the other entries unchanged.
+        """
+        imgs, rest = (sample[0], sample[1:]) if isinstance(sample, tuple) else (sample, None)
+        imgs = np.asarray(imgs)
+        out = _empty(imgs.shape, np.dtype(np.float32)) if in_slot() else np.empty(imgs.shape, np.float32)
+        np.multiply(imgs, self.scale, out=out, dtype=np.float32)
+        return (out,) + tuple(rest) if rest is not None else out
+
+
+__all__ = ["RandomCropFlip", "ScaleToFloat32", "key_ints", "key_ints_batch"]

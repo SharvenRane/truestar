@@ -252,6 +252,11 @@ def test_declared_parts_of_a_library_step_run_beside_each_other_same_bits_cuda(m
     g = torch.Generator().manual_seed(1)
     batches = [(torch.randn(32, 64, generator=g).cuda(), torch.randint(0, 16, (32,), generator=g).cuda())
                for _ in range(4)]
+    # the mean loss's own part (fused_ce._declare_loss, declared only when the products declare
+    # none) would add units to the parts off run; this test compares the products' parts with a step
+    # that declares nothing, so it is off in both runs (tests/test_lce_loss_part.py tests it)
+    from truestar.compiler import fused_ce as FC
+    monkeypatch.setattr(FC, "_declare_loss", lambda reads, writes: FC._Nothing())
     runs = {}
     for parts in ("0", "1"):
         monkeypatch.setenv("TRUESTAR_LCE_PARTS", parts)

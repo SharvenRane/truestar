@@ -53,6 +53,8 @@ def hook(**kw):
 triton.knobs.runtime.jit_post_compile_hook = hook
 torch.manual_seed(0)
 import os
+from truestar.kernel import compiler as _kc
+_kc.PREFETCH = os.environ.get("TS_TEST_PREFETCH", "1") != "0"     # kernel.compiler.PREFETCH, set in this process
 tail = [nn.LayerNorm(64), nn.Softmax(-1)]
 if os.environ.get("TS_TEST_NOTAIL"):
     tail = []
@@ -82,7 +84,7 @@ def test_a_launch_the_route_gives_to_lumen_compiles_and_tunes_no_triton_binary(t
     tail = _child(tmp_path, "tail", TS_TEST_TAIL="1")     # the same program without the two GEMMs
     assert tail["routes"] == []
     for prefetch in ("1", "0"):
-        got = _child(tmp_path, f"route{prefetch}", TRUESTAR_PREFETCH=prefetch)
+        got = _child(tmp_path, f"route{prefetch}", TS_TEST_PREFETCH=prefetch)
         assert got["routes"] == ["library", "library"], got["routes"]
         assert got["searches"] == [] and got["compiles"] == tail["compiles"], (got, tail["compiles"])
 
@@ -123,7 +125,7 @@ def test_a_cold_first_call_builds_launchers_and_lumen_schedules_off_the_calling_
     assert all(t.startswith(("truestar-prefetch", "truestar-triton-early")) for t in launchers), got["builds"]
     assert got["inflight"] >= 1                         # the dry run started the GEMM prebuilds
     assert got["checks"] == [], "a Lumen schedule was validated in the calling process"
-    off = _child(tmp_path, "off", TRUESTAR_PREFETCH="0")
+    off = _child(tmp_path, "off", TS_TEST_PREFETCH="0")
     assert off["sha"] == got["sha"]
 
 

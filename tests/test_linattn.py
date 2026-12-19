@@ -781,7 +781,7 @@ def test_metal_value_block_width_does_not_change_bits(monkeypatch):
     dev = [t.to("mps") for t in (q, k, v, g, beta)]
     outs = []
     for cap in ("4", "16", "64"):
-        monkeypatch.setenv("TRUESTAR_METAL_LA_BV", cap)
+        monkeypatch.setattr("truestar.linattn.metal_kernels.BV_CAP", int(cap))
         outs.append(MKm.forward(*dev, rule="delta", scale=1.0, initial_state=None))
     assert all(torch.equal(outs[0][0].cpu(), o.cpu()) and torch.equal(outs[0][1].cpu(), s.cpu()) for o, s in outs[1:])
 

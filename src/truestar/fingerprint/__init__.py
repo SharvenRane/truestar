@@ -1,6 +1,6 @@
 """Cross chip fingerprint: bit level hashes of compiled and eager results on this GPU.
 
-    truestar fingerprint --json fp.json            run every case here (docs/CROSS_CHIP.md)
+    truestar fingerprint --json-out fp.json        run every case here (docs/CROSS_CHIP.md)
     truestar fingerprint compare a.json b.json     which settings differ, which rows are bitwise equal
 
 Python:

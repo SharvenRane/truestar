@@ -67,6 +67,25 @@ runs and verifies from another process; an edited digest is refused with TS1991 
 pins every action to a commit, asks for `id-token: write`, attests, builds the SBOM and holds no
 token.
 
+## Model BOMs and numerics receipts
+
+The release SBOM above lists the Python packages of an install; it says nothing about a model. For a
+model a user ships as a `.tstar` file, three commands write the model side
+([ATTEST.md](ATTEST.md#numerics-receipts)):
+
+| file | what it states | made by |
+|---|---|---|
+| `MODEL.outputs.numerics.dsse.json` | signed receipt: these outputs came from this model file under this kernel set ID and Truestar version, and their worst relative error against float64 was within the bound (PASS) or not (FAIL) | `truestar attest numerics` |
+| `MODEL.cdx.json` | CycloneDX 1.6 ML BOM: one `machine-learning-model` component with the file's `SHA-256`, input and output formats, the float64 error metrics and `truestar:` properties (verdict, bound, kernel set ID, contract version, receipt digest) | `truestar attest mlbom` |
+| `MODEL.spdx.json` | SPDX 3.0.1 document with one `ai_AIPackage` holding the required fields, the error metric, the bound as the decision threshold, the receipt's predicate type and the check's limits | `truestar attest spdx --emit` |
+
+The ML BOM holds no clock time, so writing it twice from the same file and receipt gives the same
+bytes (`tests/test_attest_numerics.py`). `truestar attest spdx FILE` also reads an SPDX 3.0.1
+document from elsewhere and lists the AI profile fields it fills and the required ones it lacks.
+
+The release workflow does not write an ML BOM: a release ships the package, not a model file, so
+there is no `.tstar` to describe.
+
 ## Owner steps before the first signed release (each needs his yes)
 
 1. On pypi.org, project truestar, Publishing: add a trusted publisher: owner `SharvenRane`,

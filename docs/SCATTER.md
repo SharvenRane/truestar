@@ -106,6 +106,21 @@ and the order free variant run on the CPU, not yet on CUDA. Under CUDA graph rep
 back to size a launch, so its cost follows the buffers' capacity (all `rows` segments, all `M`
 positions) and not the live ids; the replay timing is owed on a GPU and not measured yet.
 
+Timing on the L40S (dev record, 2026-12-16, clocks locked at 1500 MHz, 32K vocabulary,
+`scripts/bench_scatter_owner.py --device cuda --reps 30`,
+[data/owed07/scatter_cuda_l40s.json](data/owed07/scatter_cuda_l40s.json)): the owner sum is SLOWER than
+both torch paths at every size measured.
+
+| H, positions M | Truestar owner sum | torch atomics | torch deterministic | Truestar / deterministic |
+|---|---|---|---|---|
+| 768, 8192 | 1.332 ms | 0.397 ms | 0.605 ms | 2.2x slower |
+| 1024, 16384 | 2.334 ms | 0.677 ms | 0.920 ms | 2.5x slower |
+| 512, 32768 | 3.797 ms | 0.392 ms | 0.482 ms | 7.9x slower |
+| 64, 32768 | 3.522 ms | 0.046 ms | 0.175 ms | 20x slower |
+
+Every repeat gave the same bits, and the largest error against float64 was 1.35e-06. In these four rows
+the Truestar time follows M more than H.
+
 ## Codes and switches
 
 | | |

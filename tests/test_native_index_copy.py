@@ -85,7 +85,7 @@ def test_in_place_torch_index_copy_keeps_the_buffer_when_an_index_is_bad(bad, mo
     """The torch form of the same step clamps the index too: the caller's buffer keeps its values."""
     from truestar import ir
     from truestar.compiler import compile_program
-    monkeypatch.setenv("TRUESTAR_NATIVE_INDEX_COPY", "0")
+    monkeypatch.setattr("truestar.compiler.gather_native.NATIVE_INDEX_COPY", False)
     b = ir.Builder("ic")
     x = b.input("x", torch.float32, (4, 3))
     i = b.input("i", torch.int64, (2,))
@@ -120,7 +120,7 @@ def test_what_the_native_index_copy_does_not_take_goes_to_torch(monkeypatch):
     monkeypatch.setattr(GN, "INDEX_COPY_MAX_ROWS", 4)
     assert GN.index_copy_rows(x, 0, i, src) is None
     monkeypatch.undo()
-    monkeypatch.setenv("TRUESTAR_NATIVE_INDEX_COPY", "0")
+    monkeypatch.setattr("truestar.compiler.gather_native.NATIVE_INDEX_COPY", False)
     assert GN.index_copy_rows(x, 0, i, src) is None
 
 
@@ -194,7 +194,7 @@ def test_native_index_copy_on_any_dim_equals_torch_bitwise(dtype, shape, d, M):
 @gpu
 def test_decode_block_kv_cache_write_uses_the_native_kernel(monkeypatch):
     """A decode block graphed with its caches updated in place writes them through index_copy_rows
-    (dim 2), with the same output and cache bits as the torch path (TRUESTAR_NATIVE_INDEX_COPY=0)."""
+    (dim 2), with the same output and cache bits as the torch path (gather_native.NATIVE_INDEX_COPY off)."""
     import torch.nn as nn
     import torch.nn.functional as F
     from truestar import ir
@@ -245,7 +245,7 @@ def test_decode_block_kv_cache_write_uses_the_native_kernel(monkeypatch):
     monkeypatch.setattr(ICS, "index_copy_rows", spy_s)
     got = run()
     assert calls and all(ok for _, ok in calls) and {d for d, _ in calls} == {2}
-    monkeypatch.setenv("TRUESTAR_NATIVE_INDEX_COPY", "0")
+    monkeypatch.setattr("truestar.compiler.gather_native.NATIVE_INDEX_COPY", False)
     want = run()
     for a, b in zip(got, want):
         assert torch.equal(a, b)

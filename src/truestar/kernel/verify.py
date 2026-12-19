@@ -41,6 +41,7 @@ survey of docs/BIAS.md reads it).
 
 from __future__ import annotations
 
+import re
 import threading
 import math
 import os
@@ -84,6 +85,14 @@ class KernelBiasError(KernelMismatchError):
 
 class KernelBiasWarning(UserWarning):
     """TRUESTAR_VERIFY_BIAS=warn: the TS960 finding as a warning instead of an error."""
+
+
+class OsumCancellationWarning(UserWarning):
+    """TS212: an order free sum output passed its first call check only through the osum's proven
+    bound (``osum_bounds``): its error is over the fixed relative tolerance because its row cancels
+    below the osum's grid. The result is returned, within that bound; raised once per kernel."""
+
+    code = "TS212"
 
 
 @dataclass
@@ -291,7 +300,12 @@ def magnitude_kernel(k: ir.Kernel, tol=None, tf32: bool = False) -> Optional[ir.
                 m = ir.Binary("minimum", m, _magnitude_of(o.expr, t, t * rho))
                 if any(isinstance(n, ir.Reduce) and n.op in _MAG_SUMS and _unrounded_terms(n.body, tf32)
                        for n in _walk(o.expr)):
-                    sized = _magnitude_of(o.expr, t, sum_scale=_own_sum_scale(t, t * rho, tf32))
+                    sized = _magnitude_of(o.expr, t, sum_scale=_own_sum_scale(t, t * rho, tf32),
+                                          sum_size=_grid_sum_size(t, tf32))
+                    # an output that is its sum: the grid bound once plus its store, not ACC_MARGIN times it
+                    direct = _stored_sum_size(o, t, tf32)
+                    if direct is not None:
+                        sized = direct if sized is None else ir.Binary("minimum", sized, direct)
         except _NoMagnitude:
             m = None
         if m is not None:
@@ -329,6 +343,103 @@ def _own_sum_scale(t: float, acc: float, tf32: bool):
         per = ir.Binary("maximum", ir.Const(float(acc)), ir.Dim(n.axis.size) * ACC_ULP)
         return ir.Binary("minimum", per * (ACC_MARGIN / t), 1.0)
     return scale
+
+
+# The grid bound of a sum of 16 bit terms (DUET-146), a second bound beside _own_sum_scale's; the smaller
+# one sizes the sum. Let S = sum |t|, K the length and 2^F the power of two at or above
+# S (1 + K 2^-22) (1 + 2^-20) (GRID_SLACK), Q = 2^(F - 24) (GRID_BITS 24: float32's significand).
+# Every term t rounded down (c-) and up (c+) to a multiple of Q gives a sum whose every partial sum is
+# a multiple of Q below 2^F in size, so float32 holds each one exactly and those two sums are exact in
+# any order, by any tree of adds. Every add of a float32 accumulator (round to nearest, toward zero,
+# an FMA) is monotone in its operands, so the computed sum of the terms lies between them, as does
+# the exact sum: |error| <= max(A, n Q - A), n the terms off the grid and A = sum (c+ - t). It needs
+# no order and no data assumption, only exact terms on a 16 bit grid. The matrix units of
+# truestar.devsim.tensorcore (groups aligned to their largest exponent and truncated) are not proved
+# monotone by this argument; scripts/checker_sum_sweep.py --parts gridprobe measures them against it.
+GRID_BITS = 24
+GRID_SLACK = 2.0 ** -20
+GRID_DTYPES = ("float16", "bfloat16")
+GRID_RANGE = 2.0 ** 900        # S outside (1 / GRID_RANGE, GRID_RANGE) keeps the other bound
+
+
+def _grid_terms(body, tf32: bool = False) -> bool:
+    """True when the grid bound holds for a sum's terms: ``_unrounded_terms``, every load of a 16 bit
+    dtype (a product of two such loads is exact in float32), and every constant on that dtype's grid
+    (a selection between a load and a constant: the term is one of them)."""
+    if not _unrounded_terms(body, tf32):
+        return False
+    # a boolean mask read as its bytes (uint8: 0 or 1, on every grid) only selects, as its float copy did
+    loads = [n for n in ir.walk(body) if isinstance(n, ir.Load) and n.buffer.dtype != "uint8"]
+    dts = {n.buffer.dtype for n in loads}
+    if not loads or len(dts) != 1 or not dts <= set(GRID_DTYPES):
+        return False
+    from .reference import round_to_16
+    dt = next(iter(dts))
+    for n in ir.walk(body):
+        if isinstance(n, ir.Const):
+            v = float(n.value)
+            if math.isfinite(v) and float(round_to_16(np.float64(v), dt)) != v:
+                return False
+    return True
+
+
+def _grid_sum_size(t: float, tf32: bool):
+    """For ``_magnitude_of(..., sum_size=)``: given a sum node and the M another bound gave it, the
+    smaller of that M and the grid bound's (module comment at GRID_BITS) times ACC_MARGIN / ``t``,
+    for a sum whose terms qualify (``_grid_terms``); None otherwise (M kept)."""
+    def size(n: ir.Reduce, m):
+        if not _grid_terms(n.body, tf32):
+            return None
+        bound, ok, _ = _grid_bound(n)
+        return ir.Where(ok, ir.Binary("minimum", m, bound * (ACC_MARGIN / t)), m)
+    return size
+
+
+# Half an ulp of a store to the output's dtype: at most _STORE_U[0] times the stored value's size for a
+# normal value, and half the smallest spacing (_STORE_U[1]) for a subnormal one; the sum of the two bounds both.
+_STORE_U = {"float16": (2.0 ** -11, 2.0 ** -25), "bfloat16": (2.0 ** -8, 2.0 ** -134),
+           "float32": (2.0 ** -24, 2.0 ** -150)}
+
+
+def _stored_sum_size(o: ir.Output, t: float, tf32: bool):
+    """M for an output that is one sum stored as it is (its expression is the sum, of terms that qualify for
+    the grid bound, ``_grid_terms``), or None. The computed float32 sum v is within B, the grid bound, of the
+    exact sum s, and the store rounds v by at most _STORE_U[0] |v| + _STORE_U[1], |v| at most |s| + B. So the
+    output is off by at most B + _STORE_U[0] (|s| + B) + _STORE_U[1], and M is that over ``t``: the grid bound
+    once plus the store, where the sized M of ``_grid_sum_size`` has ACC_MARGIN (2) times the grid bound for
+    any sum inside an expression. Outside the grid bound's range M is the sum of the terms' sizes, which
+    lowers nothing."""
+    n = o.expr
+    if not (isinstance(n, ir.Reduce) and n.op == "sum") or o.dtype not in _STORE_U or not _grid_terms(n.body, tf32):
+        return None
+    bound, ok, s = _grid_bound(n)
+    u, h = _STORE_U[o.dtype]
+    bar = bound + (ir.Unary("abs", n) + bound) * u + h
+    return ir.Where(ok, bar * (1.0 / t), s)
+
+
+def _grid_bound(n: ir.Reduce):
+    """(B, ok, S) of a sum whose terms qualify (``_grid_terms``): B the grid bound of its error (module comment
+    at GRID_BITS), ok where S, the sum of its terms' sizes, is inside the bound's range."""
+    rq = ir.axis(n.axis.name + "_grid", n.axis.size)
+    s = ir.Reduce("sum", rq, ir.Unary("abs", ir.substitute(n.body, {n.axis: rq})))
+    k = ir.Dim(n.axis.size)
+    p = s * ((k * 2.0 ** -22 + 1.0) * (1.0 + GRID_SLACK))
+    # the power of two at or above p: |(q + p) - q| with q = 2^53 p (Rump, Ogita and Oishi's
+    # NextPowerTwo, exact in float64 round to nearest); p itself when that is 0 (p a power of two)
+    q = p * 2.0 ** 53
+    lo = ir.Unary("abs", (q + p) - q)
+    top = ir.Where(ir.Binary("eq", lo, 0.0), p, lo)
+    grid = top * 2.0 ** -GRID_BITS
+    c = grid * (3.0 * 2.0 ** 51)          # its spacing is grid: (t + c) - c is t on the grid, nearest
+    d = (n.body + c) - c - n.body
+    off = ir.Binary("ne", d, 0.0)
+    up = ir.Where(off, ir.Where(ir.Binary("ge", d, 0.0), d, d + grid), 0.0)
+    a = ir.Reduce("sum", n.axis, up)
+    cnt = ir.Reduce("sum", n.axis, ir.Where(off, 1.0, 0.0))
+    bound = ir.Binary("maximum", a, cnt * grid - a)
+    ok = ir.Binary("and", ir.Binary("lt", s, GRID_RANGE), ir.Binary("gt", s, 1.0 / GRID_RANGE))
+    return bound, ok, s
 
 
 def _unrounded_terms(body, tf32: bool = False) -> bool:
@@ -395,13 +506,14 @@ def _walk(e):
         stack.extend(n.children())
 
 
-def _magnitude_of(e, tol: float, dev: Optional[float] = None, sum_scale=None):
+def _magnitude_of(e, tol: float, dev: Optional[float] = None, sum_scale=None, sum_size=None):
     """M of ``e`` (magnitude_kernel) as an expression, or None when ``e`` holds no sum. ``dev``
     (default ``tol``, at most ``tol``): the deviation scale of the M that enters a monotone unary or
     the product of two sums. The division keeps ``tol``: a smaller deviation there would rescue an
     element whose divisor the full one reaches. ``sum_scale``: a callable that gives, for a sum
     node, an expression its own ``sum |terms|`` is multiplied by (``_own_sum_scale``) or None (kept);
-    every op above then carries that smaller M as it carries any other."""
+    every op above then carries that smaller M as it carries any other. ``sum_size``: a callable that
+    gives, for such a scaled sum node and its M, a smaller M or None (``_grid_sum_size``)."""
     memo: Dict = {}
     t = ir.Const(tol)
     dv = None if dev is None or dev >= tol else ir.Const(float(dev))
@@ -418,6 +530,8 @@ def _magnitude_of(e, tol: float, dev: Optional[float] = None, sum_scale=None):
             sc = sum_scale(n) if sum_scale is not None and n.op in _MAG_SUMS and mb is None else None
             if sc is not None:
                 r = ir.Reduce("sum", n.axis, size(n.body)) * sc
+                g = sum_size(n, r) if sum_size is not None else None
+                r = r if g is None else g
             elif n.op in _MAG_SUMS:
                 r = ir.Reduce("sum", n.axis, size(n.body) if mb is None else size(n.body) + mb)
             elif mb is not None:
@@ -755,7 +869,7 @@ def _cpu_tensor(a: np.ndarray):
 
 
 def check_outputs(k: ir.Kernel, backend: str, outs: Dict, refs: Dict, tol: float, magnitude=None,
-                  tf32: bool = False, rounded=None, sumsq=None, lengths=None, ebound=None):
+                  tf32: bool = False, rounded=None, sumsq=None, lengths=None, ebound=None, obound=None):
     """Raise KernelMismatchError naming every output over ``tol``; else return the output closest to
     its bar ({"error", "tolerance", "value", "ratio"}, or None). ``magnitude``: a callable that
     returns the outputs of ``magnitude_kernel(k)`` on the same inputs; it is called only when an
@@ -775,6 +889,12 @@ def check_outputs(k: ir.Kernel, backend: str, outs: Dict, refs: Dict, tol: float
     ``ebound``: a callable returning the outputs of ``elementwise_bound_kernel(k)``; on a backend of
     ``ELEMENTWISE_BOUND_BACKENDS`` every ``elementwise_bound_outputs`` output must then also be within that worst
     case bound element by element, which no rescue lifts.
+
+    ``obound``: a callable returning ``osum_bounds(k, ...)``; every ``osum_bound_outputs`` output (one float32
+    order free sum) is then judged by that proven bound alone instead of the fixed tolerance, after the
+    rescues, which never lift it (a cancelling row is judged by the size of its terms, not of its result).
+    An output that passes only through that bound (over the fixed tolerance) raises OsumCancellationWarning
+    (TS212) once per kernel: never silent.
 
     ``tol``: one number for every output, or {output name: tolerance} (``output_tolerances``: each
     output of a kernel with several outputs against its own bound). The element floor is each
@@ -811,6 +931,17 @@ def check_outputs(k: ir.Kernel, backend: str, outs: Dict, refs: Dict, tol: float
             # a sum of computed terms: the fixed tolerance and its rescues judge it as before, and its derived
             # bound (additions plus each term's own error) judges it too, after the rescues (which never lift it)
             also = _outside_sum_bound(comp, outs, refs, seen, sq, lengths, computed=True)
+    osum_bad, osum_notes = [], []
+    if obound is not None:
+        # one order free sum: its own proven bound decides (osum_bounds), in both directions, and no rescue
+        # below lifts it
+        oo = [o for o in osum_bound_outputs(k) if not seen[o.name].detail]
+        bnds = obound() if oo else None
+        if bnds:
+            oo = [o for o in oo if o.name in bnds]
+            names = {o.name for o in oo}
+            bad = [c for c in bad if c.name not in names]
+            osum_bad = _outside_osum_bound(oo, outs, refs, seen, bnds, osum_notes)
     if bad and rounded is not None and f32_math and not any(c.detail for c in bad):
         derived = rounded()            # (rounded run, sigma) per output, docs/TOLERANCE.md
         if derived is not None:
@@ -835,6 +966,7 @@ def check_outputs(k: ir.Kernel, backend: str, outs: Dict, refs: Dict, tol: float
             bad = again
     if also:
         bad += [c for c in also if c.name not in {b.name for b in bad}]
+    bad += osum_bad
     if ebound is not None and backend in ELEMENTWISE_BOUND_BACKENDS:
         # a float32 elementwise output: within the worst case error of its own arithmetic, whatever the fixed
         # tolerance and the derived run allow (they let a bug of 10x the rounding through, docs/KERNEL_CHECK.md)
@@ -846,6 +978,7 @@ def check_outputs(k: ir.Kernel, backend: str, outs: Dict, refs: Dict, tol: float
                 bad += _outside_elementwise_bound(k, outs, refs, seen, bnds)
     if bad:
         _refuse(k, backend, bad, outs, refs)
+    _warn_osum_cancellation(k, osum_notes)
     check_lean(k, backend, outs, refs, tol, magnitude, tf32, _errors=keep)
     if rounded is not None and f32_math:
         # last: a lean (TS960) names its cause better than a size bound does
@@ -1196,6 +1329,12 @@ class _TermError:
             from .reference import U16
             tiny = 2.0 ** -14 if ir.ROUND_OPS[n.op] == "float16" else _TINY
             return _sum(ex, _mul(U16[ir.ROUND_OPS[n.op]], _sum(ir.Unary("abs", n), ex)), ir.Const(tiny))
+        if n.op in ir.EXACT_ROUND_OPS:
+            # the reference rounds too (reference.round_to_f8e4m3): exact on an exact operand; an operand
+            # off by ex can land on the next float8 value, one spacing (2**-3 relative, 2**-9 subnormal)
+            if ex is None:
+                return None
+            return _sum(ex, _mul(2.0 ** -3, _sum(ir.Unary("abs", n), ex)), ir.Const(2.0 ** -9))
         if n.op in _TERM_MONOTONE:
             prop = None
             if ex is not None:
@@ -1461,6 +1600,155 @@ def _outside_sum_bound(own, outs, refs, seen, sq, lengths, computed: bool = Fals
                                    f"{nk} term sum ({split} chunks), {bound.reshape(-1)[i]:.3g} (relative error "
                                    f"{c.error:.3g}, fixed tolerance {c.tol:.3g})", at))
     return bad
+
+
+# ---------------------------------------------------------------------------------------------
+# The bar of an order free sum (osum) output: its own proven error bound, not the fixed tolerance.
+#
+# An osum (kernel/ordersum.py, docs/SEMANTICS.md SEM-OSUM-1) puts every float32 term t on the grid
+# 2^L of its row, L = emax - 126 - PRECISION_BITS (emax: the largest biased exponent field among the
+# row's finite terms, at least 1), adds the grid integers exactly and rounds the total to float32
+# once. So for the exact sum S of the float32 terms
+#     |osum - S| <= n 2^(L-1) + half an ulp of the result (+ 2^-150 for a subnormal result).
+# The check compares with R, the float64 reference: a float64 sum of the same terms in some order,
+# off from S by at most gamma_(n-1) sum |t| (gamma_m = m 2^-53 / (1 - m 2^-53), any order), and the
+# float64 sum |t| the check reads is itself at most that far below the true one. A body with one
+# multiply is rounded to float32 before it is put on the grid: at most 2^-24 |t| more per term (and
+# 2^-150 for a subnormal product). Hence the bar, per element:
+#     |out - R| <= n 2^(L-1) + ulp32(max(|out|, |R|)) / 2 + 2^-149
+#                  + gamma_(n-1) A / (1 - gamma_(n-1)) [+ 2^-24 A + n 2^-150 with a multiply]
+# with A the float64 sum |t|. It scales with the row's top term and length, never with the result:
+# a row whose terms cancel to 1e-6 is judged by the size of what it added, and a row with a term
+# dropped, counted twice or put on a coarser grid is refused. The relative bar of the fixed
+# tolerance refused a correct osum of a cancelling layer norm row sum (width 4096: error 3.4e-10,
+# relative 3.4e-4 > 6e-5, docs/KERNEL_CHECK.md "Order free sums") while that error is 0.02 of the
+# bound above. An osum output is judged by this bar alone, after the rescues: neither the derived
+# run nor the magnitude of its terms lifts it.
+_U64 = 2.0 ** -53
+
+
+def osum_bound_outputs(k: ir.Kernel) -> List[ir.Output]:
+    """Outputs of k that are exactly one float32 order free sum (``osum``) over one axis whose term
+    rounds at most once, in one multiply (``_exact_terms``): judged by ``osum_bounds``."""
+    return [o for o in k.outputs if o.dtype == "float32" and isinstance(o.expr, ir.Reduce) and o.expr.op == "osum"
+            and _exact_terms(o.expr.body)]
+
+
+def _has_multiply(body) -> bool:
+    return any(isinstance(n, ir.Binary) and n.op == "mul" for n in ir.walk(body))
+
+
+def osum_bound_kernel(k: ir.Kernel) -> Optional[ir.Kernel]:
+    """For each ``osum_bound_outputs`` output ``name``: the row's largest term size (``name +
+    "__amax"``, a max of |t|) and its sum of term sizes (``name + "__abs"``), evaluated in float64 by
+    the reference. None when k has no such output."""
+    outs = []
+    for o in osum_bound_outputs(k):
+        r = o.expr
+        outs.append(ir.Output(o.name + "__amax", o.axes, ir.Reduce("max", r.axis, ir.Unary("abs", r.body)), o.dtype))
+        outs.append(ir.Output(o.name + "__abs", o.axes, ir.Reduce("sum", r.axis, ir.Unary("abs", r.body)), o.dtype))
+    return _sizes_of(ir.Kernel(f"{k.name}.osumbound", outs), k) if outs else None
+
+
+def osum_bounds(k: ir.Kernel, env: Dict[str, int], run) -> Optional[Dict[str, np.ndarray]]:
+    """{output name: per element bound on |out - float64 reference| without the result's half ulp}
+    for the ``osum_bound_outputs`` of k (see the comment above ``osum_bound_outputs`` for the
+    derivation). ``run``: a callable that evaluates a kernel on the check's inputs in float64 and
+    returns {output name: array}. An element whose largest term is not finite gets an infinite bound
+    (its NaN or infinity is judged by ``compare``). None when k has no such output."""
+    from .ordersum import PRECISION_BITS
+    bk = osum_bound_kernel(k)
+    if bk is None:
+        return None
+    got = run(bk)
+    res = {}
+    for o in osum_bound_outputs(k):
+        size = o.expr.axis.size
+        n = size if isinstance(size, int) else env.get(size.name)
+        if not n:
+            continue
+        amax, absum = _host64(got[o.name + "__amax"]), _host64(got[o.name + "__abs"])
+        fin = np.isfinite(amax) & np.isfinite(absum)
+        with np.errstate(over="ignore", invalid="ignore"):
+            a32 = np.where(fin, amax, 0.0).astype(np.float32)
+        fin &= np.isfinite(a32)
+        _, ex = np.frexp(np.where(fin, a32, 0.0).astype(np.float64))
+        normal = np.where(fin, a32, 0.0) >= np.float32(2.0 ** -126)
+        emax = np.where(normal, ex.astype(np.int64) + 126, 1)         # the biased exponent field, at least 1
+        grid = float(n) * np.ldexp(1.0, (emax - 126 - PRECISION_BITS - 1).astype(np.int64))
+        g = (n - 1) * _U64
+        g = g / (1.0 - g)
+        a = np.where(fin, absum, 0.0)
+        b = grid + g * a / (1.0 - g)
+        if _has_multiply(o.expr.body):
+            b = b + 2.0 ** -24 * a + n * 2.0 ** -150
+        res[o.name] = np.where(fin, b, np.inf)
+        res[o.name + "__abs"] = np.where(fin, absum, np.nan)      # for the TS212 note (condition number)
+    return res
+
+
+def _outside_osum_bound(own, outs, refs, seen, bounds, notes=None) -> List[OutputCheck]:
+    """The outputs of ``own`` (``osum_bound_outputs``) with a finite element farther from the float64
+    reference than its ``osum_bounds`` bar plus half an ulp of the result and 2^-149. A NaN, an
+    infinity or a shape difference is ``compare``'s (``seen``) verdict, kept as it was. ``notes``: a
+    list that gets, for each output within the bar that the fixed tolerance refused, its worst element
+    by that tolerance with its error, bar and condition number (the TS212 warning)."""
+    bad = []
+    for o in own:
+        c = seen[o.name]
+        if c.detail or o.name not in bounds:
+            if not c.ok:
+                bad.append(c)
+            continue
+        got, ref = _host64(outs[o.name]), _host64(refs[o.name])
+        fin = np.isfinite(ref) & np.isfinite(got) & (np.abs(ref) <= float(np.finfo(np.float32).max))
+        big = np.where(fin, np.maximum(np.abs(got), np.abs(ref)), 0.0).astype(np.float32)
+        bound = bounds[o.name] + np.spacing(big).astype(np.float64) / 2.0 + 2.0 ** -149
+        err = np.where(fin, np.abs(got - ref), 0.0)
+        ratio = err / bound
+        i = int(np.argmax(ratio)) if ratio.size else 0
+        if ratio.size and ratio.reshape(-1)[i] > 1.0:
+            at = _where(i, ref.shape)
+            bad.append(OutputCheck(o.name, float(ratio.reshape(-1)[i]), 1.0,
+                                   f"error {err.reshape(-1)[i]:.3g} at element {at} is over the proven bound of its "
+                                   f"order free sum, {bound.reshape(-1)[i]:.3g} (relative error {c.error:.3g}, "
+                                   f"fixed tolerance {c.tol:.3g})", at))
+        elif not c.ok and not fin.all():
+            # an element the bar does not judge (past float32, or not finite in one of them) that
+            # compare refused without a detail keeps that verdict
+            bad.append(c)
+        elif not c.ok and notes is not None:
+            # passed only through the proven bound: the row cancels below its grid (TS212)
+            idx = [int(t) for t in re.findall(r"-?\d+", c.at)]
+            j = int(np.ravel_multi_index(tuple(idx), ref.shape)) if ref.ndim and len(idx) == ref.ndim else i
+            a = bounds.get(o.name + "__abs")
+            av = float(a.reshape(-1)[j]) if a is not None else float("nan")
+            r = abs(float(ref.reshape(-1)[j]))
+            notes.append({"output": o.name, "at": _where(j, ref.shape), "error": float(err.reshape(-1)[j]),
+                          "bound": float(bound.reshape(-1)[j]), "relative": c.error, "tol": c.tol,
+                          "cond": av / r if r > 0 else float("inf")})
+    return bad
+
+
+_OSUM_WARNED: set = set()
+
+
+def _warn_osum_cancellation(k: ir.Kernel, notes) -> None:
+    """Raise OsumCancellationWarning (TS212) once per kernel for the outputs in ``notes``."""
+    key = k.to_text()
+    if not notes or key in _OSUM_WARNED:
+        return
+    _OSUM_WARNED.add(key)
+    import warnings
+    parts = [f"output {n['output']} row {n['at']}: error {n['error']:.3g} (relative {n['relative']:.3g}, over the "
+             f"fixed tolerance {n['tol']:.3g}) is within the osum's proven bound {n['bound']:.3g}; condition number "
+             f"sum|t| / |sum| = {n['cond']:.3g}" for n in notes]
+    warnings.warn(
+        f"[TS212] kernel {k.name!r}: an order free sum cancels below its grid and is returned within its proven "
+        f"bound, not to the fixed tolerance: " + "; ".join(parts) + ". The terms are kept to 39 bits below the "
+        "row's largest one (docs/SEMANTICS.md SEM-OSUM-1). For the exact sum rounded once, still the same bits "
+        "in any order, compile with order_free=\"binned\" (bsum, docs/ORDER_FREE_SUM.md); a plain sum is not "
+        "order free and is no more exact.", OsumCancellationWarning, stacklevel=4)
 
 
 # Backends whose generated float32 arithmetic is what term_error_expr models: IEEE add, sub and mul, division

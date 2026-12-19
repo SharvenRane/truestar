@@ -54,7 +54,8 @@ def _conv_cks(cp):
 
 
 def _run(prog, dt, ins, route: bool, monkeypatch):
-    monkeypatch.setenv("TRUESTAR_LUMEN_CONV", "all" if route else "0")
+    from truestar.lumen import conv as LC
+    monkeypatch.setattr(LC, "ROUTE", "all" if route else "off")
     monkeypatch.setenv("TRUESTAR_COMPILE_CACHE", "0")
     kc.clear_memory_cache()
     cp = compile_program(prog, "cuda", "bfloat16" if dt == torch.bfloat16 else "float16")
@@ -225,7 +226,8 @@ DGRAD = {"l1": (64, 64, 56, 3, 1, 1), "l2s2": (64, 128, 56, 3, 2, 1), "l2": (128
 
 def _dgrad(g, w, H, s, p, on, monkeypatch):
     from truestar.compiler import conv_bwd
-    monkeypatch.setenv("TRUESTAR_LUMEN_CONV", "all" if on else "0")
+    from truestar.lumen import conv as LC
+    monkeypatch.setattr(LC, "ROUTE", "all" if on else "off")
     return conv_bwd.conv_input_grad(g, w, (H, H), s, p)
 
 
@@ -272,14 +274,14 @@ def test_repeated_calls_take_the_bound_launch_with_the_same_bits(monkeypatch):
 
 @gpu
 def test_the_default_routes_only_the_measured_layers(monkeypatch):
-    """TRUESTAR_LUMEN_CONV=1 (the default) runs the tap conv on the layers of LAYER_CONFIGS only."""
+    """lumen.conv.ROUTE "measured" (the default) runs the tap conv on the layers of LAYER_CONFIGS only."""
     from truestar.lumen import conv as LC
     for shape, want_route in (((256, 256, 14, 14, 3, 1, 1, 1), True), ((64, 64, 9, 9, 3, 1, 1, 1), False)):
         C, O, H, W, k, s, p, d = shape
         assert ((C, O, H, W, k, k, s, s) in LC.LAYER_CONFIGS) == want_route
         prog = _prog(C, O, H, W, k, s, p, d, torch.bfloat16)
         ins = _inputs(C, O, H, W, k, torch.bfloat16, (2,), True, seed=3)
-        monkeypatch.setenv("TRUESTAR_LUMEN_CONV", "1")
+        monkeypatch.setattr(LC, "ROUTE", "measured")
         monkeypatch.setenv("TRUESTAR_COMPILE_CACHE", "0")
         kc.clear_memory_cache()
         cp = compile_program(prog, "cuda", "bfloat16")

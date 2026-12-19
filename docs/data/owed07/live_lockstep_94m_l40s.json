@@ -1,0 +1,274 @@
+{
+ "lanes": [
+  {
+   "rank": 0,
+   "world": 2,
+   "device": "cuda",
+   "model": "llama",
+   "preset": "94m",
+   "same_bits": true,
+   "every": 1,
+   "mode": "vote",
+   "flip": {
+    "step": 10,
+    "rank": 1,
+    "index": 0,
+    "bit": 30,
+    "name": "blocks.0.attn_norm.weight"
+   },
+   "device_name": "NVIDIA L40S",
+   "torch": "2.15.0+cu132",
+   "build_seconds": 14.774925349,
+   "loss_last": 9.248855590820312,
+   "steps": [
+    {
+     "step": 0,
+     "verdict": "agree",
+     "odd": [],
+     "leaves": []
+    },
+    {
+     "step": 1,
+     "verdict": "agree",
+     "odd": [],
+     "leaves": []
+    },
+    {
+     "step": 2,
+     "verdict": "agree",
+     "odd": [],
+     "leaves": []
+    },
+    {
+     "step": 3,
+     "verdict": "agree",
+     "odd": [],
+     "leaves": []
+    },
+    {
+     "step": 4,
+     "verdict": "agree",
+     "odd": [],
+     "leaves": []
+    },
+    {
+     "step": 5,
+     "verdict": "agree",
+     "odd": [],
+     "leaves": []
+    },
+    {
+     "step": 6,
+     "verdict": "agree",
+     "odd": [],
+     "leaves": []
+    },
+    {
+     "step": 7,
+     "verdict": "agree",
+     "odd": [],
+     "leaves": []
+    },
+    {
+     "step": 8,
+     "verdict": "agree",
+     "odd": [],
+     "leaves": []
+    },
+    {
+     "step": 9,
+     "verdict": "agree",
+     "odd": [],
+     "leaves": []
+    },
+    {
+     "step": 10,
+     "verdict": "refused",
+     "odd": [
+      0,
+      1
+     ],
+     "leaves": [
+      "/state/blocks.0.attn_norm.weight"
+     ]
+    }
+   ],
+   "outcome": "refused at step 10",
+   "lockstep": {
+    "checks": 11,
+    "skipped": 0,
+    "digest_seconds": 4.307621014999995,
+    "exchange_seconds": 0.008165436000126647,
+    "seconds_per_check": 0.39234422281819287,
+    "mismatches": 1,
+    "detections": [
+     {
+      "step": 10,
+      "odd": [
+       0,
+       1
+      ],
+      "leaves": [
+       "/state/blocks.0.attn_norm.weight"
+      ],
+      "seconds": 0.4135955510000713
+     }
+    ],
+    "on_mismatch": "vote",
+    "every": 1
+   },
+   "step_seconds": [
+    700.449267098,
+    0.18786105399999542,
+    0.18344941399982417,
+    0.18547248899994884,
+    0.1835817159999351,
+    0.1852066129999912,
+    0.18361803799984955,
+    0.1849287469999581,
+    0.18350352400011616,
+    0.18370662000006632,
+    0.18329248999998526
+   ],
+   "median_later_step_seconds": 0.18366232899995794,
+   "check_cost": 2.136225893216691,
+   "detection_latency_steps": 0,
+   "detection_seconds": 0.4135955510000713
+  },
+  {
+   "rank": 1,
+   "world": 2,
+   "device": "cuda",
+   "model": "llama",
+   "preset": "94m",
+   "same_bits": true,
+   "every": 1,
+   "mode": "vote",
+   "flip": {
+    "step": 10,
+    "rank": 1,
+    "index": 0,
+    "bit": 30,
+    "name": "blocks.0.attn_norm.weight"
+   },
+   "device_name": "NVIDIA L40S",
+   "torch": "2.15.0+cu132",
+   "build_seconds": 14.779614014999993,
+   "loss_last": 9.248855590820312,
+   "steps": [
+    {
+     "step": 0,
+     "verdict": "agree",
+     "odd": [],
+     "leaves": []
+    },
+    {
+     "step": 1,
+     "verdict": "agree",
+     "odd": [],
+     "leaves": []
+    },
+    {
+     "step": 2,
+     "verdict": "agree",
+     "odd": [],
+     "leaves": []
+    },
+    {
+     "step": 3,
+     "verdict": "agree",
+     "odd": [],
+     "leaves": []
+    },
+    {
+     "step": 4,
+     "verdict": "agree",
+     "odd": [],
+     "leaves": []
+    },
+    {
+     "step": 5,
+     "verdict": "agree",
+     "odd": [],
+     "leaves": []
+    },
+    {
+     "step": 6,
+     "verdict": "agree",
+     "odd": [],
+     "leaves": []
+    },
+    {
+     "step": 7,
+     "verdict": "agree",
+     "odd": [],
+     "leaves": []
+    },
+    {
+     "step": 8,
+     "verdict": "agree",
+     "odd": [],
+     "leaves": []
+    },
+    {
+     "step": 9,
+     "verdict": "agree",
+     "odd": [],
+     "leaves": []
+    },
+    {
+     "step": 10,
+     "verdict": "refused",
+     "odd": [
+      0,
+      1
+     ],
+     "leaves": [
+      "/state/blocks.0.attn_norm.weight"
+     ]
+    }
+   ],
+   "outcome": "refused at step 10",
+   "lockstep": {
+    "checks": 11,
+    "skipped": 0,
+    "digest_seconds": 4.316019574000393,
+    "exchange_seconds": 1.0317421940001168,
+    "seconds_per_check": 0.48616016072731905,
+    "mismatches": 1,
+    "detections": [
+     {
+      "step": 10,
+      "odd": [
+       0,
+       1
+      ],
+      "leaves": [
+       "/state/blocks.0.attn_norm.weight"
+      ],
+      "seconds": 0.41188868299991555
+     }
+    ],
+    "on_mismatch": "vote",
+    "every": 1
+   },
+   "step_seconds": [
+    699.4137560879999,
+    0.18621879700003774,
+    0.18515310199995838,
+    0.18396722600004978,
+    0.18501927900001647,
+    0.1838069620000624,
+    0.185046808999914,
+    0.18370968899989748,
+    0.18516512199994395,
+    0.18515451300004315,
+    0.1848299550001684
+   ],
+   "median_later_step_seconds": 0.18503304399996523,
+   "check_cost": 2.627423460251837,
+   "detection_latency_steps": 0,
+   "detection_seconds": 0.41188868299991555
+  }
+ ]
+}

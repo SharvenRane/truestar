@@ -20,6 +20,12 @@ import sys
 import time
 
 import pytest
+import platform as _platform
+
+# torch's own CPU kernels on arm64 (torch 2.15 on a Graviton3, 0.6 J4, local_agents/DONE_06_L9.md):
+# strict, so a torch that fixes them fails here and the mark is removed
+_TORCH_ARM64 = pytest.mark.xfail(_platform.machine().lower() in ("arm64", "aarch64"), strict=True,
+                                 reason="torch on arm64: " + "float32 tanh up to 1324 ulp off (0.56 on x86_64), so the page's toy model (Linear, Tanh) checks SUSPECT")
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 PAGE = os.path.join(ROOT, "docs", "FIRST_TEN_MINUTES.md")
@@ -89,6 +95,7 @@ def _in_order(lines, output):
 
 @pytest.mark.slow
 @pytest.mark.skipif(os.name == "nt" or shutil.which("bash") is None, reason="the page is a bash session")
+@_TORCH_ARM64
 def test_first_ten_minutes_page_runs_top_to_bottom(tmp_path):
     pytest.importorskip("numba")                 # the compiled CPU executor of step 2 and 3
     work = tmp_path / "work"

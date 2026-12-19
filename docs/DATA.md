@@ -61,6 +61,32 @@ and the data. Nothing depends on workers, threads, the OS or the machine.
   iteration starts new ones. `close()`, the loader's finalizer and interpreter exit unlink every
   segment; arrays still held stay readable until dropped. If the main process is killed, Windows
   frees the segments with the last handle and Python's resource tracker unlinks them on Linux.
+* **Worker processes.** Each worker has its own pipe; a job goes to the worker with the fewest
+  unanswered jobs, and the loader reads a job's answer from that worker's pipe (a worker answers in
+  the order it got its jobs). There is no queue thread in the main process, which keeps its cost per
+  batch low enough that 2 to 8 workers deliver about 2 million rows of 128 float32 features per
+  second on 8 vCPUs. A worker that dies raises TS1384 as before; `close()` lets every worker answer
+  the jobs it was already sent, then joins it.
+* **Page locked slots.** With `pin_memory=True` and a `device` as well, each shared memory slot
+  is page locked once when the ring makes it (CUDA host registration), and a batch is copied to the
+  device straight from its slot: no staging copy in the main process, and the copy runs without
+  blocking. The slot goes back to the ring only after an event recorded behind that copy says it is
+  done, so workers never write a slot the device is still reading. A slot the driver refuses to lock
+  stays ordinary memory and takes the pinned copy as before.
+* **Scaling where the batch lands.** `device_scale={field: s}` (a tuple position, a dict key, or
+  `None` for a batch that is one array) lets workers ship a uint8, int8 or int16 field as it is; it
+  becomes float32 `field * float32(s)` after the move to `device` (on the CPU without a device).
+  Every such integer is exact in float32 and its product with a float32 scale is exact in float64,
+  so the float32 result has one rounding to nearest wherever it runs: the bits of
+  `np.multiply(field, np.float32(s), dtype=np.float32)` in a worker. For uint8 images that is a
+  quarter of the bytes through the slots and over the bus. Tests: every value of each dtype on the
+  GPU against numpy (`tests/test_dataio_device.py`).
+* **Next epoch.** Process workers start the next epoch's first batches (from position 0) while the
+  current epoch drains, so they do not idle at the boundary. The next iteration uses those jobs only
+  when it asks for exactly them (same epoch, position and settings); anything else (`set_epoch`,
+  `load_state_dict`, `batches(e)`, a break) drops them. Process workers hold their own copy of the
+  source, so the batches are the same bits either way; a memory mapped or folder source whose files
+  change between epochs could be read early for the first few batches.
 * **Position.** `state_dict()` holds the settings, the dataset length and fingerprint, the epoch
   and the number of order positions consumed across all ranks. Only batches handed to the caller
   count, not prefetched ones. `load_state_dict` refuses other settings (TS1382) or other data
@@ -274,8 +300,8 @@ the shared machine was the limit in these runs.
 ## Limits
 
 * Shared memory covers batches of numeric arrays in tuples and dicts; anything else is pickled.
-  Workers still copy each batch once into its slot (a transform does not write into the slot
-  directly).
+  The default collate, whole batch reads of `ArraySource` and `RandomCropFlip.batch` build the batch
+  in its slot; a custom collate or another transform's output is copied into the slot once.
 * Without `drop_last`, ranks can differ by one batch per epoch. Collective training steps then need
   the caller to handle the extra batch, as with any no drop sharding.
 * A source's fingerprint is cheap (array shapes, file names, file sizes), not a hash of the

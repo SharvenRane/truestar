@@ -306,3 +306,23 @@ def test_a_kernel_bug_inside_the_loaded_model_is_ts460(tmp_path, monkeypatch):
     with pytest.raises(V.QuantKernelMismatchError) as e:
         lm(_ids())
     assert e.value.check.code == "TS460"
+
+
+@cuda
+def test_the_kernel_bound_check_runs_with_the_reference_on_the_gpu(tmp_path, monkeypatch):
+    """Each compared quant_linear output is also held to its format's kernel bound (_quant_bound), which
+    reads the layer's x and packed leaves after the region reference ran. With the reference on the GPU
+    (drop=True frees values no later node reads) x was freed first: TS1655 (KeyError) on every q, k, v
+    projection of a GPTQ Qwen2.5 0.5B decode on the L40S (12-16), and the bound was skipped."""
+    import warnings
+
+    from truestar.compiler import CompiledExecutor
+    from truestar.compiler.runtime import VerifierFaultWarning
+    monkeypatch.setenv("TRUESTAR_VERIFY_DEVICE", "gpu")
+    monkeypatch.setenv("TRUESTAR_COMPILE_CACHE", "0")
+    qdir, _, _ = gptq_folder(str(tmp_path))
+    lm = models.from_pretrained(qdir, dtype="f16", executor=CompiledExecutor("cuda", "float16"))
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", VerifierFaultWarning)
+        logits = lm(_ids())
+    assert torch.isfinite(logits).all()

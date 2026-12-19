@@ -48,7 +48,7 @@ def test_the_switch_turns_the_serial_plan_off(monkeypatch):
     key = (128, 256, 1, 1, 2, 14, 14)
     monkeypatch.setitem(CB.WG_SERIAL, "b16", {key: (32, 32, 32, 4, 3, False, False)})
     assert CB.wgrad_serial_config(torch.bfloat16, False, key) is not None
-    monkeypatch.setenv("TRUESTAR_WGRAD_SERIAL", "0")
+    monkeypatch.setattr("truestar.compiler.conv_bwd.WGRAD_SERIAL", False)
     assert CB.wgrad_serial_config(torch.bfloat16, False, key) is None
 
 
@@ -92,9 +92,9 @@ def test_serial_chunks_give_the_bits_of_the_split(layer, dtype, N, monkeypatch):
     key = _key(*layer)
     x, g = _operands(C, O, K, s, p, H, N, dtype, 41)
     S = CB.wgrad_split(dtype, False, C * K * K, O, N * key[5] * key[6], key)[0]
-    monkeypatch.setenv("TRUESTAR_WGRAD_SERIAL", "0")
+    monkeypatch.setattr("truestar.compiler.conv_bwd.WGRAD_SERIAL", False)
     ref = CB.conv_weight_grad(x, g, (K, K), s, p)
-    monkeypatch.delenv("TRUESTAR_WGRAD_SERIAL")
+    monkeypatch.setattr("truestar.compiler.conv_bwd.WGRAD_SERIAL", True)
     img = CB.wgrad_image_blocks(dtype, False, key)
     cfgs = [CB.wgrad_cl_config(dtype, False, key)]
     if CB.wgrad_serial_config(dtype, False, key) is not None:
@@ -114,9 +114,9 @@ def test_a_serial_plan_has_no_float32_partials_and_no_ordered_sum(K, monkeypatch
     layer = (128, 256, K, 2, K // 2, 28)
     key = _key(*layer)
     x, g = _operands(*layer, 32, torch.bfloat16, 42)
-    monkeypatch.setenv("TRUESTAR_WGRAD_SERIAL", "0")
+    monkeypatch.setattr("truestar.compiler.conv_bwd.WGRAD_SERIAL", False)
     ref = CB.conv_weight_grad(x, g, (K, K), 2, K // 2)
-    monkeypatch.delenv("TRUESTAR_WGRAD_SERIAL")
+    monkeypatch.setattr("truestar.compiler.conv_bwd.WGRAD_SERIAL", True)
     cfg = CB.wgrad_cl_config(torch.bfloat16, False, key)
     monkeypatch.setitem(CB.WG_SERIAL, "b16", {key: tuple(cfg)})
     assert CB.wgrad_split(torch.bfloat16, False, 128 * K * K, 256, 32 * 196, key)[0] > 1
@@ -144,9 +144,9 @@ def test_serial_plan_replays_in_a_cuda_graph_with_the_same_bits(monkeypatch):
     layer = (256, 256, 3, 1, 1, 14)
     key = _key(*layer)
     x, g = _operands(*layer, 32, torch.bfloat16, 43)
-    monkeypatch.setenv("TRUESTAR_WGRAD_SERIAL", "0")
+    monkeypatch.setattr("truestar.compiler.conv_bwd.WGRAD_SERIAL", False)
     ref = CB.conv_weight_grad(x, g, (3, 3), 1, 1)
-    monkeypatch.delenv("TRUESTAR_WGRAD_SERIAL")
+    monkeypatch.setattr("truestar.compiler.conv_bwd.WGRAD_SERIAL", True)
     monkeypatch.setitem(CB.WG_SERIAL, "b16", {key: tuple(CB.wgrad_cl_config(torch.bfloat16, False, key))})
     CB.conv_weight_grad(x, g, (3, 3), 1, 1)
     torch.cuda.synchronize()

@@ -64,7 +64,7 @@ def _acc(monkeypatch, acc):
 @pytest.mark.parametrize("tile", ["0", "1"])
 @pytest.mark.parametrize("m,n,kd", SHAPES)
 def test_compiled_contraction_takes_exact_products(monkeypatch, tile, m, n, kd, acc):
-    monkeypatch.setenv("TRUESTAR_CPU_TILE", tile)
+    monkeypatch.setattr("truestar.kernel.cpu_backend.TILE", tile != "0")
     monkeypatch.setenv("TRUESTAR_VERIFY", "off")      # wide range rows: the bits are the check here
     _acc(monkeypatch, acc)
     f = K.compile(_matmul(), "cpu")
@@ -120,7 +120,7 @@ def test_shared_kernel_accumulators_are_closer_to_the_exact_sum():
 @pytest.mark.parametrize("acc", ["float32", "float64"])
 @pytest.mark.parametrize("tile", ["0", "1"])
 def test_rows_keep_their_bits_at_every_batch_size_and_thread_count(monkeypatch, tile, acc):
-    monkeypatch.setenv("TRUESTAR_CPU_TILE", tile)
+    monkeypatch.setattr("truestar.kernel.cpu_backend.TILE", tile != "0")
     monkeypatch.setenv("TRUESTAR_VERIFY", "off")
     _acc(monkeypatch, acc)
     f = K.compile(_matmul(), "cpu")

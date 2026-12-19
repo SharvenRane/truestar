@@ -3,7 +3,7 @@ output one float32 accumulator from +0.0, one fused multiply add per product in 
 of the flattened (input channel, kernel row, kernel column) index, 16 output channels per vector of
 float32 lanes, read from the lowering's float32 weight blocks (compiler/conv_rules._cpu_acc32_blocks).
 Their results must be bitwise those of tests/cpu_acc_ref.py (exact rational arithmetic) and of the
-plain loop nests (TRUESTAR_CPU_TILE=0), with pixel and channel tails, strides, dilation, padding
+plain loop nests (cpu_backend.TILE off), with pixel and channel tails, strides, dilation, padding
 values, two images, a strided input, special values (inf, -0.0, subnormal, NaN, huge) and 1, 2 and
 3 threads; compiled programs (a stem, resnet blocks) take them."""
 
@@ -235,7 +235,7 @@ class _Block(torch.nn.Module):
 def test_compiled_blocks_take_the_tiles_same_bits_as_the_loop_nests(monkeypatch, ci, co, hw, stride):
     """A compiled stem and resnet block (13 x 13, 9 x 9 and 5 x 5 pixels; 3 x 3 pixels after the
     stride) takes conv_f32_7x7, conv_f32_3x3 and conv_f32_1x1 and gives the bits of
-    TRUESTAR_CPU_TILE=0 (the contract's plain loop nests), close to float64."""
+    cpu_backend.TILE off (the contract's plain loop nests), close to float64."""
     from truestar import ir
     from truestar.compiler import compile_program
     torch.manual_seed(ci * 100 + co)
@@ -253,7 +253,7 @@ def test_compiled_blocks_take_the_tiles_same_bits_as_the_loop_nests(monkeypatch,
     monkeypatch.delenv("TRUESTAR_CPU_ACC", raising=False)
     outs = []
     for tile in ("0", "1"):
-        monkeypatch.setenv("TRUESTAR_CPU_TILE", tile)
+        monkeypatch.setattr("truestar.kernel.cpu_backend.TILE", tile != "0")
         if tile == "1":
             for k in ("conv_f32_7x7", "conv_f32_3x3", "conv_f32_1x1"):
                 monkeypatch.delitem(S._REG, k, raising=False)
@@ -264,7 +264,7 @@ def test_compiled_blocks_take_the_tiles_same_bits_as_the_loop_nests(monkeypatch,
             KC.clear_memory_cache()
         cp = compile_program(prog, "cpu", "float32")
         outs.append(cp([x])[0])
-    monkeypatch.delenv("TRUESTAR_CPU_TILE")
+    monkeypatch.setattr("truestar.kernel.cpu_backend.TILE", True)
     for k in ("conv_f32_7x7", "conv_f32_3x3", "conv_f32_1x1"):
         assert k in S._REG, k
     old, new = outs
@@ -284,7 +284,7 @@ def test_compiled_conv_is_the_contract_bits(monkeypatch):
     x = torch.randn(1, 6, 9, 7)
     x[0, 0, 0, :3] = torch.tensor([1e-41, -0.0, 3e38])
     monkeypatch.delenv("TRUESTAR_CPU_ACC", raising=False)
-    monkeypatch.setenv("TRUESTAR_CPU_TILE", "1")
+    monkeypatch.setattr("truestar.kernel.cpu_backend.TILE", True)
     monkeypatch.delitem(S._REG, "conv_f32_3x3", raising=False)
     cp = compile_program(ir.import_module(copy.deepcopy(m).double(), (x.double(),)), "cpu", "float32")
     y = cp([x])[0]
@@ -327,7 +327,7 @@ def test_any_kernel_size_from_the_plain_weight_gives_the_contract_bits(case, thr
 
 def test_compiled_conv_of_another_kernel_size_takes_the_plain_weight_tile(monkeypatch):
     """A compiled 5 x 3 conv (no weight blocks for it) takes conv_f32_w under the tiles and gives
-    the exact reference's bits, those of TRUESTAR_CPU_TILE=0."""
+    the exact reference's bits, those of cpu_backend.TILE off."""
     from truestar import ir
     from truestar.compiler import compile_program
     torch.manual_seed(6)
@@ -338,7 +338,7 @@ def test_compiled_conv_of_another_kernel_size_takes_the_plain_weight_tile(monkey
     monkeypatch.delenv("TRUESTAR_CPU_ACC", raising=False)
     outs = []
     for tile in ("0", "1"):
-        monkeypatch.setenv("TRUESTAR_CPU_TILE", tile)
+        monkeypatch.setattr("truestar.kernel.cpu_backend.TILE", tile != "0")
         monkeypatch.delitem(S._REG, "conv_f32_w", raising=False)
         outs.append(compile_program(prog, "cpu", "float32")([x])[0])
         assert ("conv_f32_w" in S._REG) == (tile == "1")

@@ -110,7 +110,7 @@ def test_lowering_stores_few_pixel_3x3_weights_in_blocks():
 def test_compiled_block_takes_the_weight_blocks_same_bits(monkeypatch, ci, co, hw, stride, acc):
     """A compiled resnet block (convolutions fused with batch_norm, add and relu) whose 3 x 3
     convolutions take conv_blk_3x3 (TRUESTAR_CPU_ACC=float64; conv_f32_3x3 on the same blocks under
-    the float32 contract) gives the bits of TRUESTAR_CPU_TILE=0 (the plain loop nests, which read
+    the float32 contract) gives the bits of cpu_backend.TILE off (the plain loop nests, which read
     the blocked weight per element), and is close to float64."""
     from truestar import ir
     from truestar.compiler import compile_program
@@ -132,12 +132,12 @@ def test_compiled_block_takes_the_weight_blocks_same_bits(monkeypatch, ci, co, h
     prog = ir.import_module(copy.deepcopy(m).double(), (x.double(),))
     outs, srcs = [], []
     for tile in ("0", "1"):
-        monkeypatch.setenv("TRUESTAR_CPU_TILE", tile)
+        monkeypatch.setattr("truestar.kernel.cpu_backend.TILE", tile != "0")
         cp = compile_program(prog, "cpu", "float32")
         outs.append(cp([x])[0])
         srcs.append("\n".join(st.ck.art.source for st in cp.plan.steps
                               if getattr(getattr(st, "ck", None), "art", None) is not None))
-    monkeypatch.delenv("TRUESTAR_CPU_TILE")
+    monkeypatch.setattr("truestar.kernel.cpu_backend.TILE", True)
     # the tiled program's kernels call the blocked kernel, the plain loop nests do not (read from
     # the generated sources: cpu_shared._REG only gains the name when this worker first imports
     # the kernel, so an earlier test that built the same kernel left it out)

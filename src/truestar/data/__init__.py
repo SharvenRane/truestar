@@ -13,7 +13,7 @@ from .loader import Loader
 from .order import epoch_order, mix_array, sample_key, sample_keys, shard
 from .sources import ArraySource, FolderSource, JsonLinesSource, LinesSource, MemmapSource
 from .stream import StreamLoader, json_lines, npy_rows, record_key
-from .transforms import RandomCropFlip, key_ints
+from .transforms import RandomCropFlip, ScaleToFloat32, key_ints
 
 __all__ = ["Loader", "BucketLoader", "bucket_plan", "StreamLoader", "json_lines", "npy_rows", "record_key", "ArraySource", "MemmapSource", "FolderSource", "LinesSource", "JsonLinesSource",
-           "RandomCropFlip", "key_ints", "collate", "to_torch", "epoch_order", "sample_key", "sample_keys", "shard", "mix_array", "DataError", "DATA_CODES"]
+           "RandomCropFlip", "ScaleToFloat32", "key_ints", "collate", "to_torch", "epoch_order", "sample_key", "sample_keys", "shard", "mix_array", "DataError", "DATA_CODES"]

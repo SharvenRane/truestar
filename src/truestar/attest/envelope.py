@@ -39,6 +39,8 @@ PREDICATE_TYPES = {"changepack": _BASE + "changepack-v1", "evalcert": _BASE + "e
                    "benchrow": _BASE + "benchrow-v1", "bitcert": _BASE + "bitcert-v1",
                    "bitsgate": _BASE + "bitsgate-v1", "kernelset": _BASE + "kernelset-v1",
                    "selftest": _BASE + "selftest-v1", "qualkit": _BASE + "qualkit-v1",
+                   # a served or compiled output checked against float64 with a bound (attest/numerics.py)
+                   "numerics": _BASE + "numerics-v1",
                    # the build record of `truestar attest provenance`: SLSA build provenance v1 on the
                    # wire (its own predicate type URI, so stock SLSA readers take it), Truestar's buildType
                    "cirun": "https://slsa.dev/provenance/v1"}
@@ -479,6 +481,11 @@ def verify(envelope: Union[Dict[str, Any], str], public_key: Union[KeyLike, Sequ
         why = check_predicate(pred)
         if why:
             raise AttestError("TS2128", why)
+    elif kind == "numerics":
+        from .numerics import check_predicate as _numerics_ok
+        why = _numerics_ok(pred)
+        if why:
+            raise AttestError("TS2128", why)
     elif kind is not None and _ev.KINDS.get(kind, (None, None, False))[2]:
         why = _summary_inconsistent(kind, pred)
         if why:
@@ -510,6 +517,11 @@ def verify(envelope: Union[Dict[str, Any], str], public_key: Union[KeyLike, Sequ
         why = _journal_mismatch(doc, [os.path.join(root, *s["name"].split("/")) for s in subjects])
         if why:
             raise AttestError("TS2128", why)
+    if files and kind == "numerics":
+        from .numerics import model_mismatch
+        why = model_mismatch(pred, root)
+        if why:
+            raise AttestError("TS2123", why)
     if files and kind is not None and _ev.KINDS.get(kind, (None, None, False))[2]:
         why = _summary_mismatch(kind, pred, root, {s["name"] for s in subjects}, validator)
         if why:

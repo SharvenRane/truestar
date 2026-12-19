@@ -306,11 +306,36 @@ def ibp_sum(env, pt):
     return {"fact": ("dist", ("y", "z")), "forms": [Form({("AC",): Fraction(ca), (): Fraction(c0)})]}
 
 
+def ro_pair_cert(env, pt):
+    """kernel/roundonce.py, the certificate of a round once float32 pair (case = the function):
+    ``_ro_sure(h, l, B)`` passes only if ``|l| + RN(|h| B) < hs``, so the code allows ``|f - (h + l)|``
+    up to ``RN(|h| B) >= B (1 - 2^-24) |h|`` (slack 2^-24; ``|h| B`` is normal since the certificate
+    needs ``|h| >= 2^-101`` and B >= 2^-50). B is the smaller of FAST_BOUND and DERIVED_CERT (the two
+    TRUESTAR_RO_BOUNDS modes); the generated source must charge fast_bound, and the derivation on
+    record (pairbound.RECORDED, the certificate's hypothesis D) must be for the current pair source."""
+    from ..kernel import pairbound as P
+    from ..kernel import roundonce as R
+    name = pt["case"]
+    b_meas, b_der = Fraction(R.FAST_BOUND[name]), Fraction(R.DERIVED_CERT[name])
+    b = min(b_meas, b_der)
+    if not (Fraction(1, 2 ** 50) <= b <= Fraction(1, 2 ** 26)):
+        raise CertError(DRIFT, "link", f"{name}: the constant {float(b)!r} is outside [2^-50, 2^-26], where "
+                                       "the other side of h is not covered by the half spacing argument")
+    charged = R.fast_bound(name)
+    want = f"_ro_sure(h, l, {R._lit32(charged)})"
+    if Fraction(charged) not in (b_meas, b_der) or want not in R._fast_triton(name):
+        raise CertError(DRIFT, "link", f"{name}: the generated source does not charge {want}")
+    if P.pair_sha256(name) != P.RECORDED[name]["pair_sha256"]:
+        raise CertError(DRIFT, "link", f"{name}: pairbound.RECORDED is the derivation of another pair "
+                                       "source (rerun pairbound.derive)")
+    return {"fact": ("dist", ("f", "s")), "forms": [Form.scale("H", b)], "slack": Fraction(1, 2 ** 24)}
+
+
 LINKS: Dict[str, Callable] = {
     "verify.acc16_sum": acc16_sum, "gemmbound.any_order": gemm_any_order, "gemmbound.cpu_f64": gemm_cpu_f64,
     "opbounds.matmul": opbounds_matmul, "opbounds.sum": opbounds_sum, "opbounds.mean": opbounds_mean,
     "units.table": unit_roundoff, "verify.exp_term": exp_term, "verify.magnitude_rule": magnitude_rule,
-    "bounds.ibp_sum": ibp_sum,
+    "bounds.ibp_sum": ibp_sum, "roundonce.pair_cert": ro_pair_cert,
 }
 
 

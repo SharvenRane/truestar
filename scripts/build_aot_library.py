@@ -26,9 +26,10 @@ the resnet18 layout of scripts/bench_compile_cold.py at batch 1 and 2, inference
 One library per stack (kernel/aotlib.stack_tag: the Triton version and the GPU arch, e.g.
 ``triton-3.9.0_cuda-89``): the Triton binaries go to ``kernel/aotlib/<stack>/`` with the builder's
 STACK.json, the Lumen cubins to ``lumen/shipped/ptxas-<version>_<arch>/`` (the ptxas Triton bundles,
-lumen/gemm._stack_sub); the Lumen validations, which no stack changes, stay in ``lumen/shipped/``. A build adds or replaces the stack of the machine it runs on
-and leaves every other stack as it is (``--clean`` empties this stack and the validations, which
-the build records again); run it once per supported stack, e.g. with each torch release's
+lumen/gemm._stack_sub); the Lumen validations, which no stack but the arch changes, stay in ``lumen/shipped/``
+with the arch of each in ``VALIDATION_ARCHS.json`` (scripts/lumen_archs.py). A build adds or replaces the stack of the machine it runs on
+and leaves every other stack as it is (``--clean`` empties this stack and this arch's validations, which
+the build records again; another arch's validations stay); run it once per supported stack, e.g. with each torch release's
 environment on the L40S. ``--stacks`` lists the stacks shipped. ``--check`` counts, for this
 machine's stack, Triton misses, Lumen validations and Lumen cubins (ptxas runs) built.
 """
@@ -44,6 +45,9 @@ import sys
 import tempfile
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+sys.path.insert(0, os.path.join(ROOT, "scripts"))
+
+import lumen_archs  # noqa: E402
 
 CONFIGS = ([{"layer": "encoder", "d": d, "heads": d // 64, "ff": 4 * d, "batch": b, "seq": 128}
             for d in (256, 512, 768) for b in (1, 8)]
@@ -185,15 +189,21 @@ def check(configs) -> int:
 
 
 def clean_stack(out, lumen_out, tag, lumen_sub) -> None:
-    """Empty stack ``tag`` (its Triton binaries), the Lumen cubins of ``lumen_sub`` and the stack
-    independent Lumen validations, which the build records again; every other stack stays as it is."""
+    """Empty stack ``tag`` (its Triton binaries), the Lumen cubins of ``lumen_sub`` and the Lumen
+    validations of this arch, which the build records again; every other stack, and the validations
+    another arch recorded (lumen_archs: a validation's PTX names its arch), stay as they are."""
     for d in (os.path.join(out, tag), os.path.join(lumen_out, lumen_sub)):
         if os.path.isdir(d):
             shutil.rmtree(d)
     if os.path.isdir(lumen_out):
-        for f in os.listdir(lumen_out):
-            if f.startswith("v_") and f.endswith(".json"):
-                os.remove(os.path.join(lumen_out, f))
+        arch = lumen_archs.arch_of_sub(lumen_sub)
+        keep = lumen_archs.of_other_archs(lumen_out, arch)
+        for k in lumen_archs.validation_keys(lumen_out):
+            if k not in keep:
+                os.remove(os.path.join(lumen_out, f"v_{k}.json"))
+        record = lumen_archs.read(lumen_out)
+        record.pop(arch, None)
+        lumen_archs.write(lumen_out, record)
 
 
 def install(rec, out, lumen_out, tag, lumen_sub) -> bool:
@@ -229,6 +239,12 @@ def install(rec, out, lumen_out, tag, lumen_sub) -> bool:
                 shutil.copyfile(os.path.join(src, f), os.path.join(lumen_out, name, f))
         else:
             shutil.copyfile(src, os.path.join(lumen_out, name))
+    recorded = set(lumen_archs.validation_keys(lrec))
+    if recorded:
+        record = lumen_archs.read(lumen_out)
+        arch = lumen_archs.arch_of_sub(lumen_sub)
+        record[arch] = record.get(arch, set()) | recorded
+        lumen_archs.write(lumen_out, record)
     return True
 
 
@@ -237,7 +253,7 @@ def main(argv=None) -> int:
     ap.add_argument("--out", default=os.path.join(ROOT, "src", "truestar", "kernel", "aotlib"))
     ap.add_argument("--lumen-out", default=None, help="default src/truestar/lumen/shipped")
     ap.add_argument("--list", action="store_true")
-    ap.add_argument("--clean", action="store_true", help="empty this stack (and the Lumen validations) first")
+    ap.add_argument("--clean", action="store_true", help="empty this stack (and this arch's Lumen validations) first")
     ap.add_argument("--check", action="store_true", help="build nothing; exit 1 when a listed layer misses the library")
     ap.add_argument("--a1", action="store_true", help="with --check: only the A1 benchmark workloads")
     ap.add_argument("--stacks", action="store_true", help="list the stacks the library holds")

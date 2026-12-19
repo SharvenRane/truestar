@@ -8,6 +8,7 @@ arch the library is built for) and finds each shipped key among them by its sha2
 """
 
 import importlib.util
+import json
 import os
 import shutil
 
@@ -59,7 +60,7 @@ def test_a_version_bump_changes_no_shipped_key(monkeypatch):
 
 def test_a_changed_kernel_changes_its_key(found, monkeypatch, tmp_path):
     got, _ = found
-    shipped = set(R.shipped_entries())
+    shipped = set(R.shipped_entries(arch=ARCH))
     k, (unit, tag, text) = sorted(got.items())[0]
     proof = gemm._validator_id()
     assert R.key(tag, proof, text) == k
@@ -103,7 +104,7 @@ def test_shipped_validations_are_what_a_fresh_build_records(found):
     library builder does, the validator running on the CPU: the recorded entries carry the shipped
     keys, a pass and the shipped info (every field but the timing seconds)."""
     got, _ = found
-    shipped = R.shipped_entries()
+    shipped = R.shipped_entries(arch=ARCH)
     pick = {}
     for k, (unit, tag, text) in sorted(got.items()):
         pick.setdefault(unit[3], (k, unit))
@@ -114,3 +115,59 @@ def test_shipped_validations_are_what_a_fresh_build_records(found):
         assert k in fresh, k
         assert fresh[k]["passed"] is True and fresh[k]["key"] == k
         assert R._no_seconds(fresh[k]["info"]) == R._no_seconds(shipped[k]["info"])
+
+
+def _builder():
+    spec = importlib.util.spec_from_file_location("build_aot_library", os.path.join(ROOT, "scripts", "build_aot_library.py"))
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def test_the_arch_record_lists_every_shipped_validation_under_its_arch(found):
+    """VALIDATION_ARCHS.json lists each shipped validation under one arch, and the sm_89 list is
+    exactly the validations an sm_89 build has (their PTX says .target sm_89)."""
+    got, _ = found
+    import lumen_archs
+    record = lumen_archs.read(R.SHIPPED)
+    listed = [k for keys in record.values() for k in keys]
+    assert len(listed) == len(set(listed))
+    assert sorted(listed) == lumen_archs.validation_keys(R.SHIPPED)
+    assert record[ARCH] == set(got)
+
+
+def test_a_clean_build_on_another_arch_keeps_this_archs_validations(found, tmp_path):
+    """The A10G gate (2026-12-14) rebuilt the library on sm_86 with --clean: the build removed every
+    shipped sm_89 validation and recorded sm_86 ones, and the shipped keys tests went red there. A
+    clean build of one arch now replaces that arch's validations only. Replayed on the CPU: the
+    shipped validations copied, the builder's clean and install for an sm_86 stack with validations
+    of two units recorded at sm_86 by the builder's own path (R.rebuild)."""
+    got, _ = found
+    b = _builder()
+    lout, out, rec = tmp_path / "shipped", tmp_path / "aotlib", tmp_path / "rec"
+    lout.mkdir()
+    for f in os.listdir(R.SHIPPED):
+        if os.path.isfile(os.path.join(R.SHIPPED, f)):
+            shutil.copy(os.path.join(R.SHIPPED, f), lout / f)
+    tag, sub = "triton-3.9.0_cuda-86", "ptxas-12.9.86_sm_86"
+    units = []
+    for k, (unit, tag89, text) in sorted(got.items()):
+        if unit not in units:
+            units.append(unit)
+        if len(units) == 2:
+            break
+    fresh = R.rebuild(units, "sm_86")
+    g32._cache.clear()
+    assert fresh and not set(fresh) & set(got)
+    (rec / "lumen").mkdir(parents=True)
+    for k, body in fresh.items():
+        (rec / "lumen" / f"v_{k}.json").write_text(json.dumps(body))
+    b.clean_stack(str(out), str(lout), tag, sub)
+    assert b.install(str(rec), str(out), str(lout), tag, sub)
+    assert set(R.shipped_entries(str(lout), "sm_89")) == set(got)
+    assert R.check(ARCH, str(lout)) == []
+    assert R.check("sm_86", str(lout)) == []
+    assert set(R.shipped_entries(str(lout), "sm_86")) == set(fresh)
+    # a second clean of sm_86 takes its own validations away again and nothing of sm_89
+    b.clean_stack(str(out), str(lout), tag, sub)
+    assert set(R.shipped_entries(str(lout))) == set(got)

@@ -48,6 +48,9 @@ MMA_TF32 = "mma.sync.aligned.m16n8k8.row.col.f32.tf32.tf32.f32"
 _FLOAT_OP = re.compile(r"\.(approx|ftz)\b|\.f(16|32|64)\b")
 _ALLOWED32 = {"mov.f32", "ld.shared.f32", "ld.shared.v4.f32", "ld.global.f32", "st.global.f32",
               "setp.le.f32", "selp.f32", "add.rn.f32", "fma.rn.f32", MMA_TF32}
+# a chunked strict kernel's running chunk total in per thread memory (gemm_f32, SgemmConfig.fold "loc")
+_LOCAL32 = {"ld.local.f32", "ld.local.v4.f32", "st.local.f32", "st.local.v4.f32"}
+_LOCAL_DECL = re.compile(r"^\.local\s+\.align\s+16\s+\.b8\s+lumen_tot\[(\d+)\];$")
 
 
 def _err(msg: str):
@@ -107,6 +110,7 @@ class _M:
         self.e_x: List[np.ndarray] = []
         self.e_y: List[np.ndarray] = []
         self.sym: List[np.ndarray] = []
+        self.loc: Dict[int, np.ndarray] = {}     # per thread memory word -> value per thread
 
     def chain_nodes(self, c: np.ndarray, a: np.ndarray, b: np.ndarray) -> np.ndarray:
         """New chain values (float32 kernels): accumulator inputs c (+0.0 or chain values) and
@@ -141,7 +145,7 @@ class _M:
             if v is None:
                 _err(f"register {tok} read before it is written")
             return v
-        if tok == "lumen_smem":
+        if tok in ("lumen_smem", "lumen_tot"):
             return np.zeros(self.T, dtype=np.int64)
         if tok.startswith("0f"):
             if int(tok[2:], 16) != 0:
@@ -202,11 +206,13 @@ def _decode(addr: np.ndarray, size: np.ndarray, which: str, p: Dict[str, int], b
 
 def run(ptx: str, T: int, params: Dict[str, int], smem_bytes: int, b_layout: str, fmt: str,
         ctaid: int = 0, max_steps: int = 5_000_000, kind: str = "mma16", epi=None,
-        a_layout: str = "mk") -> _M:
+        a_layout: str = "mk", chunk_adds: bool = False) -> _M:
     """kind "mma16": a half precision kernel (gemm.generate). kind "fma" / "tf32": a float32
-    kernel (gemm_f32.generate) with the declared epilogue epi; its float ops are a whitelist."""
+    kernel (gemm_f32.generate) with the declared epilogue epi; its float ops are a whitelist.
+    chunk_adds: the kernel sums register chunks (add.rn.f32 without a bias or residual)."""
     f32 = kind != "mma16"
     prog, labels, body = [], {}, False
+    local_bytes = 0
     lines = ptx.splitlines()
     for at, raw in enumerate(lines):
         s = raw.strip()
@@ -224,6 +230,12 @@ def run(ptx: str, T: int, params: Dict[str, int], smem_bytes: int, b_layout: str
             break
         if not body or not s or s.startswith(".reg") or s.startswith("//"):
             continue
+        if s.startswith(".local"):
+            mloc = _LOCAL_DECL.match(s)
+            if not (f32 and chunk_adds and mloc) or local_bytes:
+                _err(f"per thread memory other than the chunk total of a chunked kernel: {s}")
+            local_bytes = int(mloc.group(1))
+            continue
         if s.endswith(":"):
             labels[s[:-1]] = len(prog)
             continue
@@ -234,9 +246,9 @@ def run(ptx: str, T: int, params: Dict[str, int], smem_bytes: int, b_layout: str
             _err(f"cannot parse PTX line: {s}")
         if f32 and _FLOAT_OP.search(mt.group(2)):
             o = mt.group(2)
-            ok = o in _ALLOWED32 and not (o == "fma.rn.f32" and kind != "fma") \
+            ok = (o in _ALLOWED32 or (o in _LOCAL32 and chunk_adds)) and not (o == "fma.rn.f32" and kind != "fma") \
                 and not (o == MMA_TF32 and kind != "tf32") \
-                and not (o == "add.rn.f32" and not (epi.bias or epi.residual)) \
+                and not (o == "add.rn.f32" and not (epi.bias or epi.residual or chunk_adds)) \
                 and not (o in ("setp.le.f32", "selp.f32") and not epi.relu)
             if not ok:
                 _err(f"float op outside the declared chain and epilogue: {s}")
@@ -316,6 +328,27 @@ def run(ptx: str, T: int, params: Dict[str, int], smem_bytes: int, b_layout: str
                     m.pend[cells] = False
                     m.wepoch[cells] = m.epoch
                     m.wthr[cells] = thr
+            continue
+        if f32 and op in _LOCAL32:
+            # the chunk total: each thread's own words of lumen_tot, at addresses fixed in the text
+            n = 4 if ".v4." in op else 1
+            if pred is not None:
+                _err("predicated per thread memory access")
+            st = op.startswith("st.")
+            ad = m.addr(ops[0] if st else ops[1])
+            if (ad != ad[0]).any() or int(ad[0]) % (4 * n) or not 0 <= int(ad[0]) <= local_bytes - 4 * n:
+                _err(f"per thread memory address outside lumen_tot or not aligned: {line}")
+            regs = _vec(ops[1] if st else ops[0]) if n == 4 else [ops[1] if st else ops[0]]
+            if len(regs) != n:
+                _err(f"cannot parse PTX line: {line}")
+            for x, r in enumerate(regs):
+                w_ = int(ad[0]) // 4 + x
+                if st:
+                    m.loc[w_] = np.array(m.val(r))
+                else:
+                    if w_ not in m.loc:
+                        _err(f"per thread memory word {w_} read before it is written")
+                    m.set(r, m.loc[w_], None)
             continue
         if f32 and op in ("ld.shared.f32", "ld.shared.b32", "ld.shared.v4.f32"):
             n = 4 if ".v4." in op else 1
@@ -625,11 +658,14 @@ def check(ptx: str, cfg, dtype: str, b_layout: str, out_dtype: str,
 
 def check32(ptx: str, cfg, kind: str, b_layout: str, epi,
             sizes: Optional[Tuple[int, int, int]] = None, ctaid: int = 0, a_layout: str = "mk",
-            split: int = 0, chunk: int = 0) -> Dict:
+            split: int = 0, chunk: int = 0, rchunk: int = 0) -> Dict:
     """Validate one compiled float32 GEMM (gemm_f32.generate) against its declared order
     (ORDER_FMA: K sequential fma.rn.f32 from +0.0; ORDER_TF32: ceil(K / 8) mma m16n8k8 steps,
     K padded with zeros) and its declared epilogue. Same symbolic run as `check`, with K ragged
-    by one 16 byte chunk (and, for an A stored [K, M], M ragged by one chunk). Returns timing info."""
+    by one 16 byte chunk (and, for an A stored [K, M], M ragged by one chunk). Returns timing info.
+    rchunk: the split order summed in registers: each stored value must be ((p0 + p1) + ...) + p[S - 1]
+    under the epilogue, p[c] the strict chain over k in [c rchunk, min((c + 1) rchunk, K)) from +0, S =
+    ceil(K / rchunk), the adds add.rn.f32 in that order (one chunk: the chain alone)."""
     from .gemm_f32 import ORDERS, smem_bytes
     t0 = time.perf_counter()
     kstep = ORDERS[kind].kstep
@@ -646,7 +682,7 @@ def check32(ptx: str, cfg, kind: str, b_layout: str, epi,
         params.update(ctaid_y=chunk, c_slab=chunk * M * params["ldc"])
         koff, klen = chunk * split, min(split, K - chunk * split)
     m = run(ptx, cfg.threads, params, smem_bytes(cfg), b_layout, "f32", ctaid, kind=kind, epi=epi,
-            a_layout=a_layout)
+            a_layout=a_layout, chunk_adds=bool(rchunk))
     pm, pn = _raster(ctaid, M, N, cfg)
     m0, n0 = pm * cfg.BM, pn * cfg.BN
     Mt, Nt = min(cfg.BM, M - m0), min(cfg.BN, N - n0)
@@ -681,6 +717,21 @@ def check32(ptx: str, cfg, kind: str, b_layout: str, epi,
             v = unwrap(v, "add", RES + I * N + J)
         if epi.bias:
             v = unwrap(v, "add", BIAS + J)
+    if rchunk and len(v):
+        S_ = -(-K // rchunk)
+        for c in range(S_ - 1, 0, -1):          # peel the last chunk's add, then the one before
+            if ((v < EPI) | (v >= EPI + len(m.e_op) * m.T)).any():
+                _err(f"a stored value is not the sum of {S_} register chunks")
+            blk, th = np.divmod(v - EPI, m.T)
+            if (np.array(m.e_op)[blk] != "add").any():
+                _err("a register chunk is not added by add.rn.f32")
+            y = np.stack(m.e_y)[blk, th]
+            if ((y <= NODE) | (y >= NODE + m.nnodes)).any():
+                _err(f"the right operand of the add of chunk {c} is not a chain value")
+            _check_chains(m, {(int(i), int(j)): int(x) for (i, j), x in zip(ij, y - NODE)}, M, N, K,
+                          kstep, min(rchunk, K - c * rchunk), c * rchunk)
+            v = np.stack(m.e_x)[blk, th]
+        klen, koff = min(rchunk, K), 0
     if ((v != 0) & ((v <= NODE) | (v >= NODE + m.nnodes))).any():
         _err(f"a stored value is not the accumulator under the declared epilogue {epi}")
     node = np.where(v == 0, 0, v - NODE)

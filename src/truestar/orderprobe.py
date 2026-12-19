@@ -50,6 +50,7 @@ from dataclasses import dataclass, field
 from typing import Callable, Dict, List, Optional, Sequence, Tuple, Union
 
 import numpy as np
+from .outflags import add_json_out as _add_json_out
 
 Tree = Union[int, tuple]
 OPS = ("sum", "linear", "matmul", "softmax")
@@ -1015,7 +1016,7 @@ def case_reductions(case: str, batch: int = 4) -> List[Tuple[str, str, int, int,
 
 
 def compare_files(pa: str, pb: str) -> Tuple[List[str], List[str]]:
-    """Text lines and codes comparing two ``--json`` files (for example one per GPU): every reduction
+    """Text lines and codes comparing two ``--json-out`` files (for example one per GPU): every reduction
     present in both, with the same op and shape, is the same order or not (TS965)."""
     _deep_enough(1 << 15)
     def load(p):
@@ -1079,8 +1080,8 @@ def add_parser(sub) -> None:
     p = sub.add_parser("orderprobe", help="recover the summation order (tree) a backend uses for a sum, a "
                                           "matmul's K reduction or a softmax denominator")
     p.add_argument("action", nargs="?", default="run", choices=("run", "compare"),
-                   help="run: probe the backends here; compare: diff two --json files")
-    p.add_argument("files", nargs="*", help="compare: two --json files (for example one per GPU)")
+                   help="run: probe the backends here; compare: diff two --json-out files")
+    p.add_argument("files", nargs="*", help="compare: two --json-out files (for example one per GPU)")
     p.add_argument("--op", choices=OPS, default="sum", help="reduction to probe")
     p.add_argument("--case", help="probe every reduction of a fingerprint case instead (transformer)")
     p.add_argument("--batch", type=int, default=4, help="--case batch size")
@@ -1092,7 +1093,7 @@ def add_parser(sub) -> None:
     p.add_argument("--backends", default="torch:cpu",
                    help="comma list: torch:cpu, torch:cuda, torch:mps, compile:cpu, compile:cuda, compile:mps, "
                         "truestar:cpu, truestar:cuda, truestar:mps (Metal), ort:cpu, ort:cuda")
-    p.add_argument("--json", dest="json_path", help="write every result (with the trees) here")
+    _add_json_out(p, help="write every result (with the trees) here")
     p.add_argument("--format", choices=("text", "agent"), default="text",
                    help="text: a report for people; agent: one JSON document on stdout (docs/AGENT_INTERFACE.md)")
 
@@ -1109,7 +1110,7 @@ def run(a) -> int:
 def _run(a) -> int:
     if a.action == "compare":
         if len(a.files) != 2:
-            print("truestar orderprobe compare needs two --json files", file=sys.stderr)
+            print("truestar orderprobe compare needs two --json-out files", file=sys.stderr)
             return 2
         lines, codes = compare_files(*a.files)
         print("\n".join(lines))

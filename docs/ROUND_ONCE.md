@@ -2,10 +2,12 @@
 
 Date: 2026-11-24
 
-Round once math is an opt in mode in which `exp`, `log`, `tanh`, `erf`, `rsqrt` and `sigmoid` give
-the same bits on every device, and those bits are the correctly rounded result. That is measured for
-each function on its own; a float32 kernel that fuses one of them with further arithmetic, and
-layer norm, can differ between the CPU and CUDA by 1 ulp (see "What does not work"). It is research item
+Round once math is an opt in mode in which `exp`, `log`, `tanh`, `erf`, `rsqrt` and `sigmoid` (and
+since 0.4 `expm1`, since 0.7 `cos` and `sin`) give the same bits on every device, and those bits are the correctly rounded result. That is measured for
+each function on its own; with round once math alone, a float32 kernel that fuses one of them with
+further arithmetic, and layer norm, can differ between the CPU and CUDA by 1 ulp (see "What does not
+work"); with `deterministic=True` as well (same bits mode) a fused kernel gives one answer on both (see
+"Fused kernels in same bits mode"). It is research item
 1.7 of the November research list (idea from arXiv 2510.09180: correct rounding for the basic
 operations is what makes results bit identical across hardware; no code or coefficients were taken
 from it or from any math library).
@@ -350,9 +352,20 @@ CPU dev box only, the seconds there are not a speed number):
 GELU: the 0.3 profile found 4 uncertified erf inputs out of 524,288 in one GELU, enough to send whole
 8,192 element tiles to the float64 sequence before the single value fallback. On synthetic GELU
 inputs (pre activations normal with standard deviation 2, 16 draws of 524,288, the erf argument
-x / sqrt 2 and the tanh form's argument) the mirror counts 3.88 uncertified erf inputs per draw
-with FAST_BOUND and 0.38 with the derived bound, and 4.25 and 1.19 for tanh (dev measurement, result file not published yet). A GPU
-speed A/B is owed.
+x / sqrt 2 and the tanh form's argument, each a float32 computation) the mirror counts 3.31
+uncertified erf inputs per draw with FAST_BOUND and 0.56 with the derived bound (53 and 9 in all),
+and 3.38 and 1.25 for tanh (54 and 20): docs/data/gelu_uncertified.json, recomputed draw by draw by
+tests/test_gelu_recount.py (recount of 2026-12-16; an earlier dev measurement with other draws gave
+3.88 and 0.38, 4.25 and 1.19).
+GPU speed A/B on the L40S (2026-12-16, 1500 MHz lock, `scripts/xvendor_programs.py run` through
+`bench_run.py`, 5 rounds of 20, ms per batch of 32, `same_bits` mode; benchspec QUOTABLE files, one run each, not a v2 ranking row): default against
+`TRUESTAR_RO_BOUNDS=derived TRUESTAR_RO_PAIRS=all`: MLP float32 0.0669 / 0.0684, float16 0.0811 /
+0.0811, bfloat16 0.0804 / 0.0811; transformer float32 0.2632 / 0.2472, float16 0.2722 / 0.2562,
+bfloat16 0.2651 / 0.2625. The output bits were the same in both modes for all six programs. So the
+switches buy about 6% on the float32 and float16 transformer and nothing on the MLP; under the 1.15x
+bar, not a case for making them the default on speed.
+[data/owed07/xvp_default_l40s.json](data/owed07/xvp_default_l40s.json),
+[data/owed07/xvp_derived_l40s.json](data/owed07/xvp_derived_l40s.json).
 
 **Switches** (docs/SWITCHES.md). `TRUESTAR_RO_BOUNDS=derived` writes DERIVED_CERT into the certificates instead of FAST_BOUND. The pairs are unchanged; the
 generated source, and so `fast_source_sha256` and the kernel cache key, change with the constant.
@@ -435,6 +448,45 @@ vendor attestation of a training run could be recorded (scripts/attest_cross_mac
   flagged, 0 mismatches against mpmath, so expm1 needs no exception (docs/data/roundonce_results.json,
   tests/test_roundonce_expm1.py). GPU records on the L40S and a second chip are owed.
 
+### cos and sin (0.7, ROADMAP 05-27a, 2026-12-16)
+
+The rotary tables of a RoPE decoder take cos and sin of position times frequency. Until 0.7 they
+had no round once form, so a same_bits (cross vendor) program of any RoPE decoder stopped at TS1092,
+`truestar rlpair --mode same_bits` included (docs/RL_PAIR.md).
+
+* **Domain.** |x| <= `TRIG_MAX` = 2^24. A RoPE angle is a position times a frequency of at most 1, so
+  this covers 16.7 million positions. Beyond it, and for +-inf and NaN, the result is the canonical
+  NaN: the reduction below is exact only while k < 2^24, and no reduction for all float32 inputs
+  (2/pi to about 150 bits times the significand) is written in this form yet.
+* **Reduction.** k = floor(x 2/pi + 1/2); r = ((x - k P1) - k P2) - k P3, with pi/2 = P1 + P2 + P3
+  to 2^-110, P1 and P2 of 29 significant bits each (derived from the module's own pi, an exact
+  rational). k P1 and k P2 are exact products for k < 2^24, x - k P1 is exact (Sterbenz: the two lie
+  within a factor 2 when k != 0), and the second subtraction is exact whenever r is small. The
+  quadrant k mod 4 = k - 4 floor(k/4) is exact.
+* **Series** on |r| <= pi/4 (plus a rounding of k): sin r = r + (r z) S(z), S the Taylor series to
+  z^9 (r^21); cos r = (1 - z/2) + z^2 C(z), C to z^9 (r^22), with 1 - z/2 kept as its rounded value
+  plus its exact rounding error, so cos keeps the digits of z/2 near 0. z = r^2. sin(-0) = -0, the
+  sign of zero kept on the way in.
+* **Proof** (`scripts/roundonce_measure.py trig`, on the CPU, 16 processes of an Intel Xeon Platinum 8488C machine, about 2 minutes
+  per function; docs/data/roundonce_results.json, `trig_cpu_sweep`):
+
+| function | sampled max error (2^-53) | B (2^-53) | live inputs | flagged | mismatches | float16 / bfloat16 exhaustive |
+|---|---|---|---|---|---|---|
+| cos | 2.85 (x = 1977.70) | 45.5 | 2,533,359,618 | 16,714 | 0 | 0 / 0 |
+| sin | 2.66 (x = 10508.49) | 42.6 | 2,533,359,616 | 15,372 | 0 (2 before the exception) | 0 / 0 |
+
+  Every float32 input with |x| <= 2^24, both signs, runs through the float64 sequence; flagged are
+  those within B of a float32 rounding midpoint, plus every result below 2^-14 with |x| > 3/4 (x next
+  to a nonzero multiple of pi/2, where the reduction cancels most), each checked against mpmath. The
+  sample is 87,367 inputs (160 random mantissas per binade inside the domain, threshold neighbours,
+  and 20,000 RoPE angles). The one exception pair is sin(+-9830.3984375) (`EXCEPTIONS`). As for the
+  other functions, the float32 claim is conditional on the sampled bound, with a margin of 16 and the
+  cancellation cases checked directly.
+* **Evaluators.** The torch, numba (CPU kernels), Triton (CUDA and HIP) and Metal forms are generated
+  from the same description, as for the others (tests/test_roundonce_trig.py: the numba kernel against
+  torch on the CPU; Triton against the CPU on CUDA in the GPU tests). No float32 pair and no 16 bit
+  table (cos and sin run the float64 sequence for every element).
+
 ### Pitfalls found on the way
 
 * **torch's CPU float64 sqrt is not correctly rounded** on this build (torch 2.11, Windows, AVX512):
@@ -450,6 +502,42 @@ vendor attestation of a training run could be recorded (scripts/attest_cross_mac
   turns -0 into +0 in both math modes. The round once functions themselves return -0 for tanh(-0)
   and erf(-0) (the torch evaluator keeps it); kernel outputs do not. This is existing kernel layer
   behavior, not fixed here.
+
+### Fused kernels in same bits mode (0.6, 2026-12-09)
+
+With `deterministic=True` as well (the referee's set `deterministic=True, math="round_once",
+order_free=True`, and the cross vendor mode), a fused kernel gives one answer on the CPU and on the
+GPU. The 'cpu' backend then computes as the Triton kernel does: every add, sub, mul, div, maximum and
+minimum is one IEEE float32 operation (the float64 result of two float32 operands rounded once to
+float32, which is the correctly rounded float32 result since 53 >= 2 x 24 + 2), every Python float
+constant is the float32 it rounds to, a row length is a float32 and a reduction's value is a float32.
+Every float output stores a NaN as the canonical quiet NaN on both backends: the Triton float32 store
+selects 0x7FC00000 on the integer bits (`_ts_to_f32c`), the numba float32 store writes it on the
+integer bits, and a numba float16 or bfloat16 output gets 0x7E00 or 0x7FC0 after torch's cast.
+
+Why. Measured on an NVIDIA L4 against its host CPU before this rule (numba, torch 2.15.0, Triton
+3.9.0): `sigmoid(x) - x / 3` in one float32 kernel differed in 353 of 2,368 elements (37 x 64) and
+8,304 of 37,000 (37 x 1000), a float32 layer norm in 493 of 2,368, `(x * 0.1 + 0.3) * x + 1.7` in 798
+of 2,368, while each operation alone agreed. Every difference was 1 ulp. The cause was the numba
+kernel's arithmetic, not a contraction: its LLVM IR had `fdiv double` and `fsub double` and no
+`contract`, `fast` or `reassoc` flag and no fused multiply add (numba compiles with fastmath off), and
+the Triton PTX had `div.rn.f32` and `sub.rn.f32` and no `fma.rn.f32` (enable_fp_fusion=False). The
+CPU result was the float64 value of the whole expression rounded once (0 of 2,368 differ from that),
+the GPU result the float32 operations one at a time (0 of 2,368 differ from that): numba types a
+float32 divided by a Python float, or anything with a float64 accumulator or a helper's value, as
+float64 until the store (see "Which compositions can be tabled"). NaN bits differed too: the
+Triton float32 store wrote 0x7FFFFFFF (an NVIDIA add or multiply of a NaN) where the CPU wrote
+0x7FC00000, and the numba bfloat16 store wrote 0xFFFF where Triton wrote 0x7FC0.
+
+Outside same bits mode nothing changes: the default mode, round_once alone and deterministic alone
+keep their mixed float32 and float64 CPU arithmetic, their NaN stores and their cache keys
+(`tests/test_same_bits_fused.py::test_default_and_round_once_alone_keep_their_programs`). The rule is
+`cpu_backend.SAME_BITS_VERSION` in the key of every numba kernel of the mode, and `f32_nan_store` in
+the key of its Triton kernels. Tests: a fused kernel equals its operations run as separate kernels on
+the CPU and on the GPU (sigmoid minus a quotient, layer norm with and without weight and bias at
+widths 64, 1000 and 4096), and eleven fused cases in float32, float16 and bfloat16 at widths 64 and
+1000 on inputs with infinities, signed zeros, subnormals, huge values and NaNs of several payloads
+give the same bits on the GPU as on the CPU, every NaN canonical.
 
 ## What is proven and what is sampled
 
@@ -548,6 +636,8 @@ float32 result, and torch 2.15 on this box casts a float32 NaN to the bfloat16 0
 round once store writes the canonical 0x7FC0. So a 'cpu' round once kernel with a bfloat16 output
 writes other NaN bits than the Triton one (every other bit is the same). The via tables hold the
 canonical NaN; a kernel's store is not touched by tables, so each backend keeps its own NaN bits.
+In same bits mode (with `deterministic=True`, "Fused kernels in same bits mode" above) the 'cpu'
+half store writes the canonical NaN too.
 
 ### Which compositions can be tabled
 
@@ -651,10 +741,13 @@ gain there is open: an A/B on the L40S is owed (OWED_GPU.md).
   arithmetic (for example sigmoid(x) minus x / 3), and float32 layer norm, gave 1 ulp different bits
   on CUDA (L4 and A10G) than on the CPU on 8 to 28 percent of elements, in the referee's same bits
   mode. float16 and bfloat16 programs agreed at small widths (a float16 layer norm at width 1000 did
-  not). GPU against GPU is not affected (docs/CROSS_VENDOR.md). Open for 0.6.
+  not). GPU against GPU is not affected (docs/CROSS_VENDOR.md). Fixed in 0.6 for same bits mode
+  (`deterministic=True` as well, "Fused kernels in same bits mode" above); round once math alone keeps
+  this difference.
 * **Canonical NaN in one fused kernel.** silu (h * sigmoid(h)) on -inf and NaN inputs stored
   0x7FFFFFFF in float32 on CUDA and 0xFFFF in bfloat16 on the CPU, not the canonical quiet NaN this
-  page promises for elementwise kernels; finite and infinite results agree. Open for 0.6.
+  page promises for elementwise kernels; finite and infinite results agree. Fixed in 0.6 for same bits
+  mode (every float output stores the canonical NaN there); round once math alone keeps these NaN bits.
 * **Stores in float16 or bfloat16 round twice.** A kernel computes in float32, so a round once
   function's correctly rounded float32 is rounded again when stored as float16. Over all float16
   inputs that differs from the directly rounded result for exp 2, log 1, erf 2 and sigmoid 7 inputs
@@ -663,7 +756,7 @@ gain there is open: an A/B on the L40S is owed (OWED_GPU.md).
   format and has no such case.
 * **Refused, never silently native** (the codes are in docs/AGENT_INTERFACE.md): a backend other
   than Triton, numba and Metal (TS1089), an unknown `math` value (TS1090), float64 buffers or outputs and non float dtypes (TS1091), ops
-  without a round once form such as cos and sin (TS1092), and a loop shape function without one
+  without a round once form such as pow (TS1092), and a loop shape function without one
   (TS1093). Since 2026-11-29 the attention loop shape works: its online softmax uses `_ro_exp`, an
   exact fixed point row sum per key block, spelled fused multiply adds and IEEE `1 / l`, and every
   float16 or bfloat16 conversion of a round once kernel is done on the bits (docs/CROSS_VENDOR.md).
@@ -675,8 +768,8 @@ gain there is open: an A/B on the L40S is owed (OWED_GPU.md).
   'cpu' and Triton backends (TS2041 elsewhere; Metal is not done), and on Triton elementwise and row
   kernels only. They keep the twice rounded half store: a table could hold the directly rounded float16
   of a whole kernel, but that changes committed kernel bits, an owner decision not taken.
-* **Only these six functions.** cos, sin, pow, and the float32 arithmetic around them are not
-  covered. Bitwise results for a whole model also need fixed reduction orders (research item 1.4);
+* **Only these functions.** exp, log, tanh, erf, rsqrt, sigmoid, expm1, and since 0.7 cos and sin
+  (for |x| <= 2^24, NaN beyond); pow and the float32 arithmetic around them are not covered. Bitwise results for a whole model also need fixed reduction orders (research item 1.4);
   this item covers the elementwise functions only. Triton's float32 division is not checked here.
 * **float32 correct rounding of the float64 sequences rests on a sampled error bound** (above), not
   on a hand proof. The certified float32 pairs have a derived bound since 0.4 ("Derived bounds"),
@@ -700,5 +793,6 @@ gain there is open: an A/B on the L40S is owed (OWED_GPU.md).
 * `tests/test_roundonce.py`, `tests/roundonce_ref.py` (the mpmath reference), `tests/test_pairmirror.py`,
   `tests/test_pairbound.py`, `tests/test_roundonce_fast.py`.
 * `scripts/roundonce_cpu_sweep.py` and docs/data/roundonce_cpu_sweep.json (the CPU sweep of the pairs).
+* `tests/test_roundonce_trig.py` (cos and sin), `scripts/roundonce_trig_probe.py` (a quick mpmath probe).
 * `scripts/roundonce_measure.py` (every number above), `scripts/roundonce_hashes.py` (machine
   comparison), docs/data/roundonce_results.json and docs/data/roundonce_hashes_*.json.

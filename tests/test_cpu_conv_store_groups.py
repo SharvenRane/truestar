@@ -154,7 +154,7 @@ class _Stem(torch.nn.Module):
 def test_compiled_stem_same_bits_as_the_plain_loop_nests(monkeypatch):
     """A compiled stem whose first conv takes the store groups (17 x 17 output pixels) and whose
     second the channel lane tiles with the window copy (5 x 5 pixels, 48 channels) gives the bits
-    of TRUESTAR_CPU_TILE=0 (the plain loop nests), and is close to float64."""
+    of cpu_backend.TILE off (the plain loop nests), and is close to float64."""
     from truestar import ir
     from truestar.compiler import compile_program
     torch.manual_seed(5)
@@ -170,10 +170,10 @@ def test_compiled_stem_same_bits_as_the_plain_loop_nests(monkeypatch):
     prog = ir.import_module(copy.deepcopy(m).double(), (x.double(),))
     outs = []
     for tile in ("0", "1"):
-        monkeypatch.setenv("TRUESTAR_CPU_TILE", tile)
+        monkeypatch.setattr("truestar.kernel.cpu_backend.TILE", tile != "0")
         cp = compile_program(prog, "cpu", "float32")
         outs.append(cp([x])[0])
-    monkeypatch.delenv("TRUESTAR_CPU_TILE")
+    monkeypatch.setattr("truestar.kernel.cpu_backend.TILE", True)
     old, new = outs
     assert torch.equal(old.view(torch.int32), new.view(torch.int32))
     with torch.no_grad():

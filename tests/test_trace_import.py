@@ -87,13 +87,12 @@ def test_a_floating_point_read_is_refused_at_import():
     assert e.value.code == "TS1772"
 
 
-class _Hidden(nn.Module):
-    def __init__(self):
-        super().__init__()
-        self.cache = [torch.ones(4, dtype=torch.float64)]    # a tensor in a list: no module attribute
+_GLOBAL = torch.ones(4, dtype=torch.float64)
 
+
+class _Hidden(nn.Module):
     def forward(self, x):
-        return x + self.cache[0]
+        return x + _GLOBAL          # a tensor from a global: no input, weight, buffer or module attribute
 
 
 def test_a_tensor_of_unknown_origin_is_refused():
@@ -459,3 +458,26 @@ def test_a_python_type_as_dtype_records_as_the_torch_dtype():
     x = torch.randn(2, 3, dtype=torch.float64, generator=torch.Generator().manual_seed(7)).abs()
     prog = ir.import_module(_PyDtype(), (x,))
     assert torch.equal(ir.run(prog, x)[0], x)
+
+
+class _ArangeCount(nn.Module):
+    """A size given as a tensor (Longformer: torch.arange(num_global.max()))."""
+
+    def forward(self, x, mask):
+        n = mask.sum(-1).max()
+        return x.index_select(-1, torch.arange(n)) * 2.0
+
+
+def test_a_size_given_as_a_tensor_is_a_checked_decision():
+    m = _ArangeCount()
+    x = torch.randn(2, 5, dtype=torch.float64)
+    two = torch.tensor([[True, True, False, False, False], [True, False, False, False, False]])
+    three = torch.tensor([[True, True, True, False, False], [False] * 5])
+    prog = ir.import_traced(m, (x, two))          # refused before: torch.export got an unbacked size
+    assert type(prog).__name__ == "ProgramChain"
+    assert _rel(ir.run(prog, x, two)[0], m(x, two)) < 1e-12
+    with pytest.raises(UnsupportedOpError, match=r"\[TS1771\]") as e:
+        ir.run(prog, x, three)
+    assert e.value.code == "TS1771"
+    both = ir.import_traced(m, (x, two), examples=[(x, three)])
+    assert _rel(ir.run(both, x, three)[0], m(x, three)) < 1e-12

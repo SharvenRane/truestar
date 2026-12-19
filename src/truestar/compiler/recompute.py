@@ -140,14 +140,20 @@ def _alias_candidates(at_peak, peak_at, steps, producer, io, reads_of, outs, out
 
 
 def apply_recompute(cp, budget: int, dims: Dict[str, int], max_rounds: int = 2000,
-                exact_per_round: int = 6) -> List[Dict[str, Any]]:
+                exact_per_round: int = 6, floor: bool = False) -> List[Dict[str, Any]]:
     """Insert recompute steps into ``cp.plan`` until the planned total at ``dims`` fits ``budget``
     (or nothing more helps; the caller's budget check then raises). Returns what was recomputed.
 
     Greedy over the values live at the planned peak: each candidate is a value and, when it helps,
     the chain of producers it would otherwise keep alive (up to three levels, like a checkpointed
     segment). Candidates are ranked by bytes freed per unit of recompute work; the best few are
-    planned exactly and the best exact gain per work is taken."""
+    planned exactly and the best exact gain per work is taken.
+
+    ``floor`` (memory_budget="min"): once nothing lowers the peak of a call that keeps its inputs (the
+    budget's walk), the pass goes on lowering the peak of a call that donates them, the way the
+    lowest peak is used, and takes a recompute only where the first peak does not rise. Without a
+    donation the end of the step holds every updated param and optimizer state beside the old ones,
+    and that floor hid every peak below it."""
     from . import runtime as R
     plan = cp.plan
     if not plan.opts.memory_reuse:
@@ -179,10 +185,12 @@ def apply_recompute(cp, budget: int, dims: Dict[str, int], max_rounds: int = 200
             out.append(f)
         return out
 
-    def evaluate(steps, live=False):
+    in_bytes = [M.block_bytes(m.numel() * m.element_size(), dev) for m in metas]
+
+    def evaluate(steps, live=False, donated=False):
         t = _Trial(plan, steps)
-        return M.walk(t, facts_for(steps), M.schedule(t, True), donated=False, clone_outputs=cp._clone,
-                      want_live=live, covers=cov)
+        return M.walk(t, facts_for(steps), M.schedule(t, True), donated=donated, clone_outputs=cp._clone,
+                      want_live=live, covers=cov, input_bytes=in_bytes if donated else ())
 
     def out_slots(st):
         """Every slot the step writes: one, or each output of a kernel with several."""
@@ -205,7 +213,9 @@ def apply_recompute(cp, budget: int, dims: Dict[str, int], max_rounds: int = 200
     outs = set(plan.out_slots)
     rounds = 0
     names = None
-    while w.peak > target and rounds < max_rounds:
+    donated = False    # floor, second part: the walk of a call that donates its inputs
+    cap = None         # and the peak without the donation, which a recompute may not raise
+    while (donated or w.peak > target) and rounds < max_rounds:
         rounds += 1
         peak_at = w.peak_step
         live, io = M.ranges(_Trial(plan, steps))
@@ -264,17 +274,21 @@ def apply_recompute(cp, budget: int, dims: Dict[str, int], max_rounds: int = 200
             if best is not None and k >= exact_per_round:
                 break
             trial = steps[:rb] + [R.RecomputeStep(p) for p in prods] + steps[rb:]
-            tw = evaluate(trial)
+            tw = evaluate(trial, donated=donated)
             gain = w.peak - tw.peak
-            if gain <= 0:
+            if gain <= 0 or (cap is not None and evaluate(trial).peak > cap):
                 continue
             score = gain / sum(work(p) for p in prods)
             if best is None or score > best[0]:
                 best = (score, rb, trial, tw, prods)
         if best is None:
+            if floor and not donated:
+                donated, cap = True, w.peak
+                w = evaluate(steps, live=True, donated=True)
+                continue
             break
         _, rb, steps, w, prods = best
-        w = evaluate(steps, live=True)
+        w = evaluate(steps, live=True, donated=donated)
         if names is None:
             names = M._names(plan)
         for st in prods:

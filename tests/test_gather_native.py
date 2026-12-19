@@ -138,6 +138,70 @@ def test_argmax_argmin_first_extreme_and_nan(device, dtype):
         assert torch.equal(GN.arg_extreme(op, {"dim": 1, "keepdim": False}, xt.to(device), None, be).cpu(), want)
 
 
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")
+@pytest.mark.parametrize("dtype", [F64, torch.bfloat16, torch.int64, torch.bool])
+def test_index_select_row_copy_gives_the_general_kernels_bits_and_flag(monkeypatch, dtype):
+    """A contiguous input and a flat index take the row copy (TAKE_ROWS): the same output bits and the
+    same out of range flag as the general kernel and torch, on a decode step's tables and odd sizes."""
+    cases = [((2048, 64), 0, [1024]), ((2048, 2048), 0, [0, 2047, -1]), ((3000, 2048), 0, [5, -3000, 2999, 7] * 9),
+             ((4, 7, 5), 1, [6, -7, 0]), ((5, 3, 1031), 2, [1030, 0, -1]), ((2, 5000, 3), 1, list(range(-40, 2000, 7)))]
+    for shape, d, ix in cases:
+        x = _x(shape, dtype, seed=len(ix)).cuda()
+        i = torch.tensor(ix, device="cuda")
+        assert GN._take_rows("index_select", {"dim": d}, x, [i], None) is not None
+        out, flag, _ = GN.gather("index_select", {"dim": d}, [x, i], "triton")
+        monkeypatch.setattr(GN, "TAKE_ROWS", False)
+        gen, gflag, _ = GN.gather("index_select", {"dim": d}, [x, i], "triton")
+        monkeypatch.setattr(GN, "TAKE_ROWS", True)
+        _same(out.cpu(), torch.index_select(x, d, i % shape[d]).cpu())
+        _same(out.cpu(), gen.cpu())
+        assert int(flag[0]) == int(gflag[0]) == 0
+    emb = _x((3000, 256), dtype, seed=9).cuda()                  # x[i]: an embedding's rows
+    tok = torch.tensor([[5], [2999], [-1], [0]], device="cuda")
+    out, flag, _ = GN.gather("index", {}, [emb, tok], "triton")
+    monkeypatch.setattr(GN, "TAKE_ROWS", False)
+    gen, _, _ = GN.gather("index", {}, [emb, tok], "triton")
+    monkeypatch.setattr(GN, "TAKE_ROWS", True)
+    _same(out.cpu(), emb[tok].cpu())
+    _same(out.cpu(), gen.cpu())
+    assert int(flag[0]) == 0
+    x = _x((64, 128), dtype).cuda()
+    for bad in ([64], [3, -65], [100000, 1]):
+        i = torch.tensor(bad, device="cuda")
+        _, flag, _ = GN.gather("index_select", {"dim": 0}, [x, i], "triton")
+        monkeypatch.setattr(GN, "TAKE_ROWS", False)
+        _, gflag, _ = GN.gather("index_select", {"dim": 0}, [x, i], "triton")
+        monkeypatch.setattr(GN, "TAKE_ROWS", True)
+        assert int(flag[0]) == 1 and int(gflag[0]) == 1, bad
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")
+@pytest.mark.parametrize("dtype", [F32, F64, torch.float16, torch.bfloat16])
+def test_argmax_of_few_long_rows_splits_into_chunks_and_gives_the_same_index(monkeypatch, dtype):
+    """Few long rows (a decode step's vocabulary) run in chunks of ARG_SPLIT_CHUNK merged in order:
+    the same index as the one program walk and the float64 reference, ties, NaN and -inf included."""
+    from truestar.ir import reference as R
+    x = torch.round(_x((8, 32000), F64, seed=5) * 3).to(dtype)     # ties across chunk edges
+    x[0, 31999] = x[0].max() + 1                                     # the last element of the last chunk
+    x[1, 2048] = float("nan")                                        # a NaN at a chunk start
+    x[1, 30000] = float("nan")
+    x[2, :] = float("-inf")
+    x[3, 4095] = float("inf")
+    x[3, 4096] = float("inf")                                        # a tie across a chunk edge
+    x[4, 7] = float("nan")
+    x[4, 9] = float("inf")
+    cases = [(x, {"dim": -1, "keepdim": False}), (x, {"dim": None, "keepdim": False}),
+             (x[:3, :5000], {"dim": 1, "keepdim": True}), (x.t(), {"dim": 0, "keepdim": False})]
+    for op in ("argmax", "argmin"):
+        for xx, attrs in cases:
+            want = R.IMPLS[op](attrs, [xx.double()], None)
+            got = GN.arg_extreme(op, attrs, xx.cuda(), None, "triton")
+            monkeypatch.setattr(GN, "ARG_SPLIT_CHUNK", 0)
+            walk = GN.arg_extreme(op, attrs, xx.cuda(), None, "triton")
+            monkeypatch.setattr(GN, "ARG_SPLIT_CHUNK", 2048)
+            assert torch.equal(got.cpu(), want) and torch.equal(walk.cpu(), want), (op, attrs)
+
+
 @pytest.mark.parametrize("device", DEVICES)
 @pytest.mark.parametrize("dtype", [F32, F64, torch.float16, torch.bfloat16])
 def test_scatter_add_sums_in_index_order_and_repeats_bitwise(device, dtype):

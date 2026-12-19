@@ -1,0 +1,151 @@
+{
+ "label": "dev record, not a ranking number",
+ "device": "cuda",
+ "threads": 4,
+ "reps": 50,
+ "machine": "NVIDIA A10G",
+ "torch": "2.15.0+cu132",
+ "rows": [
+  {
+   "kernel": "softmax",
+   "shape": [
+    4096,
+    1024
+   ],
+   "ms": {
+    "plain": 0.106,
+    "anchored": 0.112,
+    "binned": 0.278
+   },
+   "binned_over_anchored": 2.478,
+   "binned_over_plain": 2.636,
+   "elements_differing_binned_vs_anchored": 0
+  },
+  {
+   "kernel": "softmax",
+   "shape": [
+    1024,
+    4096
+   ],
+   "ms": {
+    "plain": 0.105,
+    "anchored": 0.113,
+    "binned": 0.199
+   },
+   "binned_over_anchored": 1.771,
+   "binned_over_plain": 1.899,
+   "elements_differing_binned_vs_anchored": 4046
+  },
+  {
+   "kernel": "softmax",
+   "shape": [
+    64,
+    65536
+   ],
+   "ms": {
+    "plain": 0.225,
+    "anchored": 0.335,
+    "binned": 0.346
+   },
+   "binned_over_anchored": 1.031,
+   "binned_over_plain": 1.538,
+   "elements_differing_binned_vs_anchored": 0
+  },
+  {
+   "kernel": "wgrad column sum",
+   "shape": [
+    4096,
+    1024
+   ],
+   "ms": {
+    "plain": 0.11,
+    "anchored": 0.117,
+    "binned": 0.19
+   },
+   "binned_over_anchored": 1.615,
+   "binned_over_plain": 1.718,
+   "elements_differing_binned_vs_anchored": 0,
+   "binned_same_bits_rows_permuted": true,
+   "binned_equals_definition": true
+  },
+  {
+   "kernel": "wgrad column sum",
+   "shape": [
+    1024,
+    4096
+   ],
+   "ms": {
+    "plain": 0.085,
+    "anchored": 0.102,
+    "binned": 0.214
+   },
+   "binned_over_anchored": 2.095,
+   "binned_over_plain": 2.521,
+   "elements_differing_binned_vs_anchored": 0,
+   "binned_same_bits_rows_permuted": true,
+   "binned_equals_definition": true
+  },
+  {
+   "kernel": "wgrad column sum",
+   "shape": [
+    64,
+    65536
+   ],
+   "ms": {
+    "plain": 0.089,
+    "anchored": 0.106,
+    "binned": 0.347
+   },
+   "binned_over_anchored": 3.291,
+   "binned_over_plain": 3.893,
+   "elements_differing_binned_vs_anchored": 0,
+   "binned_same_bits_rows_permuted": true,
+   "binned_equals_definition": true
+  },
+  {
+   "kernel": "row sum",
+   "shape": [
+    4096,
+    1024
+   ],
+   "ms": {
+    "plain": 0.069,
+    "anchored": 0.088,
+    "binned": 0.152
+   },
+   "binned_over_anchored": 1.727,
+   "binned_over_plain": 2.188,
+   "elements_differing_binned_vs_anchored": 0
+  },
+  {
+   "kernel": "row sum",
+   "shape": [
+    1024,
+    4096
+   ],
+   "ms": {
+    "plain": 0.068,
+    "anchored": 0.081,
+    "binned": 0.146
+   },
+   "binned_over_anchored": 1.79,
+   "binned_over_plain": 2.148,
+   "elements_differing_binned_vs_anchored": 0
+  },
+  {
+   "kernel": "row sum",
+   "shape": [
+    64,
+    65536
+   ],
+   "ms": {
+    "plain": 0.087,
+    "anchored": 0.191,
+    "binned": 0.214
+   },
+   "binned_over_anchored": 1.117,
+   "binned_over_plain": 2.45,
+   "elements_differing_binned_vs_anchored": 0
+  }
+ ]
+}

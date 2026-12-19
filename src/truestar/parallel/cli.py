@@ -14,6 +14,7 @@ import inspect
 import json
 import os
 import sys
+from ..outflags import add_json_out as _add_json_out
 
 EXIT_USAGE = 2
 
@@ -52,7 +53,7 @@ def add_parser(sub) -> None:
     r.add_argument("--inject", action="append", default=[], metavar="FAULT",
                    help="switch in a known layout bug to see the check name it (docs/PARALLEL.md lists them)")
     r.add_argument("--timeout", type=float, default=60.0, help="seconds a collective may wait")
-    r.add_argument("--json", dest="json_path", help="also write the agent JSON here")
+    _add_json_out(r, help="also write the agent JSON here")
     r.add_argument("--format", choices=("text", "agent"), default="text",
                    help="text: a report for people; agent: one JSON document on stdout (docs/AGENT_INTERFACE.md)")
 

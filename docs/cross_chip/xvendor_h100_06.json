@@ -1,0 +1,548 @@
+{
+ "torch": "2.15.0+cu132",
+ "hip": null,
+ "gpu": "NVIDIA H100 80GB HBM3",
+ "backend": "cuda",
+ "cases": {
+  "pointwise_float32": {
+   "inputs": "8e0ad841cfacbcb3",
+   "det": {
+    "sha": "c78eaef6302d9646",
+    "err64": 9.439658735399854e-08,
+    "options": {
+     "deterministic": true
+    },
+    "run_to_run": true,
+    "configs": [
+     "((('x', (64, 4096)),), {'BR': 1, 'BC': 512, 'num_warps': 8}, 'default')"
+    ]
+   },
+   "same_bits": {
+    "sha": "777ec631a916bc0f",
+    "err64": 6.712575732741081e-08,
+    "options": {
+     "deterministic": true,
+     "math": "round_once",
+     "order_free": true,
+     "portable_tensor_cores": true
+    },
+    "run_to_run": true,
+    "configs": [
+     "((('x', (64, 4096)),), {'BR': 1, 'BC': 512, 'num_warps': 8}, 'default')"
+    ]
+   }
+  },
+  "softmax_float32": {
+   "inputs": "087636d026798ec8",
+   "det": {
+    "sha": "c4c5be655b8ee8bc",
+    "err64": 9.622935417947507e-08,
+    "options": {
+     "deterministic": true
+    },
+    "run_to_run": true,
+    "configs": [
+     "((('x', (128, 1000)),), {'BR': 4, 'num_warps': 4}, 'pinned')"
+    ]
+   },
+   "same_bits": {
+    "sha": "a95e472f6cebfa50",
+    "err64": 3.1658239193841205e-08,
+    "options": {
+     "deterministic": true,
+     "math": "round_once",
+     "order_free": true,
+     "portable_tensor_cores": true
+    },
+    "run_to_run": true,
+    "configs": [
+     "((('x', (128, 1000)),), {'BR': 4, 'num_warps': 4}, 'default')"
+    ]
+   }
+  },
+  "pointwise_float16": {
+   "inputs": "0657a92f4738e0be",
+   "det": {
+    "sha": "b95fd4a6d67895d8",
+    "err64": 0.0004312805728006534,
+    "options": {
+     "deterministic": true
+    },
+    "run_to_run": true,
+    "configs": [
+     "((('x', (64, 4096)),), {'BR': 1, 'BC': 512, 'num_warps': 8}, 'default')"
+    ]
+   },
+   "same_bits": {
+    "sha": "b95fd4a6d67895d8",
+    "err64": 0.0004312805728006534,
+    "options": {
+     "deterministic": true,
+     "math": "round_once",
+     "order_free": true,
+     "portable_tensor_cores": true
+    },
+    "run_to_run": true,
+    "configs": [
+     "((('x', (64, 4096)),), {'BR': 1, 'BC': 512, 'num_warps': 8}, 'default')"
+    ]
+   }
+  },
+  "softmax_float16": {
+   "inputs": "d1cf4faeb2e61e6f",
+   "det": {
+    "sha": "fe28e7343abf2b71",
+    "err64": 0.00033882035781126194,
+    "options": {
+     "deterministic": true
+    },
+    "run_to_run": true,
+    "configs": [
+     "((('x', (128, 1000)),), {'BR': 4, 'num_warps': 4}, 'pinned')"
+    ]
+   },
+   "same_bits": {
+    "sha": "88d2057ff023e14a",
+    "err64": 0.00033882035781126194,
+    "options": {
+     "deterministic": true,
+     "math": "round_once",
+     "order_free": true,
+     "portable_tensor_cores": true
+    },
+    "run_to_run": true,
+    "configs": [
+     "((('x', (128, 1000)),), {'BR': 4, 'num_warps': 4}, 'default')"
+    ]
+   }
+  },
+  "row_sum_16384_float32": {
+   "inputs": "754f378a641e0b63",
+   "det": {
+    "sha": "51576551c2e81516",
+    "err64": 1.3228114227063232e-07,
+    "options": {
+     "deterministic": true
+    },
+    "run_to_run": true,
+    "configs": [
+     "((('x', (32, 16384)),), {'BC': 1024, 'num_warps': 4}, 'pinned')"
+    ]
+   },
+   "same_bits": {
+    "sha": "f46d7154af1050f0",
+    "err64": 3.60766751647179e-08,
+    "options": {
+     "deterministic": true,
+     "math": "round_once",
+     "order_free": true,
+     "portable_tensor_cores": true
+    },
+    "run_to_run": true,
+    "configs": [
+     "((('x', (32, 16384)),), {'BC': 1024, 'num_warps': 4}, 'default')"
+    ]
+   }
+  },
+  "linear_1024_float32": {
+   "inputs": "d83ccf3e8944f774",
+   "det": {
+    "sha": "0371dc7e79afbe6f",
+    "err64": 1.2432000279027768e-06,
+    "options": {
+     "deterministic": true
+    },
+    "run_to_run": true,
+    "configs": [
+     "((('b', (1024,)), ('w', (1024, 1024)), ('x', (1024, 1024))), {'BM': 128, 'BN': 128, 'BK': 64, 'GROUP': 8, 'num_warps': 8, 'num_stages': 3, 'KTAIL': True, 'SPLIT_K': 1}, 'default, spill relief')"
+    ]
+   },
+   "same_bits": {
+    "sha": "0371dc7e79afbe6f",
+    "err64": 1.2432000279027768e-06,
+    "options": {
+     "deterministic": true,
+     "math": "round_once",
+     "order_free": true,
+     "portable_tensor_cores": true
+    },
+    "run_to_run": true,
+    "configs": [
+     "((('b', (1024,)), ('w', (1024, 1024)), ('x', (1024, 1024))), {'BM': 128, 'BN': 128, 'BK': 64, 'GROUP': 8, 'num_warps': 8, 'num_stages': 3, 'KTAIL': True, 'SPLIT_K': 1}, 'default, spill relief')"
+    ]
+   }
+  },
+  "linear_1024_tf32": {
+   "inputs": "d83ccf3e8944f774",
+   "det": {
+    "sha": "29aa95a21a7762c1",
+    "err64": 0.0007618355006466059,
+    "options": {
+     "deterministic": true
+    },
+    "run_to_run": true,
+    "configs": [
+     "((('b', (1024,)), ('w', (1024, 1024)), ('x', (1024, 1024))), {'BM': 64, 'BN': 64, 'BK': 64, 'GROUP': 8, 'num_warps': 4, 'num_stages': 3, 'KTAIL': True, 'SPLIT_K': 1}, 'default')"
+    ]
+   },
+   "same_bits": {
+    "sha": "9120a8b80586ae87",
+    "err64": 0.0003041116310873702,
+    "options": {
+     "deterministic": true,
+     "math": "round_once",
+     "order_free": true,
+     "portable_tensor_cores": true
+    },
+    "run_to_run": true,
+    "configs": [
+     "((('b', (1024,)), ('w', (1024, 1024)), ('x', (1024, 1024))), {'BM': 16, 'BN': 16, 'BK': 64, 'GROUP': 8, 'num_warps': 8, 'num_stages': 1, 'KTAIL': True, 'SPLIT_K': 1}, 'default, spill relief (still spills)')"
+    ]
+   }
+  },
+  "linear_1024_float16": {
+   "inputs": "7d1666a18c85a8e2",
+   "det": {
+    "sha": "0e893e1cd658dae6",
+    "err64": 0.00039075016452276616,
+    "options": {
+     "deterministic": true
+    },
+    "run_to_run": true,
+    "configs": [
+     "((('b', (1024,)), ('w', (1024, 1024)), ('x', (1024, 1024))), {'BM': 64, 'BN': 64, 'BK': 128, 'GROUP': 8, 'num_warps': 4, 'num_stages': 3, 'KTAIL': True, 'SPLIT_K': 1}, 'default')"
+    ]
+   },
+   "same_bits": {
+    "sha": "20510cf1b0bcead6",
+    "err64": 0.00039075016452276616,
+    "options": {
+     "deterministic": true,
+     "math": "round_once",
+     "order_free": true,
+     "portable_tensor_cores": true
+    },
+    "run_to_run": true,
+    "configs": [
+     "((('b', (1024,)), ('w', (1024, 1024)), ('x', (1024, 1024))), {'BM': 32, 'BN': 16, 'BK': 64, 'GROUP': 8, 'num_warps': 8, 'num_stages': 1, 'KTAIL': True, 'SPLIT_K': 1}, 'default, spill relief')"
+    ]
+   }
+  },
+  "linear_1024_bfloat16": {
+   "inputs": "c8cb505d0b2b70eb",
+   "det": {
+    "sha": "b6e8c75704e1dd7c",
+    "err64": 0.0031382069886251806,
+    "options": {
+     "deterministic": true
+    },
+    "run_to_run": true,
+    "configs": [
+     "((('b', (1024,)), ('w', (1024, 1024)), ('x', (1024, 1024))), {'BM': 64, 'BN': 64, 'BK': 128, 'GROUP': 8, 'num_warps': 4, 'num_stages': 3, 'KTAIL': True, 'SPLIT_K': 1}, 'default')"
+    ]
+   },
+   "same_bits": {
+    "sha": "8857b5e50b89fb09",
+    "err64": 0.0031382069886251806,
+    "options": {
+     "deterministic": true,
+     "math": "round_once",
+     "order_free": true,
+     "portable_tensor_cores": true
+    },
+    "run_to_run": true,
+    "configs": [
+     "((('b', (1024,)), ('w', (1024, 1024)), ('x', (1024, 1024))), {'BM': 32, 'BN': 16, 'BK': 64, 'GROUP': 8, 'num_warps': 8, 'num_stages': 1, 'KTAIL': True, 'SPLIT_K': 1}, 'default, spill relief')"
+    ]
+   }
+  },
+  "linear_4096_float16": {
+   "inputs": "d94fb846c292a0ae",
+   "det": {
+    "sha": "610f4b4d7bc2d6ae",
+    "err64": 0.00032982493771518436,
+    "options": {
+     "deterministic": true
+    },
+    "run_to_run": true,
+    "configs": [
+     "((('b', (4096,)), ('w', (4096, 4096)), ('x', (4096, 4096))), {'BM': 64, 'BN': 64, 'BK': 128, 'GROUP': 8, 'num_warps': 8, 'num_stages': 3, 'KTAIL': True, 'SPLIT_K': 1}, 'default, spill relief')"
+    ]
+   },
+   "same_bits": {
+    "sha": "84dab14271fae0aa",
+    "err64": 0.00032982493771518436,
+    "options": {
+     "deterministic": true,
+     "math": "round_once",
+     "order_free": true,
+     "portable_tensor_cores": true
+    },
+    "run_to_run": true,
+    "configs": [
+     "((('b', (4096,)), ('w', (4096, 4096)), ('x', (4096, 4096))), {'BM': 32, 'BN': 16, 'BK': 64, 'GROUP': 8, 'num_warps': 8, 'num_stages': 1, 'KTAIL': True, 'SPLIT_K': 1}, 'default, spill relief')"
+    ]
+   }
+  },
+  "linear_m16_k8192_float32": {
+   "inputs": "b99ee5f122ecae50",
+   "det": {
+    "sha": "4373b2581b085f4c",
+    "err64": 4.393954696372715e-07,
+    "options": {
+     "deterministic": true
+    },
+    "run_to_run": true,
+    "configs": [
+     "((('b', (1024,)), ('w', (1024, 8192)), ('x', (16, 8192))), {'BM': 16, 'BN': 16, 'BK': 64, 'GROUP': 8, 'num_warps': 2, 'num_stages': 3, 'KTAIL': True, 'SPLIT_K': 1}, 'default')"
+    ]
+   },
+   "same_bits": {
+    "sha": "4373b2581b085f4c",
+    "err64": 4.393954696372715e-07,
+    "options": {
+     "deterministic": true,
+     "math": "round_once",
+     "order_free": true,
+     "portable_tensor_cores": true
+    },
+    "run_to_run": true,
+    "configs": [
+     "((('b', (1024,)), ('w', (1024, 8192)), ('x', (16, 8192))), {'BM': 16, 'BN': 16, 'BK': 64, 'GROUP': 8, 'num_warps': 2, 'num_stages': 3, 'KTAIL': True, 'SPLIT_K': 1}, 'default')"
+    ]
+   }
+  },
+  "linear_m16_k8192_float32_det": {
+   "inputs": "b99ee5f122ecae50",
+   "det": {
+    "sha": "4373b2581b085f4c",
+    "err64": 4.393954696372715e-07,
+    "options": {
+     "deterministic": true
+    },
+    "run_to_run": true,
+    "configs": [
+     "((('b', (1024,)), ('w', (1024, 8192)), ('x', (16, 8192))), {'BM': 16, 'BN': 16, 'BK': 64, 'GROUP': 8, 'num_warps': 2, 'num_stages': 3, 'KTAIL': True, 'SPLIT_K': 1}, 'default')"
+    ]
+   },
+   "same_bits": {
+    "sha": "4373b2581b085f4c",
+    "err64": 4.393954696372715e-07,
+    "options": {
+     "deterministic": true,
+     "math": "round_once",
+     "order_free": true,
+     "portable_tensor_cores": true
+    },
+    "run_to_run": true,
+    "configs": [
+     "((('b', (1024,)), ('w', (1024, 8192)), ('x', (16, 8192))), {'BM': 16, 'BN': 16, 'BK': 64, 'GROUP': 8, 'num_warps': 2, 'num_stages': 3, 'KTAIL': True, 'SPLIT_K': 1}, 'default')"
+    ]
+   }
+  },
+  "attention_causal_d64_float16": {
+   "inputs": "722033af5302695e",
+   "det": {
+    "sha": "bb71c120c161ea58",
+    "err64": 0.0003782054010941724,
+    "options": {
+     "deterministic": true
+    },
+    "run_to_run": true,
+    "configs": [
+     "((('k', (2, 8, 1024, 64)), ('q', (2, 8, 1024, 64)), ('v', (2, 8, 1024, 64))), {'BM': 128, 'BN': 64, 'num_warps': 4, 'num_stages': 3, 'LPT': True, 'SPLIT': True, 'KV_CHUNK': 0}, 'pinned')"
+    ]
+   },
+   "same_bits": {
+    "sha": "8d05005cb4d6131b",
+    "err64": 0.0003782054010941724,
+    "options": {
+     "deterministic": true,
+     "math": "round_once",
+     "order_free": true,
+     "portable_tensor_cores": true
+    },
+    "run_to_run": true,
+    "configs": [
+     "((('k', (2, 8, 1024, 64)), ('q', (2, 8, 1024, 64)), ('v', (2, 8, 1024, 64))), {'BM': 128, 'BN': 64, 'num_warps': 4, 'num_stages': 3, 'LPT': True, 'SPLIT': True, 'KV_CHUNK': 0}, 'pinned')"
+    ]
+   }
+  },
+  "attention_causal_d128_float16": {
+   "inputs": "58bc9e79340fdaa3",
+   "det": {
+    "sha": "31511dad946e11a4",
+    "err64": 0.00029277793687924457,
+    "options": {
+     "deterministic": true
+    },
+    "run_to_run": true,
+    "configs": [
+     "((('k', (2, 8, 1024, 128)), ('q', (2, 8, 1024, 128)), ('v', (2, 8, 1024, 128))), {'BM': 128, 'BN': 64, 'num_warps': 8, 'num_stages': 2, 'LPT': True, 'SPLIT': True, 'KV_CHUNK': 0}, 'pinned')"
+    ]
+   },
+   "same_bits": {
+    "sha": "8aa288200889eb8e",
+    "err64": 0.00029277793687924457,
+    "options": {
+     "deterministic": true,
+     "math": "round_once",
+     "order_free": true,
+     "portable_tensor_cores": true
+    },
+    "run_to_run": true,
+    "configs": [
+     "((('k', (2, 8, 1024, 128)), ('q', (2, 8, 1024, 128)), ('v', (2, 8, 1024, 128))), {'BM': 128, 'BN': 64, 'num_warps': 8, 'num_stages': 1, 'LPT': True, 'SPLIT': True, 'KV_CHUNK': 0}, 'pinned')"
+    ]
+   }
+  },
+  "attention_d64_float32": {
+   "inputs": "b9f010eb45f945f0",
+   "det": {
+    "sha": "c3beba268dfd409b",
+    "err64": 7.275482034865415e-07,
+    "options": {
+     "deterministic": true
+    },
+    "run_to_run": true,
+    "configs": [
+     "((('k', (2, 8, 1024, 64)), ('q', (2, 8, 1024, 64)), ('v', (2, 8, 1024, 64))), {'BM': 64, 'BN': 32, 'num_warps': 4, 'num_stages': 3, 'LPT': True, 'SPLIT': True, 'KV_CHUNK': 0}, 'pinned')"
+    ]
+   },
+   "same_bits": {
+    "sha": "0862cbff0b2e0be2",
+    "err64": 1.622479782378208e-06,
+    "options": {
+     "deterministic": true,
+     "math": "round_once",
+     "order_free": true,
+     "portable_tensor_cores": true
+    },
+    "run_to_run": true,
+    "configs": [
+     "((('k', (2, 8, 1024, 64)), ('q', (2, 8, 1024, 64)), ('v', (2, 8, 1024, 64))), {'BM': 128, 'BN': 32, 'num_warps': 4, 'num_stages': 3, 'LPT': True, 'SPLIT': True, 'KV_CHUNK': 0}, 'pinned')"
+    ]
+   }
+  },
+  "conv3x3_float16": {
+   "inputs": "aef02732925e0ad8",
+   "det": {
+    "sha": "41a1d9fccbd8ba2e",
+    "err64": 0.0002695921218693295,
+    "options": {
+     "deterministic": true
+    },
+    "run_to_run": true,
+    "configs": [
+     "((('w', (64, 64, 3, 3)), ('x', (8, 64, 28, 28))), {'BM': 64, 'BN': 64, 'BK': 32, 'GROUP': 8, 'num_warps': 4, 'num_stages': 3}, 'pinned')"
+    ]
+   },
+   "same_bits": {
+    "sha": "305e9692ca46e86f",
+    "err64": 0.00026919045950833263,
+    "options": {
+     "deterministic": true,
+     "math": "round_once",
+     "order_free": true,
+     "portable_tensor_cores": true
+    },
+    "run_to_run": true,
+    "configs": [
+     "((('w', (64, 64, 3, 3)), ('x', (8, 64, 28, 28))), {'BM': 64, 'BN': 64, 'BK': 64, 'GROUP': 8, 'num_warps': 4, 'num_stages': 3}, 'pinned')"
+    ]
+   }
+  },
+  "conv3x3_float32": {
+   "inputs": "8eafe8d618949778",
+   "det": {
+    "sha": "3fcbd2ba1e3de4e8",
+    "err64": 9.780364577670317e-07,
+    "options": {
+     "deterministic": true
+    },
+    "run_to_run": true,
+    "configs": [
+     "((('w', (64, 64, 3, 3)), ('x', (8, 64, 28, 28))), {'BM': 64, 'BN': 64, 'BK': 16, 'GROUP': 8, 'num_warps': 4, 'num_stages': 2}, 'pinned')"
+    ]
+   },
+   "same_bits": {
+    "sha": "3fcbd2ba1e3de4e8",
+    "err64": 9.780364577670317e-07,
+    "options": {
+     "deterministic": true,
+     "math": "round_once",
+     "order_free": true,
+     "portable_tensor_cores": true
+    },
+    "run_to_run": true,
+    "configs": [
+     "((('w', (64, 64, 3, 3)), ('x', (8, 64, 28, 28))), {'BM': 64, 'BN': 64, 'BK': 64, 'GROUP': 8, 'num_warps': 4, 'num_stages': 2}, 'pinned')"
+    ]
+   }
+  },
+  "conv3x3_s2_float16": {
+   "inputs": "aef02732925e0ad8",
+   "det": {
+    "sha": "fa774f6256e039f1",
+    "err64": 0.00026842092863927123,
+    "options": {
+     "deterministic": true
+    },
+    "run_to_run": true,
+    "configs": [
+     "((('w', (64, 64, 3, 3)), ('x', (8, 64, 28, 28))), {'BM': 64, 'BN': 64, 'BK': 32, 'GROUP': 8, 'num_warps': 4, 'num_stages': 3}, 'pinned')"
+    ]
+   },
+   "same_bits": {
+    "sha": "c3a21278030ab8da",
+    "err64": 0.00026842092863927123,
+    "options": {
+     "deterministic": true,
+     "math": "round_once",
+     "order_free": true,
+     "portable_tensor_cores": true
+    },
+    "run_to_run": true,
+    "configs": [
+     "((('w', (64, 64, 3, 3)), ('x', (8, 64, 28, 28))), {'BM': 64, 'BN': 64, 'BK': 64, 'GROUP': 8, 'num_warps': 4, 'num_stages': 3}, 'pinned')"
+    ]
+   }
+  },
+  "maxpool3x3_s2_float32": {
+   "inputs": "5a421f009bfd62eb",
+   "det": {
+    "sha": "80bd2b52b2829ffa",
+    "err64": 0.0,
+    "options": {
+     "deterministic": true
+    },
+    "run_to_run": true,
+    "configs": [
+     "((('x', (8, 64, 56, 56)),), {'BLOCK': 512, 'num_warps': 4}, 'default')"
+    ]
+   },
+   "same_bits": {
+    "sha": "80bd2b52b2829ffa",
+    "err64": 0.0,
+    "options": {
+     "deterministic": true,
+     "math": "round_once",
+     "order_free": true,
+     "portable_tensor_cores": true
+    },
+    "run_to_run": true,
+    "configs": [
+     "((('x', (8, 64, 56, 56)),), {'BLOCK': 512, 'num_warps': 4}, 'default')"
+    ]
+   }
+  }
+ },
+ "triton": "3.9.0",
+ "toolchain": {
+  "triton": "triton 3.9.0",
+  "jax": null,
+  "jaxlib": null,
+  "jax_plugins": null,
+  "hip": null
+ }
+}

@@ -192,7 +192,7 @@ class NvBuild:
 
 
 _OPTION_KEYS = ("num_warps", "num_stages", "enable_fp_fusion")
-_PTR = {"float16": "*fp16", "bfloat16": "*bf16", "float32": "*fp32", "float64": "*fp64"}
+_PTR = {"float16": "*fp16", "bfloat16": "*bf16", "float32": "*fp32", "float64": "*fp64", "uint8": "*u8", "int32": "*i32"}
 
 
 def _signature(fn, ck: ir.Kernel, meta: Dict):
@@ -226,7 +226,12 @@ def _compile_fn(fn, t: NvTarget, ck: ir.Kernel, meta: Dict):
     sig, consts, attrs = _signature(fn, ck, meta)
     options = {k: meta[k] for k in _OPTION_KEYS if k in meta}
     src = ASTSource(fn, sig, constexprs=consts, attrs=attrs)
-    return triton.compile(src, target=GPUTarget("cuda", t.cc, 32), options=options), options
+    from .. import hopper_mma
+    target = GPUTarget("cuda", t.cc, 32)
+    if hopper_mma.wants(target):     # the binary the runtime builds there (hopper_mma): mma.sync
+        with hopper_mma.held():
+            return triton.compile(src, target=target, options=options), options
+    return triton.compile(src, target=target, options=options), options
 
 
 def _build_launch(k: ir.Kernel, t: NvTarget, ck, art, p, env, cfg) -> List[NvFunction]:

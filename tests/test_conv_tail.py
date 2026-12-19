@@ -159,10 +159,10 @@ def _tails(cp):
 @pytest.mark.parametrize("amp", [False, True])
 def test_compiled_step_same_bits_with_and_without_tails(amp, monkeypatch):
     torch.backends.cuda.matmul.allow_tf32 = False
-    monkeypatch.setenv("TRUESTAR_CONV_TAIL", "0")
+    monkeypatch.setattr("truestar.compiler.lower.CONV_TAIL", False)
     off = CompiledTrainStep(_step(amp), "cuda", "float32")
     assert _tails(off.cp) == []
-    monkeypatch.delenv("TRUESTAR_CONV_TAIL")
+    monkeypatch.setattr("truestar.compiler.lower.CONV_TAIL", True)
     on = CompiledTrainStep(_step(amp), "cuda", "float32")
     checked = CompiledTrainStep(_step(amp), "cuda", "float32", verify="all")
     graph = CompiledTrainStep(_step(amp), "cuda", "float32", graph=True, warmup=2)

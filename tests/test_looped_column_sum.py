@@ -32,6 +32,13 @@ def _has_gpu():
 gpu = pytest.mark.skipif(not _has_gpu(), reason="needs CUDA and Triton")
 
 
+@pytest.fixture(autouse=True)
+def _row_programs(monkeypatch):
+    # these tests are about the row programs; a column sum now runs wide where it can
+    # (triton_backend.wide_columns, tests/test_wide_column_sum.py, which checks it against them)
+    monkeypatch.setattr(tb, "WIDE_COLUMNS", False)
+
+
 def _bits(t: torch.Tensor) -> bytes:
     t = t.detach().cpu().contiguous()
     if t.dtype in (torch.bfloat16, torch.float16):

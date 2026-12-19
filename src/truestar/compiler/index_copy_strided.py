@@ -106,6 +106,8 @@ def _kernel():
         v = tl.load(ps + src + col, mask=cm)
         tl.store(px + (o * N + j) * C + col, v, mask=cm)
 
+    from ..kernel import triton_index
+    triton_index.wrap_static((ts_index_check_copy_strided,), __file__)   # its compile goes through the index
     _K["k"] = ts_index_check_copy_strided
     return _K["k"]
 

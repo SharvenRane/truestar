@@ -324,7 +324,7 @@ class VerifiedAutotuner:
 def verified_autotune(configs: Sequence, key: Sequence[str], reference: Callable,
                       inputs: Sequence[str], outputs: Sequence[str],
                       reset_to_zero: Sequence[str] = (), warmup: int = 25, rep: int = 100,
-                      check_determinism: bool = True):
+                      check_determinism: bool = True) -> Callable[[Any], Any]:
     """Decorator for a @triton.jit kernel: autotune like triton.autotune, but check every config's answer first.
 
     On the first call for each autotune key every config runs on the real arguments with its outputs prefilled with

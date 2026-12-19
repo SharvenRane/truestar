@@ -50,7 +50,7 @@ Issues = "https://github.com/SharvenRane/truestar/issues"
 Changelog = "https://github.com/SharvenRane/truestar/blob/main/CHANGELOG.md"
 
 [project.optional-dependencies]
-# Optional: `truestar mcp` uses the official SDK when present, else a builtin server.
+# Optional: `truestar mcp --impl sdk` uses the official SDK; the default builtin server needs nothing.
 # Both SDK server APIs are served: 1.x decorators and 2.x on_list_tools/on_call_tool handlers.
 mcp = ["mcp>=1.10,<3"]
 # Optional: CPU kernels for the kernel layer, the compiled executor and custom ops. Without numba,

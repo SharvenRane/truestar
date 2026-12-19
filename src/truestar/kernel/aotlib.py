@@ -44,6 +44,7 @@ import json
 import os
 import re
 import shutil
+import sys
 import threading
 from pathlib import Path
 from typing import Dict, Optional
@@ -129,15 +130,14 @@ def stack_tag(target) -> str:
 
 
 def stack_record(target) -> dict:
-    """What STACK.json of ``target``'s stack holds: the installed Triton and ptxas, the target and torch."""
+    """What STACK.json of ``target``'s stack holds: the installed Triton and ptxas, the target and the
+    torch version when the process has torch loaded (the build always has; a run compares only Triton,
+    ptxas, backend and arch). It never imports torch, so the torch free runtime stays torch free."""
     import triton
     rec = {"triton": triton.__version__, "ptxas": _ptxas(target), "backend": getattr(target, "backend", "cuda"),
            "arch": str(getattr(target, "arch", target))}
-    try:
-        import torch
-        rec["torch"] = torch.__version__
-    except Exception:  # noqa: BLE001
-        rec["torch"] = None
+    loaded = sys.modules.get("torch")
+    rec["torch"] = getattr(loaded, "__version__", None)
     return rec
 
 

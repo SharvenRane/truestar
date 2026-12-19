@@ -401,7 +401,7 @@ def test_numba_tables_in_context(monkeypatch):
 
 @needs_numba
 def test_numba_tables_with_tiling_off(monkeypatch):
-    monkeypatch.setenv("TRUESTAR_CPU_TILE", "0")
+    monkeypatch.setattr("truestar.kernel.cpu_backend.TILE", False)
     M, N = K.sym("M"), K.sym("N")
     i, j = K.axis("i", M), K.axis("j", N)
     x = K.buffer("x", (M, N), "bfloat16")

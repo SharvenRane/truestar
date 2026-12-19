@@ -87,3 +87,17 @@ def test_the_rule_keeps_the_bucket_tiles_bits(monkeypatch, N, Kd):
         old = K.compile(_linear(N, Kd), "cuda", library=False, tune=False)(x=x, w=W, b=b)
         monkeypatch.setattr(tb, "SMALL_M_RULE", True)
         assert torch.equal(y, old)
+
+
+def test_a_long_k_takes_at_most_the_largest_split():
+    """K = 32769 at 2 rows (the rival corpus case on CUDA, 04-43): the split doubled while a program
+    summed more than SMALL_M_K_PER_PROGRAM, past MAX_SPLIT_K, and the launch refused its own default
+    config (TS2212). The default config of every row count is valid."""
+    p = _plan(3, 32769)
+    sym = tb.coarse_symbols(p)[0]
+    for sms in (26, 70, 80, 142):
+        with tb.target_limits(sms, 101376, 16 << 30):
+            for M in (1, 2, tb.SMALL_M_ROWS):
+                c = tb.default_config(p, {sym: M})
+                assert c["SPLIT_K"] <= tb.MAX_SPLIT_K, (sms, M, c)
+                assert tb.check_config(p, {sym: M}, c) is None, (sms, M, c)

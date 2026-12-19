@@ -76,6 +76,22 @@ compare on the 5060, first version of the tool that judged the first leaf only) 
 modules and verdicts. Raw: [data/edge/](data/edge/migrate_rtx5060_to_radeon780m_float32.json)
 (`migrate_rtx5060_to_radeon780m_{float32,float16,bfloat16}.json`).
 
+Data center source, 2026-12-16, commit d8ce4bbb6: the same model recorded on an AMD Instinct MI300X
+(torch 2.15.0+rocm10.2.0, 2026-12-07) and compared on NVIDIA (torch 2.15.0+cu132), `MIGRATE_DTYPE`
+set per row:
+
+| dtype | target | eager outputs that differ | max ULP | max abs | modules that change on their own | first one | leaf verdicts | Truestar `same_bits` |
+|---|---|---|---|---|---|---|---|---|
+| float32 | L40S | 7242 of 8192 | 11008 | 7.2e-07 | 15 of 18 | inp (Linear), 12288 ULP | 15 benign | same bits |
+| float16 | L40S | 3306 of 8192 | 2240 | 9.8e-04 | 13 of 18 | inp (Linear), 1 ULP | 13 benign | same bits |
+| bfloat16 | L40S | 848 of 8192 | 29654 | 7.8e-03 | 7 of 18 | blocks.0.n1 (LayerNorm), 1 ULP | 7 benign | same bits |
+| float32 | A10G | 7080 of 8192 | 7168 | 6.0e-07 | 14 of 18 | blocks.0.n1 (LayerNorm), 4167 ULP | 14 benign | same bits |
+
+Every eager change from the MI300X to either NVIDIA part is a valid rounding on both sides, and the
+Truestar compiled model gives the same bits on the MI300X, the L40S and the A10G. Raw:
+[data/owed07/](data/owed07/migrate_mi300x_to_l40s_float32.json)
+(`migrate_mi300x_to_l40s_{float32,float16,bfloat16}.json`, `migrate_mi300x_to_a10g_float32.json`).
+
 ## Limits
 
 * The bound verdict covers leaf modules (one module, one call); a change first seen in a module with
@@ -83,4 +99,4 @@ modules and verdicts. Raw: [data/edge/](data/edge/migrate_rtx5060_to_radeon780m_
 * Truestar's same bits across vendors are measured on the cases of
   [CROSS_VENDOR.md](CROSS_VENDOR.md); a program with an op outside them may differ, and `compare`
   then reports the ULP gap instead of assuming.
-* Data center parts (MI300X, H100) are not measured here yet (their runbooks are not in this repository).
+* H100 is not measured here yet; the MI300X is measured as a source only (above).

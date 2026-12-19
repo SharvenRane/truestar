@@ -111,7 +111,7 @@ at W = 1 in unit order. The same schedules run on float32 partial sums as a nega
 shows the simulator does see order dependence when it exists.
 
 ```
-python -m truestar.parallel.dsim --seeds 10000 --json results/dist_sim_10000.json
+python -m truestar.parallel.dsim --seeds 10000 --json-out results/dist_sim_10000.json
 ```
 
 Result of that command on this 32 vCPU CPU box, 2026-12-05 (`results/dist_sim_10000.json`, 1228 s

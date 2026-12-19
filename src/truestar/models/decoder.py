@@ -62,9 +62,9 @@ class QuantizedLinear(Layer):
 
     @property
     def zp(self) -> bool:
-        """True when the spec stores zero points."""
+        """True when the spec has a ``qzero`` leaf: zero points, or the NVFP4 tensor scale."""
         spec = self.quant.partition("+")[0]
-        return spec.endswith(":zp") or spec.startswith("affine")
+        return spec.endswith(":zp") or spec.startswith("affine") or spec == "nvfp4"
 
     @property
     def perm(self) -> bool:

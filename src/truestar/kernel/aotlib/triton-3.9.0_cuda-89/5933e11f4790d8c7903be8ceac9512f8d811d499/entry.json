@@ -1,0 +1,12 @@
+{
+"files": [
+"ts_index_check_copy_strided.cubin",
+"ts_index_check_copy_strided.json"
+],
+"hash": "9b96de2bbdb8c2f8f63c32f710cec3fb0cdf0b81f430ee0b0523a33009fc9b1e",
+"name": "ts_index_check_copy_strided",
+"sha256": {
+"ts_index_check_copy_strided.json": "6187a175556e2d777e3cd56f91ceffd5bc998af55214eb41ecd440d2e677a4d5",
+"ts_index_check_copy_strided.cubin": "718d6796eadfa43005c999d11b7f3b1ba9d4c32f55ab2b18a8c5a2ad37131fd3"
+}
+}

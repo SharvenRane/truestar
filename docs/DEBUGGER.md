@@ -57,7 +57,7 @@ Replays: 9 (8 model, 1 single layer); one culprit over 24 layers costs at most c
 
 Exit codes: 0 when the unspliced run gives run A's output, 1 when a culprit was found, 2 on a
 usage error (a bad recording, missing layers, a missing backend). `--format agent` prints one JSON
-document ([AGENT_INTERFACE.md](AGENT_INTERFACE.md)), `--format json` the full report, `--json
+document ([AGENT_INTERFACE.md](AGENT_INTERFACE.md)), `--format json` the full report, `--json-out
 PATH` writes it as well.
 
 ## Splice bisection

@@ -42,6 +42,11 @@ def cache(tmp_path, monkeypatch):
     monkeypatch.setenv("TRUESTAR_CACHE_DIR", str(tmp_path / "cache"))
     monkeypatch.delenv("TRUESTAR_COMPILE_CACHE", raising=False)
     monkeypatch.delenv("TRUESTAR_VERIFY", raising=False)
+    # these tests cover the record and its recheck in a new process (TS1355): the mode a new process
+    # had before check receipts (owner decision 2026-12-10) and keeps under TRUESTAR_RECHECK=1; the
+    # default, a reused receipt (TS1356), is tests/test_check_receipt.py
+    monkeypatch.setenv("TRUESTAR_RECHECK", "1")
+    monkeypatch.setenv("TRUESTAR_RECEIPT_KEY_FILE", str(tmp_path / "receipt.key"))
     K.clear_memory_cache()
     CC.stats.reset()
     yield tmp_path / "cache"
@@ -652,6 +657,144 @@ def test_cuda_new_process_loads_triton_binaries_by_index(cache):
         p.write_text("not json")
     c = child()
     assert c["index"]["hits"] == 0 and c["index"]["misses"] == b["index"]["hits"] and c["sha"] == a["sha"]
+
+
+
+def test_triton_index_serves_a_triton_directory_the_user_chose(cache, tmp_path, monkeypatch):
+    """index_for: the managed Triton directory keeps its index next to it; a TRITON_CACHE_DIR the
+    user set gets an index of its own under the Truestar cache (one per directory), never inside
+    the user's directory; no directory or the cache off: not indexed."""
+    from truestar.kernel import triton_index as TI
+    mine = CC.triton_dir()
+    assert TI.index_for(str(mine)) == mine.parent / "index"
+    a, b = tmp_path / "user_a", tmp_path / "user_b"
+    ia, ib = TI.index_for(str(a)), TI.index_for(str(b))
+    assert ia.parent == mine.parent / "index_user" == ib.parent and ia != ib
+    assert TI.index_for(str(a)) == ia and not str(ia).startswith(str(a))
+    assert TI.index_for(None) is None and TI.index_for("") is None
+    monkeypatch.setenv("TRUESTAR_COMPILE_CACHE", "0")
+    assert TI.index_for(str(a)) is None
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")
+def test_cuda_a_user_triton_directory_is_loaded_by_index_too(cache, tmp_path):
+    """With TRITON_CACHE_DIR set by the user (a bench box sets it for every process), a warm
+    process still loads every Triton binary through the index, with the same bits; the binaries
+    stay in the user's directory and the index lives in the Truestar cache."""
+    user = tmp_path / "user_triton"
+    env = dict(os.environ, PYTHONPATH=SRC, TRUESTAR_CACHE_DIR=str(cache), TRITON_CACHE_DIR=str(user))
+
+    def child():
+        p = subprocess.run([sys.executable, "-c", _INDEXED], env=env, capture_output=True, text=True)
+        assert p.returncode == 0, p.stderr[-3000:]
+        return json.loads(p.stdout.strip().splitlines()[-1])
+    a, b = child(), child()
+    assert a["index"]["misses"] > 0 and a["index"]["hits"] == 0
+    assert b["index"]["hits"] > 0 and b["index"]["misses"] == 0 and b["index"]["fallbacks"] == 0
+    assert a["sha"] == b["sha"]
+    assert list((cache / "triton" / "index_user").glob("*/*.json")) and not list((cache / "triton" / "index").glob("*.json"))
+    assert any(user.glob("*/*.json")) and not (user.parent / "index").exists()
+
+def test_the_strided_index_copy_kernel_is_routed_through_the_triton_index(monkeypatch):
+    """compiler/index_copy_strided builds its kernel with triton.jit outside any generated module,
+    so only a wrap_static call sends its compile through the index (a decode warm process paid
+    Triton's own cache key, a hash of libtriton, 0.32 s, for it). A stand in for triton records
+    which functions are wrapped, with the digest key of that module's file."""
+    import sys
+    import types
+    from truestar.compiler import index_copy_strided as ICS
+    from truestar.kernel import triton_index as TI
+    fake = types.ModuleType("triton")
+    fake.jit = lambda f: f
+    lang = types.ModuleType("triton.language")
+    lang.constexpr = object()
+    lang.int8 = lang.int32 = lang.int64 = object()
+    fake.language = lang
+    monkeypatch.setitem(sys.modules, "triton", fake)
+    monkeypatch.setitem(sys.modules, "triton.language", lang)
+    seen = []
+    monkeypatch.setattr(TI, "wrap_static", lambda fns, f: seen.append(([fn.__name__ for fn in fns], f)))
+    monkeypatch.setattr(ICS, "_K", {})
+    fn = ICS._kernel()
+    assert seen == [(["ts_index_check_copy_strided"], ICS.__file__)] and fn.__name__ == "ts_index_check_copy_strided"
+    assert ICS._kernel() is fn and len(seen) == 1          # wrapped once, not on every launch
+
+
+_STRIDED = """
+import hashlib, json, torch
+from truestar import compile_cache
+from truestar.compiler import index_copy_strided as ICS
+from truestar.kernel import triton_index as TI
+compile_cache.install_triton_dir()
+g = torch.Generator().manual_seed(5)
+x = torch.zeros(2, 2, 16, 64, device="cuda")
+stacked = torch.randn(2, 3 * 2 * 64, generator=g).cuda()
+src = stacked[:, 256:].unflatten(1, (2, 1, 64))                  # the v columns of a stacked q, k, v row
+flag = ICS.index_copy_rows(x, 2, torch.tensor([5], device="cuda"), src)
+torch.cuda.synchronize()
+from truestar.kernel import aotlib
+print(json.dumps({"index": vars(TI.stats), "aot": dict(aotlib.stats), "flag": int(flag.item()), "ok": bool(torch.equal(x[:, :, 5:6], src)),
+                  "sha": hashlib.sha256(x.cpu().contiguous().view(torch.uint8).numpy().tobytes()).hexdigest()}))
+"""
+
+
+def _strided_children(cache, **extra):
+    env = dict(os.environ, PYTHONPATH=SRC, TRUESTAR_CACHE_DIR=str(cache), **extra)
+    env.pop("TRITON_CACHE_DIR", None)
+
+    def child():
+        p = subprocess.run([sys.executable, "-c", _STRIDED], env=env, capture_output=True, text=True)
+        assert p.returncode == 0, p.stderr[-3000:]
+        return json.loads(p.stdout.strip().splitlines()[-1])
+    return child(), child()
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")
+def test_cuda_the_strided_index_copy_loads_by_index_in_a_new_process(cache):
+    """The index path, with the shipped library off (TRUESTAR_AOT=0): a library that holds this
+    kernel (a rebuild of aotlib records it) answers a request the index missed, so the index would
+    never hold it; the library path is the next test."""
+    a, b = _strided_children(cache, TRUESTAR_AOT="0")
+    assert a["index"]["misses"] > 0 and a["flag"] == 0 and a["ok"]
+    assert b["index"]["hits"] > 0 and b["index"]["misses"] == 0 and b["index"]["fallbacks"] == 0
+    assert a["sha"] == b["sha"] and b["ok"]
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")
+def test_cuda_the_strided_index_copy_compiles_nothing_in_a_new_process_with_the_library_on(cache):
+    """Whether or not the shipped library holds the kernel (it does after a rebuild of aotlib, which
+    records every compile of its programs), the second process compiles nothing: its request is
+    answered by the index (the first process compiled and indexed it) or by the library."""
+    a, b = _strided_children(cache)
+    assert a["flag"] == 0 and a["ok"] and b["ok"] and a["sha"] == b["sha"]
+    assert a["index"]["fallbacks"] == 0 and b["index"]["fallbacks"] == 0
+    assert b["index"]["hits"] + b["aot"]["hits"] > 0 and b["aot"]["misses"] == 0
+
+
+def test_the_tuning_key_reuses_the_cache_keys_kernel_text(cache, monkeypatch):
+    """A kernel's cache key and its tuning key (CompiledKernel.tune_base_key) both hash the canonical
+    kernel's text; 17 of a ResNet 18's 31 kernels rendered it twice in a warm process (7 ms each).
+    Now one render per canonical kernel, and every key is the one an uncached render gives."""
+    from truestar import kernel as KR
+    from truestar.kernel import Graph
+    from truestar.kernel import compiler as KC
+    from truestar.kernel import ir as KIR
+    pytest.importorskip("numba")
+    g = Graph()
+    x = g.input("x", (KR.sym("M"), KR.sym("N")))
+    kern = g.fuse({"y": g.tanh(x * 0.5) + 1.0})[0][1]
+    calls = []
+    real = KIR.Kernel.to_text
+    monkeypatch.setattr(KIR.Kernel, "to_text", lambda self: calls.append(1) or real(self))
+    fn = KR.compile(kern, "cpu")
+    first = fn.tune_base_key
+    assert fn.tune_base_key == first and len(calls) == 1
+    ck = fn.ck
+    ck.__dict__.pop("_ts_text")
+    assert fn.tune_base_key == first and len(calls) == 2      # rendered again from scratch: the same key
+    assert KC._key_text(ck, "numba", {}) == KC._key_text(ck, "numba", {}) and len(calls) == 2
+    other = KR.compile(g.fuse({"y": g.sigmoid(x * 0.5) + 1.0})[0][1], "cpu")
+    assert other.tune_base_key != first
 
 
 @pytest.mark.parametrize("var", ["TRUESTAR_DECODE_FUSION", "TRUESTAR_NATIVE_CONV_GRAD", "TRUESTAR_ROW_FUSION"])

@@ -110,6 +110,20 @@ at its best. A file from a script that is not in `benchspec.GATE` (a study) is P
 
 Every kind: a row with fewer than 5 raw rounds (`benchspec.MIN_ROUNDS`) is PROVISIONAL.
 
+Data loaders (A8, `scripts/bench_v2_a8.py`): every way of feeding the batch that one framework is timed
+with, the other two are timed with too, each built the same way and run in its own cell, and the row takes
+each framework's best side. All sides of a row deliver the same bits, proved batch for batch by
+`scripts/bench_a8_bitset.py`.
+
+* JPEG rows: one decode function for every framework (Pillow, the JPEG decoder named, no colour
+  conversion for an image that already is RGB). Each framework has a float side (the worker decodes and
+  scales to float32) and a uint8 side (the worker ships the decoded uint8 image, the GPU scales it by
+  float32(1/255)).
+* ts `image` rows: each framework has a per sample side (the map style dataset scales every sample) and a
+  whole batch side (the batch's uint8 images are gathered and scaled in one multiply): torch through the
+  dataset's `__getitems__`, Truestar through `ArraySource` with the `ScaleToFloat32` transform, JAX
+  through its numpy pipeline filling the batch with one multiply.
+
 Truestar runs as a user gets it: the first call float64 check on (`TRUESTAR_VERIFY` unset), tuning at
 its default. A file measured with `TRUESTAR_VERIFY` set to anything but `first` is PROVISIONAL. Its
 first call cost (compile and check) is reported apart from steady state time.

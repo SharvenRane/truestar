@@ -123,6 +123,12 @@ def _np32(v: float) -> float:
         return math.nan
 
 
+def same_bits_mode(opts) -> bool:
+    """Whether a kernel compiled with ``opts`` computes in strict IEEE float32 with canonical NaN
+    stores (SAME_BITS_VERSION): math="round_once" together with deterministic=True."""
+    return opts.get("math") == "round_once" and bool(opts.get("deterministic"))
+
+
 def product_version() -> str:
     """PRODUCT_VERSION of the contract in force (acc_mode), for the numba kernel keys."""
     return PRODUCT_VERSION if acc_mode() == "float32" else PRODUCT_VERSION_F64
@@ -130,6 +136,15 @@ def product_version() -> str:
 # canonical NaN (_Gen.plain_store; before it its bits came from whichever of LLVM's vector or scalar
 # loops ran it, which depended on the element's position, the tensor size and numba's thread count)
 NAN_STORE_VERSION = "1"
+# Same bits mode (math="round_once" with deterministic=True, the referee's and the cross vendor
+# mode's set): every float operation is one IEEE float32 operation, as the Triton kernel computes
+# it, and every float output's NaN is the canonical quiet NaN. Before it the numba kernel kept a
+# quotient by a Python float constant, a sum's mean and anything read from a helper in float64 until
+# the store, so a fused float32 kernel (sigmoid(x) - x / 3, a layer norm) gave a result 1 ulp away
+# from the GPU's on 8 to 28 percent of its elements. In the key of every numba kernel of the mode.
+# 1: float32 rounding after every add, sub, mul, div, maximum and minimum, float32 constants, sizes
+# and reduction values, canonical NaN stores of every float output.
+SAME_BITS_VERSION = "1"
 PLAIN_CHUNK = 1024   # elements per prange step of a one axis plain loop with canonical NaN stores
 
 # several elementwise outputs computed in one loop nest (_Gen.emit_fused), in the cache key of every
@@ -140,9 +155,16 @@ POOL_VERSION = "1." + _shared_digest("cpu_pool.py")
 POOL_NEG_KEY = -0x7F800001   # cpu_pool.NEG_INF_KEY, the key of minus infinity (a test checks they match)
 
 
+# The CPU executor's measurement hooks (environment switches until 0.7; tests set them with
+# monkeypatch.setattr): each False brings back the earlier, slower form with the same bits.
+POOL = True    # a float32 max pool folds integer order keys (emit_pool); False: the plain flat loop
+VEXP = True    # flat loops with vector exp (kernel/cpu_vexp.py); False: the scalar cpu_math calls
+TILE = True    # contractions through the shared tiled kernels (kernel/cpu_shared.py); False: loop nests
+
+
 def pool_enabled() -> bool:
-    """TRUESTAR_CPU_POOL=0 keeps a float32 max pool in the plain flat loop (same bits, slower)."""
-    return os.environ.get("TRUESTAR_CPU_POOL", "1").strip().lower() not in ("0", "off", "false", "no")
+    """POOL: False keeps a float32 max pool in the plain flat loop (same bits, slower)."""
+    return POOL
 
 
 def pool_plan(o: "ir.Output"):
@@ -197,8 +219,8 @@ _VEXP_PLATFORM = _vexp_platform()
 
 def vexp_enabled() -> bool:
     """exp in the generated kernels' flat loops runs vectorized (kernel/cpu_vexp.py, the bits of
-    kernel/cpu_math.exp); TRUESTAR_CPU_VEXP=0 brings back the scalar cpu_math.exp in the loop."""
-    return _VEXP_PLATFORM and os.environ.get("TRUESTAR_CPU_VEXP", "1") != "0"
+    kernel/cpu_math.exp); VEXP False brings back the scalar cpu_math.exp in the loop."""
+    return _VEXP_PLATFORM and VEXP
 
 
 def _digest(name: str) -> str:
@@ -217,8 +239,8 @@ VEXP_MIN = 128        # a flat loop of fewer static elements keeps the scalar cp
 
 
 def tile_enabled() -> bool:
-    """TRUESTAR_CPU_TILE=0 brings back the plain loop nests (same bits, slower)."""
-    return os.environ.get("TRUESTAR_CPU_TILE", "1") != "0"
+    """TILE False brings back the plain loop nests (same bits, slower)."""
+    return TILE
 
 
 # The CPU NaN rules (docs/SEMANTICS.md, SEM-ELEM-12): a NaN that + - * / or sqrt, sin, cos make
@@ -374,6 +396,29 @@ def _os_finish(tot, emax, nan, pinf, ninf):
     else:
         r = f * np.float32(math.ldexp(1.0, L))
     return float(r)
+
+
+'''
+
+
+# a model's cast to float8 E4M3 FN and back (ir.EXACT_ROUND_OPS), in the generated source only where
+# it is used, so no other kernel's source changes: x as float32, nearest even on 3 mantissa bits, a
+# fixed spacing of 2**-9 below 2**-6, a finite value past 448 saturates to +-448, an infinity or NaN
+# gives NaN (the IR's cast rule, ir/reference.py)
+_F8_HEADER = '''
+@numba.njit(inline="always")
+def _rnd_f8e4m3(x):
+    f = float(np.float32(x))
+    a = abs(f)
+    if a != a or a == math.inf:
+        return math.nan
+    if a == 0.0:
+        return f
+    a = min(a, 448.0)
+    m, e = math.frexp(a)
+    q = max(e, -5) - 4
+    r = math.ldexp(np.rint(math.ldexp(a, -q)), q)
+    return math.copysign(r, f)
 
 
 '''
@@ -588,6 +633,9 @@ class _Gen:
         # the vexp buffer of that row already computed (vector_math), else None
         self.vx_rows = None
         self.nan_raw = NAN_RULE         # emit the NaN rule helpers (emit_output)
+        # same bits mode (SAME_BITS_VERSION): one IEEE float32 operation per add, sub, mul, div,
+        # maximum and minimum, float32 constants, canonical NaN stores of every float output
+        self.f32s = same_bits_mode(opts)
         self.nan_used = False           # some helper of _NAN_HEADER was emitted
         # (main output, padded output, ph, pw) of a padded feed kernel (padded_feed_of); feed_on:
         # inside the main output's flat row loop, whose store writes the padded copy too
@@ -710,19 +758,32 @@ class _Gen:
     def ex(self, e: Expr) -> str:
         if e in self.values:
             v = self.values[e]
-            return v() if callable(v) else v   # a hoisted reduction: its buffer at the current loop variables
+            v = v() if callable(v) else v   # a hoisted reduction: its buffer at the current loop variables
+            if self.f32s and isinstance(e, Reduce):
+                # same bits mode: a reduction's value as the float32 the GPU kernel holds (an order
+                # free sum, a maximum or a contraction already is one; a float64 sum is rounded here)
+                return f"np.float32({v})"
+            return v
         if self.ht and not self.ht_off and e in self.ht:
             return self.ht_lookup(self.ht[e])
         if isinstance(e, Const):
             if isinstance(e.value, bool):
                 return "True" if e.value else "False"
             v = e.value
+            if self.f32s and isinstance(v, float) and not math.isnan(v):
+                v = _np32(v)    # same bits mode: the constant as the float32 the GPU kernel reads
+                if math.isnan(v):   # rounds past float32's range (_np32 says NaN): infinity
+                    v = math.copysign(math.inf, e.value)
             if math.isinf(v):
                 return "math.inf" if v > 0 else "(-math.inf)"
             if math.isnan(v):
                 return "math.nan"
+            if self.f32s and isinstance(v, float):
+                return f"np.float32({v!r})"
             return f"({v!r})"
         if isinstance(e, Dim):
+            if self.f32s:
+                return f"np.float32({self.size(e.size)})"
             return f"float({self.size(e.size)})"
         if isinstance(e, Index):
             return self.loopvar[e.axis]
@@ -751,7 +812,8 @@ class _Gen:
                     # the rounding of a float32 store, for a value fused into this kernel (ir.UNARY_OPS)
                     "round32": f"np.float32({x})",
 
-                    "rnd_bfloat16": f"_rnd_bfloat16({x})", "rnd_float16": f"_rnd_float16({x})"}[e.op]
+                    "rnd_bfloat16": f"_rnd_bfloat16({x})", "rnd_float16": f"_rnd_float16({x})",
+                    "rnd_float8_e4m3fn": f"_rnd_f8e4m3({x})"}[e.op]
             if e.op == "sqrt":
                 self.uses_bits = True    # _bsqrt: kernel/cpu_bits.sqrt, the bits of _sqrt
             if self.opts.get("math") == "round_once":
@@ -761,7 +823,10 @@ class _Gen:
                     code = f"_ro_{e.op}({x})"
                 elif e.op == "sqrt":
                     code = f"np.float32(math.sqrt(np.float64(np.float32({x}))))"
-            if self.nan_raw and e.op in ("sqrt", "sin", "cos") and code.startswith(("_sqrt(", "_bsqrt(", "_cm.")):
+            # _bsqrt (kernel/cpu_bits.sqrt) defines its NaN bits itself (0x7FC00000, as _sqrt), the
+            # same on x86_64 and arm64, so it keeps them: the helper gave arm64 the bare hardware
+            # square root's NaN (0xFFC00000, a payload kept) where x86_64 gives 0x7FC00000 (0.6 J4)
+            if self.nan_raw and e.op in ("sqrt", "sin", "cos") and code.startswith(("_sqrt(", "_cm.")):
                 self.nan_used = True
                 code = f"_n{e.op}({x})"
             if e.op in self.opts.get("_break", {}):
@@ -790,6 +855,12 @@ class _Gen:
                 code = f"_max({a}, {b})"
             else:
                 code = f"_min({a}, {b})"
+            if self.f32s and e.op in _F32_OPS and not _int_valued(e):
+                # same bits mode: the operation's float32 result, as the GPU kernel's one IEEE
+                # float32 operation gives it. Its operands are float32 values (loads, float32
+                # constants, results rounded here), so the float64 result rounded once is the
+                # correctly rounded float32 result (53 >= 2 * 24 + 2 bits: no double rounding)
+                code = f"np.float32({code})"
             if e.op in self.opts.get("_break", {}):
                 code = self.opts["_break"][e.op](a, b)
             return code
@@ -1146,7 +1217,7 @@ class _Gen:
             v = e.value
             return isinstance(v, float) and (v != v or float(_np32(v)) == v)
         if isinstance(e, Unary):
-            if e.op in ("round32", "rnd_float16", "rnd_bfloat16"):
+            if e.op in ("round32", "rnd_float16", "rnd_bfloat16", "rnd_float8_e4m3fn"):
                 return True
             return e.op in ("neg", "abs") and self._exact32(e.x)
         if isinstance(e, Where):
@@ -2781,7 +2852,7 @@ class _Gen:
                 self.values[o.expr] = v
             vals.append(v)
         for o, v in zip(outs, vals):
-            if depth == 1:
+            if depth == 1 and not self.f32s:
                 self.line(f"{o.name}[{ix}] = {v}")    # the plain loop nest's store (emit_plain)
             else:
                 self.store(o, ix, v)
@@ -2844,7 +2915,8 @@ class _Gen:
         whose expression has an op of _NAN_CONSTANT_OPS. Other outputs keep the bits the hardware
         gives (an input NaN's payload through add or mul, copies and selections exact,
         SEM-ELEM-12), which do not depend on the loop form."""
-        return o.name not in self.local and o.dtype in ("float32", "float64") and _makes_nan_constant(o.expr)
+        return (o.name not in self.local and o.dtype in ("float32", "float64")
+                and (self.f32s or _makes_nan_constant(o.expr)))   # same bits mode: every NaN canonical
 
     def plain_store(self, o: ir.Output, ix: str, value: str):
         """Store ``value`` with every NaN written as the canonical quiet NaN on the integer bits
@@ -2899,7 +2971,23 @@ def _makes_nan_constant(e: Expr) -> bool:
     return False
 
 
-_ROUND_ONCE = ("exp", "log", "tanh", "erf", "rsqrt", "sigmoid", "expm1")
+_ROUND_ONCE = ("exp", "log", "tanh", "erf", "rsqrt", "sigmoid", "expm1", "cos", "sin")
+# the binary operations rounded to float32 in same bits mode (_Gen.f32s)
+_F32_OPS = ("add", "sub", "mul", "div", "maximum", "minimum")
+
+
+def _int_valued(e: Expr) -> bool:
+    """Whether e is integer arithmetic (loop indices and integer constants), which the GPU kernel
+    computes in integers too: not rounded to float32 in same bits mode."""
+    if isinstance(e, Index):
+        return True
+    if isinstance(e, Const):
+        return isinstance(e.value, int) and not isinstance(e.value, bool)
+    if isinstance(e, Binary) and e.op in ("add", "sub", "mul"):
+        return _int_valued(e.a) and _int_valued(e.b)
+    return False
+
+
 # unary ops whose code is one C library call, moved out of a flat loop by vector_math
 _VECTOR_MATH = ("exp", "erf", "tanh", "expm1", "cos", "sin")
 _GELU_C = 0.7071067811865475   # cpu_vexp.GELU_C: 1 / sqrt(2) in torch's erf GELU
@@ -3034,10 +3122,13 @@ def half_tables_source(k: Kernel, opts, g: "_Gen") -> str:
             rows.append(f"    _htm.function_table({s.node.op!r}, {s.fmt!r}, 'float32').numpy(),   # sha256 {t.sha256}")
             continue
         sub = _Gen(k, plain)
+        # no NaN rule helpers (NAN_RULE, arm64) in a table's source: a NaN entry is never read (the
+        # kernel computes that element inline), and the helpers are not in this module's header
+        sub.nan_raw = False
         sub.values[s.leaf] = "x"
         code = sub.ex(s.node)
         names = sorted({n.op for n in ir.walk(s.node) if isinstance(n, Unary) and n.op in _ROUND_ONCE})
-        src = (HEADER + "\n\n" + roundonce.numba_source(names) + "\n\n"
+        src = (HEADER + (_F8_HEADER if "_rnd_f8e4m3(" in code else "") + "\n\n" + roundonce.numba_source(names) + "\n\n"
                + f"@numba.njit(fastmath=False)\ndef _ht_value(x):\n    return {code}\n\n" + halftable.FILL_NUMBA)
         leaf_type = "float32" if isinstance(s.leaf, Load) else "float64"
         text = ir.to_text(s.node)
@@ -3093,6 +3184,8 @@ def generate(k: Kernel, opts) -> str:
         entry += [f"    if {n} > BS_MAX_TERMS:",
                   "        raise ValueError('TS1082: a binned sum takes at most 2**31 - 1 terms per row')"]
     body = "\n".join(entry + g.hoisted_lines() + g.lines)
+    if "_rnd_f8e4m3(" in body:
+        head += _F8_HEADER
     if g.nan_used:
         head += _NAN_HEADER
         if "_ndivc(" in body:

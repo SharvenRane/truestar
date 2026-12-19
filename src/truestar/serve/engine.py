@@ -21,6 +21,7 @@ import itertools
 import logging
 import math
 import threading
+import time
 from collections import OrderedDict, deque
 from dataclasses import dataclass, field
 from typing import Callable, Dict, List, Optional, Sequence, Tuple
@@ -329,11 +330,36 @@ class Seq:
     hashes: List[bytes] = field(default_factory=list)   # chained hash of every full block registered
     error: Optional[str] = None                         # why the sequence failed (finish == "error")
     table: Optional[np.ndarray] = None                  # block table row [width], set at admission
+    # the serving conditions a receipt reports (serve/receipt.py); recorded per step, never read by the step
+    rows_lo: int = 0                                    # fewest live rows of a step this request ran in
+    rows_hi: int = 0                                    # most live rows of a step this request ran in
+    padded: set = field(default_factory=set)            # padded row counts (buckets) of its steps
+    widths: set = field(default_factory=set)            # block table widths of its steps
+    prefill_steps: int = 0                              # steps that computed prompt positions
+    steps_in: int = 0                                   # steps it had a row in
+    t_submit: float = 0.0                               # time.monotonic() at submit and at the end
+    t_end: float = 0.0
+    owner: Optional["Engine"] = field(default=None, repr=False)
 
     @property
     def prefilling(self) -> bool:
         """True while some prompt positions still have no K and V in the pool."""
         return self.computed < len(self.req.prompt)
+
+    def receipt(self) -> Dict:
+        """The serve receipt of this finished request (``Engine.receipt``, serve/receipt.py).
+
+        Returns:
+            The receipt dict.
+
+        Raises:
+            TS2766: the request has not finished, failed, or was never submitted to an engine.
+        """
+        if self.owner is None:
+            from .receipt import ReceiptError
+
+            raise ReceiptError("TS2766", "this sequence was not submitted to an engine")
+        return self.owner.receipt(self)
 
 
 # ----------------------------------------------------------------------------- KV blocks and the prefix cache
@@ -575,7 +601,7 @@ class StepRunner:
 
 
 # With Triton on CUDA the one kernel of logprob_kernel.py serves every step that reports logprobs;
-# what follows is the form without it (an AMD GPU through torch, TRUESTAR_LOGPROB_KERNEL=0).
+# what follows is the form without it (an AMD GPU through torch, logprob_kernel.ENABLED False).
 # Rows times vocabulary from which greedy logprob rows are taken on the GPU. Both forms give the
 # same bits, so this is only a speed choice. Measured 2026-11-28 on an RTX 5070 Ti (bench preset,
 # vocabulary 8192): the device form costs about 1.6 ms per step whatever the rows (some sixty small
@@ -668,6 +694,7 @@ class Engine:
         from .pretrained import ByteTokenizer
 
         self.c: ServeConfig = model.c
+        self.model = model
         self.tok = tokenizer if tokenizer is not None else ByteTokenizer()
         self.runner = runner or StepRunner(model, executor)
         self.max_batch, self.chunk, self.max_rows = max_batch, chunk, max_rows
@@ -754,7 +781,7 @@ class Engine:
         self.validate(r)
         if not r.rid:
             r.rid = f"cmpl-{next(self._ids)}"
-        s = Seq(req=r, tokens=list(r.prompt))
+        s = Seq(req=r, tokens=list(r.prompt), owner=self, t_submit=time.monotonic())
         if listener is not None:
             s.listeners.append(listener)
         with self.lock:
@@ -912,6 +939,14 @@ class Engine:
         finished = []
         which = {k: i for i, k in enumerate(done)}
         for k, (s, p0, n) in enumerate(work):
+            # what a receipt reports of this step (serve/receipt.py); the step's rows are already computed
+            s.steps_in += 1
+            s.rows_lo = real if s.rows_lo == 0 else min(s.rows_lo, real)
+            s.rows_hi = max(s.rows_hi, real)
+            s.padded.add(nb)
+            s.widths.add(width)
+            if p0 < len(s.req.prompt):
+                s.prefill_steps += 1
             s.computed = p0 + n
             self._register_blocks(s)
             if k not in which:
@@ -981,6 +1016,7 @@ class Engine:
                 for b in s.blocks:
                     self.blocks.release(b)
                 s.blocks = []
+                s.t_end = time.monotonic()
         for s in finished:
             s.done.set()
             for f in s.listeners:
@@ -1040,6 +1076,40 @@ class Engine:
             The decoded text of ``seq.out`` as a str.
         """
         return self.tok.decode(seq.out).decode("utf-8", "replace")
+
+    def receipt(self, seq: Seq) -> Dict:
+        """The serve receipt of a finished request: the conditions it was served under (batch rows, decode
+        bucket, table width, prefix cache, chunked prefill, TP size, executor, GPU model, vendor, dtype,
+        deterministic mode, kernel set) and, for each, whether the output bits are kept when it changes, as
+        docs/BITS_SCOPE.md says with the test or result file it cites (serve/receipt.py, docs/SERVE.md).
+
+        The receipt reads the output already produced; the tokens and logprobs are the same with or
+        without it. Compare two with ``truestar.serve.receipt.diff`` or ``truestar serve --receipt-diff``.
+
+        Args:
+            seq: a finished Seq returned by ``generate`` or ``submit``.
+
+        Returns:
+            The receipt dict: ``schema``, ``digest`` (sha256 of conditions, identity and output),
+            ``conditions``, ``identity``, ``output``, ``scope`` and ``timing`` (the last two outside the digest).
+
+        Raises:
+            TS2766: the request has not finished, or failed.
+
+        Example:
+            from truestar.serve import Engine, StepRunner, TinyLM, config
+
+            model = TinyLM(config("tiny"))
+            engine = Engine(model, runner=StepRunner(model, "reference"))
+            r = engine.receipt(engine.generate("Hi", max_tokens=2))
+            assert r["schema"] == "truestar.serve_receipt/1" and len(r["digest"]) == 64
+            # the float64 reference is not a compiled program: no scope column, nothing claimed
+            assert r["scope"]["column"] is None
+            assert r["scope"]["conditions"]["prefix_cache"]["verdict"] == "NOT_MEASURED"
+        """
+        from .receipt import build
+
+        return build(self, seq)
 
     # -- background loop for the HTTP server
     def _fail_running(self, exc: BaseException) -> None:

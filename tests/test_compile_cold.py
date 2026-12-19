@@ -89,7 +89,7 @@ def test_prefetch_is_bitwise_and_compiles_each_binary_once(monkeypatch, tmp_path
     monkeypatch.setenv("TRUESTAR_TUNE", tune_mode)
     outs, counts, configs = [], [], []
     for arm in ("0", "1"):
-        monkeypatch.setenv("TRUESTAR_PREFETCH", arm)
+        monkeypatch.setattr("truestar.kernel.compiler.PREFETCH", arm != "0")
         _fresh(monkeypatch, tmp_path, f"arm{arm}")
         if tune_mode == "on" and configs:       # the configs the first arm tuned, read from its cache
             import shutil
@@ -189,7 +189,7 @@ def test_prefetch_reaches_the_backward_pass_of_a_training_step(monkeypatch, tmp_
     monkeypatch.setenv("TRUESTAR_TUNE", "off")
     results = []
     for arm in ("0", "1"):
-        monkeypatch.setenv("TRUESTAR_PREFETCH", arm)
+        monkeypatch.setattr("truestar.kernel.compiler.PREFETCH", arm != "0")
         _fresh(monkeypatch, tmp_path, f"train{arm}")
         feed = [x.cuda(), y.cuda(), torch.tensor(1e-3, device="cuda")]
         feed += [st.initial[v.name].to("cuda", torch.float32) if st.initial[v.name].is_floating_point()

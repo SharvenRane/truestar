@@ -40,10 +40,10 @@ def test_tape_is_made_on_the_second_unchecked_call_and_keeps_the_bits(monkeypatc
     prog = _prog()
     g = torch.Generator().manual_seed(3)
     xs = [torch.randn(5, 24, generator=g) for _ in range(6)]
-    monkeypatch.setenv("TRUESTAR_CPU_TAPE", "0")      # read on a plan's first call
+    monkeypatch.setattr("truestar.compiler.cpu_tape.ENABLED", False)      # read on a plan's first call
     plain = compile_program(prog, "cpu", "float32")
     plain([xs[0]])
-    monkeypatch.setenv("TRUESTAR_CPU_TAPE", "1")
+    monkeypatch.setattr("truestar.compiler.cpu_tape.ENABLED", True)
     taped = compile_program(prog, "cpu", "float32")
     taped([xs[0]])            # first call: verified, no tape
     held = []
@@ -67,13 +67,13 @@ def test_tape_is_made_on_the_second_unchecked_call_and_keeps_the_bits(monkeypatc
 
 
 def test_tape_per_signature(monkeypatch):
-    monkeypatch.setenv("TRUESTAR_CPU_TAPE", "1")
+    monkeypatch.setattr("truestar.compiler.cpu_tape.ENABLED", True)
     prog = ir.import_module(torch.nn.Sequential(torch.nn.Linear(8, 8), torch.nn.ReLU()).double(),
                             (torch.randn(3, 8, dtype=torch.float64),),
                             dynamic_shapes=({0: torch.export.Dim("B", min=1, max=64)},))
     cp = compile_program(prog, "cpu", "float32")
     cp([torch.randn(2, 8)])         # tapes are decided on the first call
-    monkeypatch.setenv("TRUESTAR_CPU_TAPE", "0")
+    monkeypatch.setattr("truestar.compiler.cpu_tape.ENABLED", False)
     ref = compile_program(prog, "cpu", "float32")
     for b in (1, 3, 1, 3, 1, 3, 7):
         x = torch.randn(b, 8)
@@ -83,7 +83,7 @@ def test_tape_per_signature(monkeypatch):
 
 
 def test_tape_off_for_a_call_that_checks(monkeypatch):
-    monkeypatch.setenv("TRUESTAR_CPU_TAPE", "1")
+    monkeypatch.setattr("truestar.compiler.cpu_tape.ENABLED", True)
     cp = compile_program(_prog(), "cpu", "float32", verify="all")
     x = torch.randn(5, 24)
     for _ in range(3):
@@ -95,7 +95,7 @@ def test_concurrent_calls_keep_the_bits(monkeypatch):
     """Calls of one program from several threads at once (a tape's kept buffers serve one call at
     a time; the others take the ordinary loop) give the bits of single threaded calls."""
     import threading
-    monkeypatch.setenv("TRUESTAR_CPU_TAPE", "1")
+    monkeypatch.setattr("truestar.compiler.cpu_tape.ENABLED", True)
     cp = compile_program(_prog(), "cpu", "float32")
     g = torch.Generator().manual_seed(7)
     xs = [torch.randn(5, 24, generator=g) for _ in range(8)]

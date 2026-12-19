@@ -594,3 +594,88 @@ docs/RL_PAIR.md ("Two machines") with: direction, dtype, mode, logits and logpro
 |---|---|---|
 | 1 | PC 5070 Ti | under 15 min |
 | 2 | G14 5060 and 780M | about 1 h (12 rollouts and 12 scores of 192 tokens, cold Triton caches) |
+
+## Ran on the wave 07 record boxes, 2026-12-16 (commit d8ce4bbb6)
+
+AWS on demand boxes from the bench05 image (torch 2.15.0+cu132, Triton 3.9.0, CUDA 13.2, JAX 0.12.1;
+the image's pip freeze checked on every box), one runner per box (`owed_box.sh`), every row a dev
+record unless a gate file says QUOTABLE. Logs and raw files are kept with the run records, not in this
+repository; the files named below are in [docs/data/owed07/](docs/data/owed07/).
+
+### 4x T4 (g4dn.12xlarge, us-west-2, no clock lock)
+
+* Transport (row 04-08): `tests/test_transport_gpu.py -k "not mixed and not throughput"` 5 passed.
+  `test_int64_all_reduce_throughput`, 3 runs, NCCL, world 2, 2**24 entries, median seconds:
+  float32 0.01684, 0.01686, 0.01680; int64 0.03402, 0.03417, 0.03409 (2.03x the float32 time for 2x
+  the bytes); int64 bytes mode 0.5337, 0.5335, 0.5332 (about 31x the float32 time). Dev record, T4 only; the
+  1 NVIDIA + 1 AMD pair and 2x AMD are still owed.
+* First call meetings (row 04-48): `tests/test_pipeline_first_call.py` and
+  `tests/test_first_step_meeting.py` with `TRUESTAR_OWED_DEVICE=cuda` (ranks on `cuda:<rank>`, NCCL):
+  6 passed.
+* Real T4 questions (row 04-48), Triton 3.9.0: `tests/test_t4_refusals.py`,
+  `tests/test_t4_compile_fit.py`, `tests/test_mean_symbolic.py`, `tests/test_nvladder_gpu.py`:
+  88 passed, 1 skipped (the ladder no op claim, proved on sm_120). So on a real T4 float32 attention
+  at head dim 128 gives the same bits at 16 and 32 query rows, and the symbolic and static batch
+  means agree: the Kaggle difference was not the T4 itself (Triton 3.6.0 there; not rerun at 3.6.0).
+  The `ptxas -v` byte count of the TS700 matmul was not taken.
+* Exact data parallel (A6): `tests/test_exact_dp_gpu.py tests/test_grid_fp_gpu.py` 88 passed.
+
+### A10G (g5.2xlarge, us-west-2, clocks locked at 1410 MHz)
+
+* S6 on a second chip (row 05-11), v2 gate pass `bench_v2_s6.py --sets ts,pt,jx` (benchspec
+  QUOTABLE as a gate file; the A10G is not the ranking chip), scored with
+  `scripts/scoring_v2_gate.py`: Truestar 1.61 of 3 points, W/T/L ts 3/5/1, pt 1/0/1, jx 1/0/1.
+  Rows at 1.30x or more: hostpath pipelined decode B1 N1024 (1.43x) and B1 N4096 (1.42x). The L40S
+  result (S6 9/0/0) is NOT confirmed at 1.30x on the A10G: decode B8 N1024 1.16x, the MLP and
+  launchpath B3/B64 rows 1.10x (TIE), launchpath B1 0.94x and both 100 step loops (0.59x, 0.63x
+  against JAX's fori loop) LOSS. Per row file: [s6_a10g_score.md](docs/data/owed07/s6_a10g_score.md).
+* Binned order free sum (row 04-07), `tests/test_ordersum_binned.py` 19 passed on CUDA;
+  `scripts/bench_binned_sum.py --device cuda --reps 50` (dev): the one pass binned sum is 1.03x to
+  3.29x SLOWER than the anchored two passes on the A10G (softmax 2.48x, 1.77x, 1.03x; wgrad column
+  sum 1.61x, 2.10x, 3.29x; row sum 1.73x, 1.79x, 1.12x of the anchored time), the reverse of the CPU
+  result. [binned_cuda_a10g.json](docs/data/owed07/binned_cuda_a10g.json).
+* Migrate check (row 06-09), MI300X recording (2026-12-07) compared on the A10G, float32:
+  `OK`, eager outputs differ in 7080 of 8192 elements (max 7168 ULP, max abs 6.0e-07), 14 of 18 modules
+  change on their own, the first is blocks.0.n1 (LayerNorm, 4167 ULP), 14 benign, Truestar
+  `same_bits` gives the same bits on both vendors.
+  [migrate_mi300x_to_a10g_float32.json](docs/data/owed07/migrate_mi300x_to_a10g_float32.json). The
+  16 bit compares on this box did not set `MIGRATE_DTYPE` and were NOT_COMPARABLE (the model was
+  built in float32); they were rerun on the L40S.
+
+### L40S (g6e.2xlarge, us-east-2, clocks locked at 1500 MHz, the ranking chip)
+
+* Round once speed A/B (row 04-01): `scripts/xvendor_programs.py run` through `bench_run.py`, default
+  against `TRUESTAR_RO_BOUNDS=derived TRUESTAR_RO_PAIRS=all`: same output bits on all six programs; the
+  switches gain about 6% on the float32 and float16 transformer, nothing on the MLP (docs/ROUND_ONCE.md).
+  `scripts/roundonce_measure.py speed` FAILED on its first launch (`RuntimeError: Triton Error [CUDA]:
+  invalid argument` from `_lean_launch`, first function, 2**20 elements, symbolic N, `tune=False`); the
+  same mode produced `speed_cuda` in docs/data/roundonce_results.json on 2026-12-07, so this is new. Not
+  fixed here: a GPU debug session is owed (the H100 box reruns it with `CUDA_LAUNCH_BLOCKING=1`).
+* Accumulator width (row 04-03), on the host CPU: int32 under the contract 10.6x to 24.4x faster than
+  int64, bits equal (docs/ACC_WIDTH.md).
+* First call defer rates (row 04-04), `TRUESTAR_VERIFY=first+project`: 94M Llama 5 accepted, 43
+  deferred, first call 317 s; resnet18 15 accepted, 4 deferred, 47 s; both pass (docs/VERIFY_COST.md).
+* Binned order free sum (row 04-07): binned 1.10x to 2.74x the anchored time (docs/ORDER_FREE_SUM.md).
+* int8 rows (row 04-14): 2.39x on normal operands, 0.43x on t2 operands, bits equal (docs/FP4_TRAINING.md).
+* Live checks (row 04-19): `tests/test_live_gpu.py` 4 passed, 1 skipped (needs 2 GPUs); cost, latency
+  and the 94M lockstep on one GPU in docs/LIVE.md.
+* Checksums (row 04-20): `tests/test_checksums_gpu.py` 3 passed; overhead 9.5 (test) and 10.3 (gate
+  script) in docs/CHECKSUMS.md. The 94M checksums and the GPU fault drill are still not written.
+* 32K vocabulary scatter (row 04-22): the owner sum 2.2x to 20x slower than torch deterministic
+  (docs/SCATTER.md).
+* Bit transparency (row 04-41): `tests/test_bit_transparency.py` 9 passed on CUDA. The ROCm leg is owed.
+* Determinism cost (row 05-25): five ops rows and the decode rows (docs/DETERMINISM_COST.md); the
+  resnet18 bfloat16 row and the train steps did not finish inside the 100 minute row cap.
+* Claims page (row 05-28): the agreement demo and the sentinel (34 of 34 planted bugs refused, 31 of
+  31 library cases inside the float64 bound) on CUDA fill the GPU rows of docs/CLAIMS.md.
+* Migrate check (row 06-09): MI300X recording against the L40S, float32, float16 and bfloat16, all
+  benign, Truestar same bits (docs/MIGRATE_CHECK.md).
+* JAX 0.12.1 rows (row 04-34, XLA CPU leg on the bench host, GPU hidden, numpy 2.5.5):
+  `tests/test_tpu_ieeeint.py tests/test_conform_tpu.py` 39 passed; `scripts/tpu_xvendor_bits.py run`
+  then `xvendor_bits.py compare` against the RTX 5060 record: `same_bits` 19 of 19 programs bitwise
+  equal, `det` 0 of 19 (expected: det is not a cross vendor mode). The compare warns that the two sides
+  ran other Triton builds (3.7.1 against 3.9.0). [tpu_xla_cpu_j121.json](docs/data/owed07/tpu_xla_cpu_j121.json).
+  The TPU v5e leg (Kaggle) is still owed.
+* benchspec over the box's files: `check_cost_l40s.json`, `xvp_default_l40s.json` and
+  `xvp_derived_l40s.json` QUOTABLE (one run each, through `bench_run.py`); every other file PROVISIONAL
+  (dev records; their scripts do not stamp an environment record).

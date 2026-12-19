@@ -162,10 +162,14 @@ class Server:
         return r, {"seed_assigned": assigned, "logprobs": bool(body.get("logprobs")), "stream": bool(body.get("stream"))}
 
     # -- responses
-    def _meta(self, r: Request, info: Dict) -> Dict:
+    def _meta(self, r: Request, info: Dict, seq=None) -> Dict:
+        """The ``truestar`` block of a response: the seed, TS1405 when the server assigned it, and the serve
+        receipt of a finished request (serve/receipt.py)."""
         m = {"seed": r.seed}
         if info["seed_assigned"]:
             m["codes"] = ["TS1405"]
+        if seq is not None and seq.finish not in (None, "error"):
+            m["receipt"] = self.engine.receipt(seq)
         return m
 
     def completion_body(self, seq, info) -> Dict:
@@ -177,7 +181,7 @@ class Server:
 
         Returns:
             The response dict, with logprobs when asked, usage and a ``truestar`` block (seed, and TS1405
-            when the server assigned the seed).
+            when the server assigned the seed, and the serve receipt).
         """
         r = seq.req
         text = _trim(seq, r.stop_bytes, self.text_of)
@@ -197,7 +201,7 @@ class Server:
                 "system_fingerprint": self.fingerprint,
                 "choices": [{"index": 0, "text": text.decode("utf-8", "replace"), "logprobs": lp,
                              "finish_reason": seq.finish}],
-                "usage": self._usage(seq), "truestar": self._meta(r, info)}
+                "usage": self._usage(seq), "truestar": self._meta(r, info, seq)}
 
     def chat_body(self, seq, info) -> Dict:
         """The ``chat.completion`` response for a finished sequence, trimmed at its stop bytes.
@@ -207,7 +211,8 @@ class Server:
             info: the info dict ``chat_request`` returned.
 
         Returns:
-            The response dict, with per token logprobs when asked, usage and a ``truestar`` block.
+            The response dict, with per token logprobs when asked, usage and a ``truestar`` block (seed and
+            serve receipt).
         """
         r = seq.req
         text = _trim(seq, r.stop_bytes, self.text_of)
@@ -223,7 +228,7 @@ class Server:
                 "model": self.model_name, "system_fingerprint": self.fingerprint,
                 "choices": [{"index": 0, "message": {"role": "assistant", "content": text.decode("utf-8", "replace")},
                              "logprobs": lp, "finish_reason": seq.finish}],
-                "usage": self._usage(seq), "truestar": self._meta(r, info)}
+                "usage": self._usage(seq), "truestar": self._meta(r, info, seq)}
 
     @staticmethod
     def _usage(seq) -> Dict:
@@ -331,7 +336,7 @@ def make_handler(server: Server):
             end = {"index": 0, "finish_reason": seq.finish}
             end.update({"delta": {}} if chat else {"text": ""})
             self._event({"id": r.rid, "object": obj, "model": server.model_name, "choices": [end],
-                         "usage": server._usage(seq), "truestar": server._meta(r, info)})
+                         "usage": server._usage(seq), "truestar": server._meta(r, info, seq)})
             self.wfile.write(b"data: [DONE]\n\n")
             self.wfile.flush()
 

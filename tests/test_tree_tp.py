@@ -64,6 +64,34 @@ def test_bits_equal_sees_signed_zero():
     assert TR.bits_equal(torch.tensor([1.5]), torch.tensor([1.5]))[0]
 
 
+def test_batched_tree_gives_a_head_alone_its_bits_in_the_batch():
+    """The tree step's batched matmul (attention scores and weighted values): a head computed alone has
+    the bits it has among 4 heads, forward and backward, on every ISA (torch's batched matmul does not on
+    arm64: tests/test_torch_arm64_repros.py), and each output is within the pairwise bound of float64 (K=4: 3 roundings deep)."""
+    g = torch.Generator().manual_seed(1)
+    q = (torch.rand(8, 4, 16, 4, generator=g) * 2 - 1).requires_grad_()
+    k = (torch.rand(8, 4, 16, 4, generator=g) * 2 - 1).requires_grad_()
+    with TR.TreeBatchedMatmul():
+        s = q @ k.transpose(-1, -2)
+    up = torch.rand(s.shape, generator=g) * 2 - 1
+    s.backward(up)
+    for h in range(4):
+        q1 = q.detach()[:, h:h + 1].clone().requires_grad_()
+        k1 = k.detach()[:, h:h + 1].clone().requires_grad_()
+        with TR.TreeBatchedMatmul():
+            s1 = torch.matmul(q1, k1.transpose(-1, -2))
+        s1.backward(up[:, h:h + 1])
+        assert TR.bits_equal(s1, s[:, h:h + 1])[0]
+        assert TR.bits_equal(q1.grad, q.grad[:, h:h + 1])[0] and TR.bits_equal(k1.grad, k.grad[:, h:h + 1])[0]
+    exact = q.detach().double() @ k.detach().double().transpose(-1, -2)
+    bound = 3.001 * 2.0 ** -24 * (q.detach().double().abs() @ k.detach().double().abs().transpose(-1, -2))
+    assert bool(((s.detach().double() - exact).abs() <= bound).all())
+    # a plain 2 dim matmul is not routed (the linear layers have their own tree)
+    a, b = torch.rand(3, 5, generator=g), torch.rand(5, 2, generator=g)
+    with TR.TreeBatchedMatmul():
+        assert TR.bits_equal(a @ b, torch.mm(a, b))[0]
+
+
 @pytest.mark.parametrize("tp", [2, 4])
 @pytest.mark.parametrize("leaf", ["exact", "tiled"])
 @pytest.mark.parametrize("opt", ["adamw", "sgd"])

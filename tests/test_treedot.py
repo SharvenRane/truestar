@@ -63,7 +63,7 @@ def _order_case(groups, gs, n=64, m=16, seed=0, dtype=torch.float32):
 
 
 ORDER_CANONS = [TD.Canon(8, 8), TD.Canon(8, 4, torch.bfloat16), TD.Canon(8, 2, torch.bfloat16), TD.Canon(4, 4),
-                TD.Canon(8, 1, torch.bfloat16)]
+                TD.Canon(8, 1, torch.bfloat16), TD.Canon(8, 8, torch.bfloat16)]
 CANONS = [TD.Canon(8, 8), TD.Canon(8, 4, torch.bfloat16), TD.Canon(8, 2, torch.bfloat16), TD.Canon(4, 4),
           TD.Canon(8, 8, torch.float16)]
 
@@ -85,6 +85,11 @@ def _check_order(dev, trunc16=False):
                     y = TD.simulate_row(x, w, None, canon, tp, split=split, out_dtype=torch.float32).cpu()
                     if not torch.equal(y.view(torch.int32), want.view(torch.int32)):
                         bad.append((canon, gs, tp, split))
+            for pieces in (2, 4, 8):
+                if canon.groups % pieces == 0:
+                    y = TD.gemm(x, w, canon, pieces=pieces, out_dtype=torch.float32).cpu()
+                    if not torch.equal(y.view(torch.int32), want.view(torch.int32)):
+                        bad.append((canon, gs, "pieces", pieces))
             # the order matters for these values: a left to right sum differs (so the check has teeth)
             if not canon.rounds and torch.equal(seq.view(torch.int32), want.view(torch.int32)):
                 bad.append(("left to right equals the tree", canon, gs))
@@ -144,12 +149,32 @@ def test_same_bits_every_tp_split_and_tile(dtype, m, k, n):
             if canon.blocks % tp:
                 continue
             for split in (False, True):
-                for tile in (None, "small", "mid", "large", "deep"):
+                for tile in (None, "small", "mid", "large", "deep", "mid_k64", "large_k64", "deep_k64", "wide_k64"):
                     y = TD.simulate_row(x, w, b, canon, tp, split=split, tile=tile)
                     digs.add(TD.digest(y))
         assert len(digs) == 1, (canon, digs)
         chk = TD.check_linear(x, w, b, y, canon)
         assert chk["pass"], chk
+
+
+@cuda
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16, torch.float32])
+def test_whole_layers_in_pieces_are_the_one_kernel(dtype):
+    """gemm(pieces=P): the layer as P entries and the finish kernel, bitwise the one kernel, at every P and
+    at the default (pieces from PIECES_MIN_M rows), with a bias and without."""
+    for m, k, n in ((1030, 4096, 1024), (300, 2048, 768), (5, 512 + 8 * 40, 192)):
+        x = _rand((m, k), dtype, 31)
+        w = _rand((n, k), dtype, 32, k ** -0.5)
+        b = _rand((n,), dtype, 33)
+        for canon in CANONS + [TD.Canon(8, 8, torch.bfloat16)]:
+            if canon.rounds and canon.exchange != dtype and dtype != torch.float32:
+                continue
+            for bias in (None, b):
+                one = TD.digest(TD.gemm(x, w, canon, bias=bias, pieces=1))
+                for pieces in (None, 2, 4, 8):
+                    if pieces and canon.groups % pieces:
+                        continue
+                    assert TD.digest(TD.gemm(x, w, canon, bias=bias, pieces=pieces)) == one, (canon, m, pieces)
 
 
 @cuda
@@ -193,15 +218,47 @@ class _ThreadMover(TD.Mover):
         self.hub["bar"].wait()
         return got
 
-    def gather(self, t, out):
+    def gather(self, t, out, async_op=False):
         got = self._swap(t.contiguous())
         out.copy_(torch.cat([g.reshape(-1) for g in got]).view(out.shape))
-        return out
+        return _Done() if async_op else out
 
-    def exchange(self, send, recv):
+    def exchange(self, send, recv, async_op=False):
         got = self._swap(send)
         recv.copy_(torch.stack([g[self.rank] for g in got]).view(recv.shape))
-        return recv
+        return _Done() if async_op else recv
+
+
+class _Done:
+    """The work handle of a thread mover's call, already finished."""
+
+    def wait(self):
+        return True
+
+
+@cuda
+@pytest.mark.parametrize("chunks", [None, 2, 4])
+def test_row_layer_in_chunks_is_the_one_gpu_layer(chunks):
+    """row_forward in row pieces (the GEMM of one piece beside the exchange of the last), including the
+    float32 root of 4 blocks (Canon(8, 8, bf16) at tp 2): the one GPU layer's bits."""
+    m, k, n = 1024, 2048, 256
+    x = _rand((m, k), torch.bfloat16, 41)
+    w = _rand((n, k), torch.bfloat16, 42, k ** -0.5)
+    b = _rand((n,), torch.bfloat16, 43)
+    for canon in (TD.Canon(), TD.Canon(8, 4, torch.bfloat16), TD.Canon(8, 8, torch.bfloat16)):
+        want = TD.digest(TD.gemm(x, w, canon, bias=b, pieces=1))
+        for tp in (2, 4):
+            hub = {"tp": tp, "slots": [None] * tp, "bar": threading.Barrier(tp)}
+            outs = [None] * tp
+            kl = k // tp
+
+            def body(r):
+                outs[r] = TD.row_forward(x[:, r * kl:(r + 1) * kl].contiguous(), w[:, r * kl:(r + 1) * kl].contiguous(),
+                                         b, canon, _ThreadMover(hub, r), chunks=chunks)
+            ts = [threading.Thread(target=body, args=(r,)) for r in range(tp)]
+            [t.start() for t in ts]
+            [t.join(120) for t in ts]
+            assert all(TD.digest(o) == want for o in outs), (canon, tp, chunks)
 
 
 @cuda
@@ -251,6 +308,19 @@ for name, canon in (("f32", TD.Canon()), ("x16", TD.Canon(8, 4, torch.bfloat16))
         res[f"{name}/{m}"] = TD.digest(mlp(x))
         res[f"{name}/{m}/c1"] = TD.digest(mlp(x, chunks=1))
         res[f"{name}/{m}/c2"] = TD.digest(mlp(x, chunks=2))
+        res[f"{name}/{m}/graph"] = TD.digest(TD.capture(mlp, x)(x))
+lin = TD.TreeLinear(down, None, kind="row", tp=world, rank=rank, mover=TD.NcclMover() if world > 1 else None,
+                    canon=TD.Canon(8, 4, torch.bfloat16))
+fl = f // world
+for m in (16, 300, 1024):
+    h = (torch.randn(m, f, generator=torch.Generator().manual_seed(m + 7))).bfloat16().cuda()[:, rank * fl:(rank + 1) * fl]
+    res[f"row/{m}"] = TD.digest(lin(h))
+    res[f"row/{m}/graph"] = TD.digest(TD.capture(lin, h.contiguous())(h.contiguous()))
+lin8 = TD.TreeLinear(down, None, kind="row", tp=world, rank=rank, mover=TD.NcclMover() if world > 1 else None,
+                     canon=TD.Canon(8, 8, torch.bfloat16))
+for m in (16, 1024):
+    h = (torch.randn(m, f, generator=torch.Generator().manual_seed(m + 9))).bfloat16().cuda()[:, rank * fl:(rank + 1) * fl]
+    res[f"row8/{m}"] = TD.digest(lin8(h.contiguous()))
 torch.cuda.synchronize()
 if rank == 0 or True:
     json.dump(res, open(out + f".{rank}", "w"))
@@ -276,6 +346,72 @@ def test_nccl_ranks_give_the_one_gpu_bits(tmp_path):
     ref = got[(1, 0)]
     for key, res in got.items():
         assert res == ref, (key, res, ref)
+
+
+@cuda
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float32])
+def test_tree_linear_pieces_are_the_one_gpu_layer(dtype):
+    """TreeLinear: row ranks (threads) return the full one GPU output, column ranks its columns."""
+    m, k, n = 40, 2048, 512
+    x = _rand((m, k), dtype, 21)
+    w = _rand((n, k), dtype, 22, k ** -0.5)
+    b = _rand((n,), dtype, 23)
+    canon = TD.Canon(8, 4, torch.bfloat16) if dtype == torch.bfloat16 else TD.Canon()
+    one = TD.TreeLinear(w, b, kind="row", canon=canon)(x)
+    assert TD.digest(one) == TD.digest(TD.simulate_row(x, w, b, canon, 1))
+    assert TD.check_linear(x, w, b, one, canon)["pass"]
+    for tp in (2, 4):
+        hub = {"tp": tp, "slots": [None] * tp, "bar": threading.Barrier(tp)}
+        outs = [None] * tp
+        kl = k // tp
+
+        def body(r):
+            layer = TD.TreeLinear(w, b, kind="row", tp=tp, rank=r, mover=_ThreadMover(hub, r), canon=canon)
+            outs[r] = layer(x[:, r * kl:(r + 1) * kl].reshape(4, m // 4, kl))
+        ts = [threading.Thread(target=body, args=(r,)) for r in range(tp)]
+        [t.start() for t in ts]
+        [t.join(120) for t in ts]
+        assert all(o.shape == (4, m // 4, n) and TD.digest(o.reshape(m, n)) == TD.digest(one) for o in outs), tp
+        cols = [TD.TreeLinear(w, b, kind="column", tp=tp, rank=r, canon=canon)(x) for r in range(tp)]
+        assert TD.digest(torch.cat(cols, 1)) == TD.digest(one), tp
+
+
+@cuda
+def test_captured_layers_replay_the_same_bits():
+    """capture: a CUDA graph replay of a TreeMLP and of a row TreeLinear gives the eager call's bits, for
+    a new input copied in, and chained calls (each eats the last output) match eager chains."""
+    d, f = 1024, 2048
+    gate = _rand((f, d), torch.bfloat16, 31, d ** -0.5)
+    up = _rand((f, d), torch.bfloat16, 32, d ** -0.5)
+    down = _rand((d, f), torch.bfloat16, 33, f ** -0.5)
+    mlp = TD.TreeMLP(gate, up, down, canon_down=TD.Canon(8, 4, torch.bfloat16))
+    for m in (16, 1024):
+        x0, x1 = _rand((m, d), torch.bfloat16, 34 + m), _rand((m, d), torch.bfloat16, 35 + m)
+        run = TD.capture(mlp, x0)
+        for x in (x0, x1):
+            assert TD.digest(run(x)) == TD.digest(mlp(x))
+        ye, yg = x1, x1
+        for _ in range(3):
+            ye = mlp(ye)
+            yg = run(yg)
+        assert TD.digest(yg) == TD.digest(ye)
+    lin = TD.TreeLinear(down, None, kind="row")
+    h = _rand((16, f), torch.bfloat16, 36)
+    assert TD.digest(TD.capture(lin, h)(h)) == TD.digest(lin(h))
+
+
+def test_tree_linear_refusals():
+    w = torch.zeros(48, 4096)
+    with pytest.raises(TD.TreeDotError, match="TS1102"):
+        TD.TreeLinear(w, kind="diagonal")
+    with pytest.raises(TD.TreeDotError, match="TS1102"):
+        TD.TreeLinear(w, kind="row", tp=2)                     # a row layer at tp 2 needs a mover
+    with pytest.raises(TD.TreeDotError, match="TS1102"):
+        TD.TreeLinear(w, kind="column", tp=5)                  # 48 columns do not split into 5
+    with pytest.raises(TD.TreeDotError, match="TS1102"):
+        TD.TreeLinear(torch.zeros(48, 100), kind="column")     # 100 features do not cut into 8 groups
+    with pytest.raises(TD.TreeDotError, match="TS1102"):
+        TD.capture(lambda t: t, torch.zeros(4))                # a CUDA graph needs a CUDA input
 
 
 def test_refusals():

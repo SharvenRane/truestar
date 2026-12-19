@@ -58,8 +58,8 @@ def main(argv=None):
         return orig(self, args, T, _env)
     KC.CompiledKernel._run_cpu_lean = capture
     try:
-        from truestar.compiler import cpu_tape   # noqa: F401  (tapes off: every launch takes the lean path)
-        os.environ["TRUESTAR_CPU_TAPE"] = "0"
+        from truestar.compiler import cpu_tape   # tapes off: every launch takes the lean path
+        cpu_tape.ENABLED = False
     except ImportError:
         pass
     _, arms2, _ = BC.CASES[a.case](False)

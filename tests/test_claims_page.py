@@ -38,11 +38,16 @@ def test_every_row_has_a_cost_and_a_file_or_says_pending():
 
 
 def test_gpu_rows_are_pending_until_measured():
+    """ROCm and XLA have no measured file yet: PENDING. CUDA has the L40S files (2026-12-16, OWEDREC 05-28): its
+    rows are numbers from those files and no CUDA row says PENDING."""
     page = _page()
-    for dev in ("cuda (cuBLAS, cuDNN, flash attention)", "ROCm (hipBLASLt, MIOpen, AOTriton)", "xla (JAX)",
-                "CUDA or ROCm device"):
+    for dev in ("ROCm (hipBLASLt, MIOpen, AOTriton)", "xla (JAX)"):
         line = next(l for l in page.splitlines() if dev in l)
         assert "PENDING" in line, line
+    pending = [l for l in page.splitlines() if "PENDING" in l]
+    assert not any("cuda (cuBLAS" in l or "CUDA or ROCm device" in l for l in pending), pending
+    for name in ("cuda_l40s_2026-12-16.json", "planted_cuda_l40s_2026-12-16.json"):
+        assert any(name in l for l in page.splitlines()), name
 
 
 def test_a_changed_measured_file_breaks_the_check(tmp_path, monkeypatch):
@@ -61,3 +66,29 @@ def test_a_changed_measured_file_breaks_the_check(tmp_path, monkeypatch):
     d["check_s"] *= 2
     f.write_text(json.dumps(d), encoding="utf-8")
     assert gen.render() != _page()          # one measured number changed: the page is out of date
+
+
+def test_a_measured_gpu_file_replaces_its_pending_row(tmp_path, monkeypatch):
+    """Fail before: the generator printed the cuda sentinel row and the GPU demo row as PENDING even with
+    a measured cuda file present (OWEDREC 05-28). After: a family's PENDING row goes once a file of that
+    family exists, and the other families stay PENDING."""
+    import json
+    import shutil
+
+    sent, demo = tmp_path / "sentinel", tmp_path / "agreement_demo"
+    shutil.copytree(gen.SENT, sent)
+    shutil.copytree(gen.DEMO, demo)
+    monkeypatch.setattr(gen, "SENT", sent)
+    monkeypatch.setattr(gen, "DEMO", demo)
+    monkeypatch.setattr(gen, "_rel", lambda p: f"results/{p.parent.name}/{p.name}")
+    src = sorted(p for p in sent.glob("*.json") if "planted" not in p.name)[0]
+    d = json.loads(src.read_text(encoding="utf-8"))
+    d["device"], d.setdefault("libraries", {})["hip"] = "cuda", None
+    (sent / "cuda_box.json").write_text(json.dumps(d), encoding="utf-8")
+    dd = json.loads(sorted(demo.glob("*.json"))[0].read_text(encoding="utf-8"))
+    dd["runs"][0]["device"] = "cuda"
+    (demo / "cuda_box.json").write_text(json.dumps(dd), encoding="utf-8")
+    page = gen.render()
+    pending = [l for l in page.splitlines() if "PENDING" in l]
+    assert not any("cuda (cuBLAS" in l or "CUDA or ROCm device" in l for l in pending), pending
+    assert any("ROCm (hipBLASLt" in l for l in pending) and any("xla (JAX)" in l for l in pending)

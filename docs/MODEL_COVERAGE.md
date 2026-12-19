@@ -274,7 +274,7 @@ there on 2026-11-28: 9 passed, none skipped.
 (random weights, transformers 5.24, fixed shapes) but were not run with published weights.
 Chronos-2 and Kokoro are not transformers model types (they need the `chronos-forecasting` and
 `kokoro` packages, and Kokoro's vocoder ends in an inverse STFT, which is complex arithmetic the
-IR does not have); neither was run. The detectors' eval forward stays refused by name as above (gpt-oss, Llama 4, Qwen3
+IR does not have); neither was run. The detectors' eval forward stays refused by name by `import_module` as above and imports through `ir.import_traced` (Image generation, detection and segmentation) (gpt-oss, Llama 4, Qwen3
 Next, Kimi Linear, Nemotron H and the Qwen and Idefics vision language models import since
 Coverage 3, below). CUDA was not run for anything in this section (the PC GPU was busy); the CPU compile tests
 use the same kernel IR and verification.
@@ -321,6 +321,8 @@ the CPU in float32 with no fallback and trains one step equal to torch.autograd 
 | core ATen opset (189 overloads) with a handler | 168 | 168 |
 
 On the integration branch with the complex, FFT and indexing work merged: 195 of 217, 510, 170.
+
+2026-12-16 at commit 59a1238e4 (Linux CPU test server, torch 2.15, `tests/test_function_coverage.py`): **217 of 217** import and match PyTorch in float64, none refused (218 passed with the list length test).
 
 New: `erfc`, `lgamma`, `digamma` (`ir/importer_special.py`, composites of existing IR ops, our own
 coefficients from `scripts/fit_special_functions.py`), integer `&`, `|`, `^`, `<<`, `>>`, and
@@ -517,7 +519,7 @@ one training step against torch.autograd in float64, CPU and CUDA compile checke
 | Meta Muse Spark (text model; in 5.25.1) | sliding and NoPE global layers, scaleless QK norm, MoE at a pooled width with a norm after each expert, gated residual adds | 7.7e-16, 8.8e-16 | was TS940 (norm after each expert) |
 | Reflection Beam (in 5.25.1) | sliding and global layers, dense and grouped routing MoE (8 experts in 4 groups), soft capped logits | 5.6e-16, 7.3e-16 | passed as written |
 | Liquid LFM3 (5.23, per the same release notes) | gated short convolution, sliding and partial rotary global attention, sandwich norms, attention gate | 6.6e-16, 8.5e-16 | passed as written |
-| Aleph Alpha Kolibri 1.1 (5.25) | dense and MoE sliding layers, an indexed attention layer (sinks, local keys, top 2 pooled) with keys and values rounded to NVFP4 in the forward | 8.8e-16 (batch 2) | traced import (a Python loop over each row's document starts), a ProgramChain with checked reads; `unique` and int32 `cumsum` added; fixed batch; CPU fallbacks cast, flip, require |
+| Aleph Alpha Kolibri 1.1 (5.25) | dense and MoE sliding layers, an indexed attention layer (sinks, local keys, top 2 pooled) with keys and values rounded to NVFP4 in the forward | 8.8e-16 (batch 2) | traced import (a Python loop over each row's document starts), a ProgramChain with checked reads; `unique` and int32 `cumsum` added; fixed batch; no CPU fallback since 2026-12-16 (cast, flip and require were) |
 
 None of the six is unsupported by transformers 5.25.1; Muse Spark and Mistral Large 4 are tested on
 their text models (their causal LMs are the multimodal composites).
@@ -530,8 +532,8 @@ program checked against float64 (bar 1e-4) and run twice with the same bits.
 | family id | result | measured gap |
 |---|---|---|
 | ergo, beam, lfm3, mistral_large4, muse_spark | pass, no fallback | none (ergo's CPU float32 compile went past 2 GB before the CPU backend wrote shared subexpressions into locals, docs/KERNEL_IR.md) |
-| kolibri1_1 | pass (a ProgramChain) | CPU fallbacks cast, flip, require (`FALLBACK_GAPS_2026`); `allow_fallback=False` refuses naming the 3 |
-| mistral_large4_full (Pixtral vision tower, 4 image tokens per row) | pass, fixed batch | CPU fallback require (the image token count check) |
+| kolibri1_1 | pass (a ProgramChain), no fallback | no CPU fallback since 2026-12-16: its count checks (require of one bool) and the flip of its bool mask run as exact device steps (`tests/test_int_device_steps.py`), and its casts to float8_e4m3fn are a kernel op, `rnd_float8_e4m3fn`, rounded by the IR's cast rule bit for bit on the CPU and in Triton (`tests/test_float8_cast_kernel.py`); measured on the CPU test server with transformers 5.25.1 |
+| mistral_large4_full (Pixtral vision tower, 4 image tokens per row) | pass, fixed batch | no CPU fallback since 2026-12-16: the image token count check (a require of one bool) runs as an exact device step (CPU test server, transformers 5.25.1) |
 | muse_spark_full (vision and audio towers, an image per row) | refused, TS2162 | torch.export stops at `int(grid_t)`; the traced import meets `aten.repeat_interleave.self_Tensor` (4 nodes) and `aten.unique_consecutive.default`, which have no lowering |
 
 ## Coverage 7: transformers 5.26 and 5.27, row 05-21 (2026-12-08)
@@ -633,10 +635,27 @@ What the importer gained:
 
 What is left, and why:
 
-- deepseek_v41: no modeling code in transformers or on the Hub in transformers form (the release
-  ships an inference script with its own kernels).
-- nemotron_parse: its Hub code builds its vision encoder from another repository's code (C RADIO v2,
-  a ViT H with fixed widths), so a small random build is not possible without that repository.
+- deepseek_v41: impossible to build, recorded as stage `impossible` by the probe (`IMPOSSIBLE` in
+  scripts/hf_top_coverage.py, checked 2026-12-16). transformers 5.27.1 has no deepseek_v41 model,
+  and deepseek-ai/DeepSeek-V4.1-Flash (revision 314113f8) has no `auto_map` and no modeling file.
+  Its only model code is `inference/model.py`, a standalone script whose layers call FP8 and FP4
+  GEMM, sparse attention and Sinkhorn kernels written in tilelang 0.1.12 (`inference/kernel.py`)
+  and which sets the default device to CUDA: there is no PyTorch module to import or to compare
+  against. It counts against the 80 until transformers or the release ships model code.
+- nemotron_parse: builds and imports since 2026-12-16 (`REMOTE` and `REMOTE_PARTS` in
+  scripts/hf_top_coverage.py): Nemotron Parse 2.0 at its pinned revision with C RADIO v2 H's code at
+  its own pinned revision (the Hub config names that repository without one), the encoder one ViT H
+  block deep at its fixed width 1280, the decoder one layer. Its probe row on transformers 5.25.1
+  (CPU test server) passes since 2026-12-16 at 1.1e-15, so 78 of the 80 types import and match
+  (77 measured on 5.27.0 above, this row on 5.25.1). It was `mismatch` at 1.4e-9 before: C RADIO
+  resizes its 128 x 128 position table to the patch grid with `F.interpolate(pos_embed.float(), ...,
+  mode="bilinear", align_corners=True)`, the importer stored the interpolation matrix in the
+  declared dtype of its input, float32, and the weights of a 128 to 4 resize with aligned corners
+  (steps of 127/3) are not exact in float32, while the float64 reference keeps that `.float()` in
+  float64. Now a float32 value of a float64 import whose table float32 would round contracts with
+  the float64 table between two casts, exact in the reference; every other table is stored as
+  before, and a float32 compile reads the table in float32 as before (`ir/importer_extra.py`,
+  `tests/test_interp_exact_table.py`).
 - sam3_video: its forward takes a stateful tracking session driven by a Python loop over frames, not
   tensors; its image model (the sam3 row) passes.
 
@@ -694,7 +713,7 @@ encoder and one decoder layer, 8 queries. SAM: a 64 x 64 image, patch 8, width 3
 | `maskrcnn_roi` | its box head and predictor, mask head and predictor on pooled features | PASS 3.9e-15 / PASS / PASS 1.1e-15 | same |
 | `detr` | transformers `DetrForObjectDetection` (ResNet backbone, sine positions, encoder, decoder, class and box heads) | unsupported: `aten.div.Tensor_mode` | PASS 2.1e-15 / PASS / PASS 6.1e-16 |
 | `sam` | transformers `SamModel`: ViT encoder (windowed and global attention, relative positions), prompt encoder, two way mask decoder | PASS 1.5e-15 / PASS with 3 float64 CPU fallbacks (`cumsum` twice, `cat` of mixed dtypes) / PASS 1.2e-15 | PASS 1.5e-15 / PASS, no fallback / PASS 1.2e-15 |
-| `fasterrcnn_mobilenet`, `retinanet`, `maskrcnn` | the full eval forward (boxes, labels, scores, masks) | torch.export fails: `GuardOnDataDependentSymNode` (`Eq(4*u1, 0)`; RetinaNet: a sum of `Min(1000, u_i)`) | refused by name, TS1260 |
+| `fasterrcnn_mobilenet`, `retinanet`, `maskrcnn` | the full eval forward (boxes, labels, scores, masks) | torch.export fails: `GuardOnDataDependentSymNode` (`Eq(4*u1, 0)`; RetinaNet: a sum of `Min(1000, u_i)`) | `import_module`: refused by name, TS1260. `ir.import_traced` (2026-12-16): imports, float64 PASS (bar 1e-10, labels equal), box counts checked on each run (below) |
 
 Totals over the 16 programs that can be covered: before 14 import, 12 compile with no fallback,
 14 train; after 16, 16, 16. The 82 distinct ATen ops of these models all import and all have a
@@ -710,6 +729,26 @@ float64 reference, reverse, forward and batching rule.
 | float64 CPU fallback: `cumsum` | SAM (image wide position grid, `ones(...).cumsum(0)`) | as above |
 | float64 CPU fallback: `cat of mixed dtypes` | SAM (`_embed_points` joins the points with a padding point of another dtype) | The importer casts every `cat` input to the dtype torch.cat promotes to (from the exported node), so the IR cat is homogeneous and runs as a layout step |
 | full detectors: `torch.export` fails with `GuardOnDataDependentSymNode: Could not guard on data-dependent expression Eq(4*u1, 0)` | Faster R-CNN, Mask R-CNN, RetinaNet | Refused by name before torch.export: **TS1260** `detection_postprocess_unsupported`, naming the module (`RegionProposalNetwork at model.rpn`, `RetinaNet at model`) and saying what to import instead |
+
+**The whole eval forward through the traced import** (2026-12-16, `tests/test_detectors_traced.py`):
+`ir.import_traced(model, (images,))` records Faster R-CNN, RetinaNet and Mask R-CNN end to end,
+post processing included. Each value sized step keeps the example's count and checks it on every
+run: non maximum suppression is recorded as plain tensor ops (boxes in decreasing score order,
+stable on ties, one loop step per box dropping what a kept box overlaps above the threshold, the
+IoU written as torchvision's kernel writes it), with the number of kept boxes checked; the score
+threshold, the removal of small boxes and the level split of the RoI pooler are `nonzero` and
+`x[mask]` with their counts checked; RoI align with a fixed sample grid is recorded as gathers on
+the flattened feature map, with torchvision's sample positions, border clamps and bilinear weights.
+Mask R-CNN's mask pasting reads each box's size into Python: those reads are the traced decisions,
+checked like any other. An image that keeps another number of boxes stops with TS505 naming the
+count (`examples=` imports another program for it). Measured on the CPU test server: the three
+detectors match PyTorch float64 (bar 1e-10, labels equal); nms against `torchvision.ops.nms` keeps
+the same indices (ties and duplicates included) at thresholds 0 to 1; roi_align against
+`torchvision.ops.roi_align` within 1e-12 (aligned or not, sample grids 1 to 3, boxes past the
+borders). Not claimed: a compiled float32 program of the whole detector. The overlap test and the
+score threshold compare float32 values to a threshold, and a pair that sits near it in float64 can
+fall on the other side in float32, so the compiled program can keep other boxes than the float64
+reference, and the check on the first call refuses it (TS2178); the dense and RoI parts above compile as before.
 
 **Refused, by name** (`truestar.ir.refusals`, TS1260; `import_module` and `import_exported`):
 the eval forward of torchvision's detectors (`GeneralizedRCNN`, `FasterRCNN`, `MaskRCNN`,

@@ -67,27 +67,32 @@ def rates(kind: str, M: int, N: int, K: int, seed: int):
     return row
 
 
-def timing(kind: str, M: int, N: int, K: int, reps: int):
-    xq = T.quantize(sample(kind, (M, K), 7), "mxfp4")
-    wq = T.quantize(sample("normal" if kind == "normal_outlier_channels" else kind, (N, K), 8), "mxfp4",
-                    tile=True)
+def timing(kind: str, M: int, N: int, K: int, reps: int, device: str = "cpu"):
+    xq = T.quantize(sample(kind, (M, K), 7).to(device), "mxfp4")
+    wq = T.quantize(sample("normal" if kind == "normal_outlier_channels" else kind, (N, K), 8).to(device),
+                    "mxfp4", tile=True)
+    sync = torch.cuda.synchronize if device == "cuda" else (lambda: None)
 
     def med(f):
         f()
+        sync()
         ts = []
         for _ in range(reps):
             t0 = time.perf_counter()
             f()
+            sync()
             ts.append(time.perf_counter() - t0)
         return statistics.median(ts)
 
     t_old = med(lambda: T.gemm(xq, wq, torch.float32))
     t_new = med(lambda: X.gemm_int8_rows(xq, wq, torch.float32))
     st = {}
-    X.gemm_int8_rows(xq, wq, torch.float32, stats=st)
+    y = X.gemm_int8_rows(xq, wq, torch.float32, stats=st)
     return {"kind": kind, "M": M, "N": N, "K": K, "t_float64_block_s": t_old, "t_int8_rows_s": t_new,
-            "speedup": t_old / t_new, "out_int8": st["outputs_int8"] / st["outputs"],
-            "label": "CPU dev box only, not a ranking number"}
+            "speedup": t_old / t_new, "out_int8": st["outputs_int8"] / st["outputs"], "device": device,
+            "bits_differ": X.bits_differ(y, T.gemm(xq, wq, torch.float32)),
+            "label": ("dev record, not a ranking number" if device == "cuda"
+                      else "CPU dev box only, not a ranking number")}
 
 
 def main(argv=None) -> int:
@@ -98,20 +103,25 @@ def main(argv=None) -> int:
     ap.add_argument("--ks", default="1024,4096,8192")
     ap.add_argument("--M", type=int, default=256)
     ap.add_argument("--N", type=int, default=256)
+    ap.add_argument("--device", default="cpu", choices=("cpu", "cuda"),
+                    help="where the timing runs (cuda: the Triton int8 kernel, a dev record, roadmap 04-14)")
+    ap.add_argument("--timing-only", action="store_true", help="skip the pass rate table (device independent)")
     args = ap.parse_args(argv)
     torch.set_num_threads(args.threads)
     ks = [int(k) for k in args.ks.split(",")]
-    res = {"rates": [], "timing": [], "torch": torch.__version__, "threads": args.threads}
+    res = {"rates": [], "timing": [], "torch": torch.__version__, "threads": args.threads, "device": args.device}
+    if args.device == "cuda":
+        res["gpu"] = torch.cuda.get_device_name(0)
     print("kind K rows_x rows_w rows_dy out_xW out_dyW bits_differ")
-    for kind in KINDS:
+    for kind in () if args.timing_only else KINDS:
         for K in ks:
             r = rates(kind, args.M, args.N, K, seed=K)
             res["rates"].append(r)
             print(kind, K, *(f"{r[c]:.4f}" for c in ("rows_x", "rows_w", "rows_dy", "out_xW", "out_dyW")),
                   r["bits_differ"], flush=True)
-    print("timing (CPU dev box only, not a ranking number)")
+    print(f"timing on {args.device} (dev only, not a ranking number)")
     for kind in ("normal", "t2"):
-        t = timing(kind, 512, 512, 4096, args.reps)
+        t = timing(kind, 512, 512, 4096, args.reps, args.device)
         res["timing"].append(t)
         print(kind, f"float64 block {t['t_float64_block_s'] * 1e3:.1f} ms, int8 rows "
               f"{t['t_int8_rows_s'] * 1e3:.1f} ms, {t['speedup']:.2f}x, int8 outputs {t['out_int8']:.4f}",
@@ -119,7 +129,7 @@ def main(argv=None) -> int:
     if args.out:
         with open(args.out, "w") as f:
             json.dump(res, f, indent=1)
-    return 1 if any(r["bits_differ"] for r in res["rates"]) else 0
+    return 1 if any(r["bits_differ"] for r in res["rates"] + res["timing"]) else 0
 
 
 if __name__ == "__main__":

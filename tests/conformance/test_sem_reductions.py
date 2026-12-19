@@ -21,7 +21,6 @@ import torch.nn.functional as F
 import semharness as sh
 import truestar
 from truestar import Tensor, ops
-from truestar.compiler.runtime import ProgramMismatchError
 from truestar.frontend.errors import FrontendError, FrontendShapeError, StaticValueError, UnsupportedConstructError
 from truestar.kernel import ordersum
 
@@ -484,11 +483,16 @@ def of_spread(x):
 
 
 @pytest.mark.semantics("SEM-OSUM-3")
-def test_order_free_sum_cancellation_below_grid_is_refused():
+def test_order_free_sum_cancellation_below_grid_warns_ts212_within_its_bound():
+    from truestar.kernel import verify
     lost = torch.tensor([[2.0 ** 60, -(2.0 ** 60), 1.0, 0.0], [2.0 ** 30, 2.0 ** -20, -(2.0 ** 30), 0.0]])
     assert ordersum.order_free_sum(lost, 1).tolist() == [0.0, 0.0]     # exact sums 1 and 2**-20
-    with pytest.raises(ProgramMismatchError, match="does not match the float64 reference"):
-        run_pi(of_spread, lost)
+    verify._OSUM_WARNED.clear()
+    with pytest.warns(verify.OsumCancellationWarning, match=r"\[TS212\].*proven bound.*condition number"):
+        got = run_pi(of_spread, lost)
+    exact = np.array([1.0, 2.0 ** -20])
+    bound = ordersum.error_bound(lost, 1).numpy() + np.spacing(np.abs(exact).astype(np.float32)) / 2
+    assert np.all(np.abs(np.asarray(got, dtype=np.float64) - exact) <= bound)
 
 
 # ============================================================================= mean

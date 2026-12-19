@@ -80,7 +80,7 @@ def test_cuda_and_cpu_give_the_same_logprob_bits(r, v, scale):
 def test_the_device_logprob_path_gives_the_host_path_bits(monkeypatch):
     from truestar.serve import engine as E
     from truestar.serve.model import TinyLM, config
-    monkeypatch.setenv("TRUESTAR_LOGPROB_KERNEL", "0")   # the torch device form, without the one kernel
+    monkeypatch.setattr("truestar.serve.logprob_kernel.ENABLED", False)   # the torch device form, without the one kernel
     monkeypatch.setattr(E, "DEVICE_LOGPROB_MIN", 0)      # the tiny vocabulary is under the size rule
     seen = []
     real = E.logprobs_device

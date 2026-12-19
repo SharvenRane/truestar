@@ -167,6 +167,9 @@ class WindowPlan:
     kind = "window"
     axes: Tuple[Axis, ...]
     reduces: List[Reduce]
+    # the channels last form (_lane_axis): the stride argument whose value 1 selects it, the output
+    # axis along the block columns and the column count; None: the one dimensional form only
+    cl: Optional[Tuple[str, Axis, int]] = None
 
 
 WINDOW_MAX_TAPS = 4096   # product of the reduction sizes one output element loops over
@@ -281,7 +284,7 @@ def plan_window(k: Kernel) -> WindowPlan:
         taps = max(taps, _taps(o.expr))
     if taps > WINDOW_MAX_TAPS:
         raise U(f"{taps} reduction steps per output element is too many for the window shape")
-    return WindowPlan(axes0, reds)
+    return WindowPlan(axes0, reds, _lane_axis(k, axes0))
 
 
 def _taps(e) -> int:
@@ -308,7 +311,7 @@ def _helpers():
 
 
 def _dot_dtype(*exprs) -> str:
-    dts = {n.buffer.dtype for e in exprs for n in ir.walk(e) if isinstance(n, Load)}
+    dts = {n.buffer.dtype for e in exprs for n in ir.walk(e) if isinstance(n, Load) and n.buffer.dtype in ir.DTYPES}
     if len(dts) == 1 and next(iter(dts)) in ("float16", "bfloat16"):
         return next(iter(dts))
     return "float32"
@@ -508,9 +511,9 @@ def _pending(em, roots, bound: Set[Axis]) -> List[Reduce]:
 STATIC_UNROLL = 8   # loops of at most this many steps are unrolled (tl.static_range)
 
 
-def _emit_window_reduce(em, r: Reduce, ctx, bound: Set[Axis]):
+def _emit_window_reduce(em, r: Reduce, ctx, bound: Set[Axis], shape: str = "(BLOCK,)", mask: str = "omask"):
     acc = em.fresh("acc")
-    em.line(f"{acc} = tl.full((BLOCK,), {_NEUTRAL[r.op]}, tl.float32)")
+    em.line(f"{acc} = tl.full({shape}, {_NEUTRAL[r.op]}, tl.float32)")
     lv = em.fresh("w")
     rng = "tl.static_range" if r.axis.size <= STATIC_UNROLL else "range"
     em.line(f"for {lv} in {rng}({r.axis.size}):")
@@ -519,7 +522,7 @@ def _emit_window_reduce(em, r: Reduce, ctx, bound: Set[Axis]):
     inner = bound | {r.axis}
     c = ctx.extend({r.axis: (lv, None)})
     for sub in _pending(em, [r.body], inner):
-        _emit_window_reduce(em, sub, c, inner)
+        _emit_window_reduce(em, sub, c, inner, shape, mask)
     v = em.ex(r.body, c)
     from . import triton_backend as tb
     em.line(f"{acc} = {tb._combine(r.op, acc, v)}")     # max and min keep a NaN (max pool)
@@ -527,11 +530,69 @@ def _emit_window_reduce(em, r: Reduce, ctx, bound: Set[Axis]):
     em.pop()
     em.values[r] = acc
     if r.op == "sum":     # a max or min of pooled values is checked when stored
-        check_accumulator(em, acc, "omask")
+        check_accumulator(em, acc, mask)
+
+
+WINDOW_CL_COLS = 32   # block columns of the channels last form (fewer for a channel count below it)
+
+
+def _lane_axis(k: Kernel, axes) -> Optional[Tuple[str, Axis, int]]:
+    """(stride argument, output axis, block columns) of the channels last form of a window kernel,
+    or None. The axis indexes one dim of the kernel's largest strided load by itself and is not the
+    last output axis (a convolution's or a pooling's channel), and another dim of that load follows
+    the last output axis (a pixel). When that dim's stride is 1 at run time (a channels last input:
+    Triton compiles a variant for a stride of 1) the kernel runs blocks of pixels by channels, so
+    neighbouring lanes read neighbouring channels and a per channel load (a depthwise weight, a bias)
+    is one row of the block, not a gather; the row major order would read one element per pixel row
+    step apart. Each output is computed the same way in either form (the same loads and the same sums,
+    in the same order), so the bits do not depend on it. When several dims qualify, the one nearest
+    the last output axis."""
+    if len(axes) < 2:
+        return None
+    last = axes[-1]
+    best, size = None, -1
+    for o in k.outputs:
+        for n in ir.walk(o.expr):
+            if not (isinstance(n, Load) and n.is_strided):
+                continue
+            every = [((a,) if isinstance(a, Axis) else a.axes() if isinstance(a, Strided) else ()) for a in n.index]
+            outs = [[x for x in d if x in axes] for d in every]
+            if not any(last in d for d in outs):
+                continue
+            # a dim stepped by a window tap (a pixel: i * stride + u) is no channel; a tap of size 1
+            # (a depthwise convolution's one input channel per output channel) does not count
+            taps = [any(x not in axes and x.size != 1 for x in d) for d in every]
+            cand = [(axes.index(ax[0]), d, ax[0]) for d, ax in enumerate(outs)
+                    if len(ax) == 1 and ax[0] != last and not taps[d]]
+            if not cand:
+                continue
+            n_el = 1
+            for s in n.buffer.shape:
+                n_el *= s if isinstance(s, int) else 1 << 20
+            if n_el > size:
+                _, d, a = max(cand, key=lambda t: t[0])
+                cols = WINDOW_CL_COLS
+                if isinstance(a.size, int):
+                    cols = min(cols, max(1, 1 << (a.size - 1).bit_length()))
+                best, size = (f"st_{n.buffer.name}_{d}", a, cols), n_el
+    return best
+
+
+def _window_body(em, k: Kernel, p: WindowPlan, ctx, shape: str, mask: str) -> None:
+    """The reductions and stores of every output over one block (either form of gen_window)."""
+    tb = _helpers()
+    bound = set(p.axes)
+    for o in k.outputs:
+        for r in _pending(em, [o.expr], bound):
+            _emit_window_reduce(em, r, ctx, bound, shape, mask)
+        val = em.ex(o.expr, ctx)
+        tb._store(em, o, ctx, val, shape, mask, full=False)
 
 
 def gen_window(k: Kernel, p: WindowPlan, opts) -> str:
     """The Triton source of a window kernel: one lane per output element, each reduction unrolled.
+    With a channels last form (WindowPlan.cl) the kernel holds both forms and Triton keeps the one
+    the input's stride selects; the launch grid (prepare) covers both.
 
     Args:
         k: the canonical kernel.
@@ -545,16 +606,40 @@ def gen_window(k: Kernel, p: WindowPlan, opts) -> str:
     em = tb.Emitter(k, opts)
     sig = tb._signature(k, bool(em.checks)) + ["ROWS", "BLOCK: tl.constexpr"]
     head = [tb._jit_line(sig), f"def kern({', '.join(sig)}):"]
+    cl = p.cl if p.cl is not None and p.cl[0] in sig else None
+    if cl is not None:
+        st, ca, cols = cl
+        csz = em.size(ca.size)
+        rest = [a for a in p.axes if a is not ca]
+        shape2 = f"(BLOCK // {cols}, {cols})"
+        em.line(f"if {st} == 1:")
+        em.push()
+        saved = dict(em.values)
+        em.line(f"pcb = tl.program_id(0) // tl.cdiv({csz}, {cols})")
+        em.line(f"ccb = tl.program_id(0) % tl.cdiv({csz}, {cols})")
+        em.line(f"pix = pcb * (BLOCK // {cols}) + tl.arange(0, BLOCK // {cols})")
+        em.line(f"chn = ccb * {cols} + tl.arange(0, {cols})")
+        em.line(f"pm2 = (pix < ROWS // {csz})[:, None]")
+        em.line(f"cm2 = (chn < {csz})[None, :]")
+        em.line("om2 = pm2 & cm2")
+        sub = _flat(em, rest, "pix")
+        idx = {a: em.var(f"({sub[a]})[:, None]", "ix") for a in rest}
+        idx[ca] = em.var("chn[None, :]", "ix")
+        ctx = tb.Ctx({a: (idx[a], "cm2" if a is ca else "pm2") for a in p.axes}, {})
+        _window_body(em, k, p, ctx, shape2, "om2")
+        em.values = saved
+        em.pop()
+        em.line("else:")
+        em.push()
+    saved = dict(em.values)
     em.line("offs = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)")
     em.line("omask = offs < ROWS")
     idx = _flat(em, p.axes, "offs") if p.axes else {}
     ctx = tb.Ctx({a: (idx[a], "omask") for a in p.axes}, {})
-    bound = set(p.axes)
-    for o in k.outputs:
-        for r in _pending(em, [o.expr], bound):
-            _emit_window_reduce(em, r, ctx, bound)
-        val = em.ex(o.expr, ctx)
-        tb._store(em, o, ctx, val, "(BLOCK,)", "omask", full=False)
+    _window_body(em, k, p, ctx, "(BLOCK,)", "omask")
+    em.values = saved
+    if cl is not None:
+        em.pop()
     return "\n".join(head + em.lines)
 
 
@@ -712,6 +797,8 @@ def check_config(p, env, cfg) -> Optional[str]:
             return "conv blocks above 256 or more than 8 stages"
     elif cfg["BLOCK"] > 8192:
         return "BLOCK above 8192"
+    elif getattr(p, "cl", None) is not None and cfg["BLOCK"] < p.cl[2]:
+        return f"BLOCK below the channels last form's {p.cl[2]} columns"
     return None
 
 
@@ -756,7 +843,13 @@ def prepare(module, k: Kernel, p, env, cfg):
     import triton
     if p.kind == "window":
         rows = _prod(p.axes, env)
-        return (module.kern, (triton.cdiv(rows, cfg["BLOCK"]),), [rows],
+        progs = triton.cdiv(rows, cfg["BLOCK"])
+        if getattr(p, "cl", None) is not None:
+            # the channels last form (gen_window) runs blocks of BLOCK // cols pixels by cols channels;
+            # the row major form masks the programs past its own count
+            csz, cols = _sz(p.cl[1].size, env), p.cl[2]
+            progs = max(progs, triton.cdiv(rows // max(1, csz), max(1, cfg["BLOCK"] // cols)) * triton.cdiv(csz, cols))
+        return (module.kern, (progs,), [rows],
                 dict(BLOCK=cfg["BLOCK"], num_warps=cfg["num_warps"]))
     M, N = _prod(p.ms, env), _prod(p.ns, env)
     grid = (triton.cdiv(M, cfg["BM"]) * triton.cdiv(N, cfg["BN"]), _prod(p.batch, env))

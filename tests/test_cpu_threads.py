@@ -89,6 +89,9 @@ def layer():
         return {"layer": numba.threading_layer(), "chosen": None, "serial": None}
 
 mode = sys.argv[1]
+if sys.argv[-1] == "lock":        # cpu_threads.LAUNCH_LOCK forced on, before the first compiled call
+    from truestar.kernel import cpu_threads as _ct
+    _ct.LAUNCH_LOCK = True
 cases = build()
 want = {}
 for name, cp, xs in cases:
@@ -132,7 +135,7 @@ def _run(tmp_path, args, layer=None, extra=None, timeout=900):
     script = tmp_path / "cpu_threads_worker.py"
     script.write_text(WORKER)
     env = {k: v for k, v in os.environ.items()
-           if k not in ("NUMBA_THREADING_LAYER", "NUMBA_THREADING_LAYER_PRIORITY", "TRUESTAR_CPU_LAUNCH_LOCK")}
+           if k not in ("NUMBA_THREADING_LAYER", "NUMBA_THREADING_LAYER_PRIORITY")}
     env["PYTHONPATH"] = os.path.join(ROOT, "src")
     env["NUMBA_NUM_THREADS"] = env.get("NUMBA_NUM_THREADS") or "4"
     if layer is not None:
@@ -195,11 +198,11 @@ def test_the_default_choice_is_a_thread_safe_layer(tmp_path):
 
 
 def test_the_lock_can_be_forced_on_a_thread_safe_layer(tmp_path):
-    """TRUESTAR_CPU_LAUNCH_LOCK=1 serializes on any layer (same bits, no note); the switch is how the
-    lock's cost is measured on a machine with OpenMP or TBB."""
+    """cpu_threads.LAUNCH_LOCK = True serializes on any layer (same bits, no note); the flag is how
+    the lock's cost is measured on a machine with OpenMP or TBB."""
     if not (_loads("omp") or _loads("tbb")):
         pytest.skip("no thread safe layer loads here")
-    res = _run(tmp_path, ["concurrent", "4", "8"], extra={"TRUESTAR_CPU_LAUNCH_LOCK": "1"})
+    res = _run(tmp_path, ["concurrent", "4", "8", "lock"])
     assert not res["errs"] and not res["bad"]
     assert res["state"]["serial"] is True and res["ts1835"] == 0
 
@@ -222,7 +225,7 @@ def test_the_threaded_suite_tests_pass_on_the_layer(node, layer):
     in a fresh process with the layer forced. Fail before on workqueue: rc -6 (SIGABRT)."""
     if not _loads(layer):
         pytest.skip(f"numba's {layer} threading layer does not load here")
-    env = {k: v for k, v in os.environ.items() if k != "TRUESTAR_CPU_LAUNCH_LOCK"}
+    env = dict(os.environ)
     env.update(PYTHONPATH=os.path.join(ROOT, "src") + os.pathsep + HERE, NUMBA_THREADING_LAYER=layer)
     env["NUMBA_NUM_THREADS"] = env.get("NUMBA_NUM_THREADS") or "4"
     r = subprocess.run([sys.executable, "-m", "pytest", "-q", "-p", "no:xdist", "-p", "no:cacheprovider",

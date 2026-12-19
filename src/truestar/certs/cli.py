@@ -10,6 +10,7 @@ from __future__ import annotations
 import json
 import sys
 from typing import Any, Dict
+from ..outflags import add_json_out as _add_json_out
 
 EXIT_USAGE = 2
 
@@ -27,7 +28,7 @@ def add_parser(sub) -> None:
     k.add_argument("--dir", default=None, help="the certificate directory (default proofs/certs of this checkout, "
                                                "else the copy shipped in the package)")
     k.add_argument("--id", action="append", default=[], help="check only this certificate id (repeatable)")
-    k.add_argument("--json", dest="json_path", help="also write the JSON here")
+    _add_json_out(k, help="also write the JSON here")
     k.add_argument("--format", choices=("text", "agent"), default="text",
                    help="text: a report for people; agent: one JSON document on stdout (docs/AGENT_INTERFACE.md)")
 

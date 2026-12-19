@@ -447,7 +447,16 @@ DONE:
 def test_cuda_module_load_and_launch_own_ptx():
     from truestar.runtime import cuda
     d = cuda.device(0)
-    m = d.load_module(_PTX_ADD_ONE)
+    image = _PTX_ADD_ONE.encode() + b"\0"
+    if os.environ.get("CUDA_DISABLE_PTX_JIT") == "1":
+        # the suite runs with the driver JIT off (tests/conftest.py, 05-35): load the pinned
+        # ptxas cubin of the same text, the form Truestar itself ships
+        from truestar.lumen import driver as ldrv, gemm
+        pa = gemm.ptxas()
+        if pa is None:
+            pytest.skip("driver JIT off and no pinned ptxas")
+        image, _ = gemm._assemble(_PTX_ADD_ONE, ldrv.arch(0), pa)
+    m = d.load_module(image)
     f = m.function("ts_add_one")
     a = np.linspace(-3, 3, 1001).astype(np.float32)
     t = T.from_numpy(a, "cuda")

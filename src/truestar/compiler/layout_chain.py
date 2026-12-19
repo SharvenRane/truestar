@@ -21,12 +21,11 @@ Values do not change: every op is a layout op, exact in any dtype; kernels read 
 operands through strides (the attention kernels as well), and a reader that needs unit stride makes
 its own copy as before. Only chains whose source is a stored result (a product, attention or its
 gradient) are rewritten, so no value that kernels compute inline changes its lowering, and a
-chain is rewritten only when the new one is shorter. TRUESTAR_LAYOUT_COMPOSE=0 turns it off.
+chain is rewritten only when the new one is shorter. COMPOSE False turns it off.
 """
 
 from __future__ import annotations
 
-import os
 from typing import Dict, List, Optional, Tuple
 
 import torch
@@ -39,9 +38,18 @@ CHAIN_OPS = frozenset({"reshape", "permute", "select", "slice", "expand"})
 SOURCE_OPS = frozenset({"linear", "matmul", "attention", "attention_grad"})
 
 
+# The rewrites of this module, each exact (layout ops only); False keeps the program's own chains,
+# for the tests that compare the two plans.
+COMPOSE = True             # chains of layout ops composed into shorter ones
+ZERO_CAT_VIEW = True       # merge_zero_cats
+CE_GRAD_CAST = True        # merge_grad_casts
+SOURCE_ORDER = True        # stored outputs in the dim order their readers view
+CAST_ORDER = True          # the same through a cast
+
+
 def enabled() -> bool:
-    """False when ``TRUESTAR_LAYOUT_COMPOSE`` is 0; True otherwise (the default)."""
-    return os.environ.get("TRUESTAR_LAYOUT_COMPOSE", "1") != "0"
+    """COMPOSE (default True)."""
+    return bool(COMPOSE)
 
 
 class _Refused(Exception):
@@ -346,8 +354,8 @@ def compose_layout_chains(prog: Program) -> Program:
 # ----------------------------------------------------------------------------- zero padded sums of one result
 
 def zero_cats_enabled() -> bool:
-    """TRUESTAR_ZERO_CAT_VIEW (default 1): merge_zero_cats runs."""
-    return os.environ.get("TRUESTAR_ZERO_CAT_VIEW", "1") != "0"
+    """ZERO_CAT_VIEW (default True): merge_zero_cats runs."""
+    return bool(ZERO_CAT_VIEW)
 
 
 def _shape_at(shape, size: int) -> Optional[Tuple[int, ...]]:
@@ -535,7 +543,7 @@ def merge_zero_cats(prog: Program) -> Program:
     the kernel that summed the pieces is gone. The sum's entries are 0 + x for the one non zero piece
     of each entry, x with -0.0 as +0.0 (NaN and infinities as they are); the attention backward then
     stores that (``pos_zero``, compiler/attention_bwd.py), so every entry keeps its bits. Taken only
-    when the stacked result has no other reader. TRUESTAR_ZERO_CAT_VIEW=0 turns it off."""
+    when the stacked result has no other reader. ZERO_CAT_VIEW False turns it off."""
     if not zero_cats_enabled():
         return prog
     import dataclasses
@@ -603,8 +611,8 @@ def merge_zero_cats(prog: Program) -> Program:
 # ----------------------------------------------------------------------------- 16 bit gradients of the head
 
 def grad_casts_enabled() -> bool:
-    """TRUESTAR_CE_GRAD_CAST (default 1): merge_grad_casts runs."""
-    return os.environ.get("TRUESTAR_CE_GRAD_CAST", "1") != "0"
+    """CE_GRAD_CAST (default True): merge_grad_casts runs."""
+    return bool(CE_GRAD_CAST)
 
 
 def merge_grad_casts(prog: Program) -> Program:
@@ -614,7 +622,7 @@ def merge_grad_casts(prog: Program) -> Program:
     result rounded to nearest even at its store, the rounding the cast makes, so every gradient keeps
     its bits and the two cast kernels are gone (the Llama step: 0.044 ms). Taken when x is 16 bit and
     each gradient's only reader is a cast to that dtype, neither a program output.
-    TRUESTAR_CE_GRAD_CAST=0 turns it off."""
+    CE_GRAD_CAST False turns it off."""
     if not grad_casts_enabled():
         return prog
     import dataclasses
@@ -664,8 +672,8 @@ _PROBE = 3      # the size a symbolic dim takes in the probe (not 1: a unit dim 
 
 
 def orders_enabled() -> bool:
-    """True unless TRUESTAR_SOURCE_ORDER=0 keeps the plain dim order of stored outputs."""
-    return os.environ.get("TRUESTAR_SOURCE_ORDER", "1") != "0"
+    """True unless SOURCE_ORDER False keeps the plain dim order of stored outputs."""
+    return bool(SOURCE_ORDER)
 
 
 def _concrete(shape) -> Optional[Tuple[int, ...]]:
@@ -727,11 +735,11 @@ def choose_source_orders(prog: Program) -> Program:
     and library step then sees the tensors it saw before, so no launch and no bit changes; only
     copies of entries are gone. An attention block's dq, dk and dv go through select, a merge of B
     with the heads, a transpose and a merge of the heads with D into [S, B, E]: stored [3, S, B, H,
-    D], all of it is views (the torch encoder layer: three 8 MB copies a step). TRUESTAR_SOURCE_ORDER=0
+    D], all of it is views (the torch encoder layer: three 8 MB copies a step). SOURCE_ORDER False
     turns it off."""
     if not orders_enabled():
         return prog
-    cast_orders = os.environ.get("TRUESTAR_CAST_ORDER", "1") != "0"
+    cast_orders = bool(CAST_ORDER)
     import itertools
     import dataclasses
     readers: Dict[int, List[Node]] = {}

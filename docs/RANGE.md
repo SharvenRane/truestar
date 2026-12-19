@@ -20,7 +20,7 @@ the margin in bits, proposes a remedy and verifies the remedy by emulating the t
 ```
 truestar range model.py --target fp16
 truestar range model.py --target webgpu-f16 --format agent      # JSON for coding agents
-truestar range model.py --target ane --headroom 2 --json range.json
+truestar range model.py --target ane --headroom 2 --json-out range.json
 ```
 
 `model.py` defines `get_model()` and `get_inputs()` as for `truestar check`, and optionally

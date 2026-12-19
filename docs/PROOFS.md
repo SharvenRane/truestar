@@ -4,7 +4,7 @@ Truestar's exactness and determinism claims rest on a few small theorems. They a
 in Lean 4 (no `sorry`; the axioms used are Lean's standard `propext`, `Classical.choice` and
 `Quot.sound`, no `native_decide`).
 
-* `proofs/lean/`: Lean core only (no mathlib). T1, T1L, T2, T3, T6, T8 (uniqueness half only), T9, T10, the instantiation at the
+* `proofs/lean/`: Lean core only (no mathlib). T1, T1L, T2, T3, T6, T8 (uniqueness and Garner existence), T9, T10, the instantiation at the
   Python constants, and the cross check executable. T11 is written in the same project; its `lake build`
   is owed (OWED_GPU.md), so it is not machine checked yet.
 * `proofs/lean-analysis/`: needs real numbers, so it uses mathlib (pinned to commit
@@ -211,13 +211,18 @@ keys seen; at the end `o / s` equals the softmax weighted sum of the values exac
 sequence of steps and merges and any choice of the references (the running maximum only avoids
 overflow). In real arithmetic. **Not done:** the rounding bound in terms of the key block width.
 
-## T8: CRT reconstruction (`Crt.lean`)
+## T8: CRT reconstruction (`Crt.lean`, `Garner.lean`)
 
 **Plain words.** For Ozaki scheme II: two integers with the same residues modulo pairwise coprime
 moduli, both in the symmetric range `2|x| < M = prod m_i`, are equal, so any reconstruction that
 returns a value in that range with the right residues returns the exact integer product.
-**Statements.** `crt_dvd`, `crt_unique`, `crt_unique_symm`. **Not done:** the existence half (that
-a given reconstruction formula produces those residues).
+**Statements.** `crt_dvd`, `crt_unique`, `crt_unique_symm`. **Existence** (`Garner.lean`, 0.7): the
+digits `kernel/ozaki2.py` computes (`garner`: `t = c_j mod m_j`, then `t = ((t - v_i) inv_ij) mod m_j`
+for each earlier digit, balanced into the digit) rebuild in `rebuild_ints`'s Horner form to an integer
+with residue `c_j` modulo every `m_j`; the only hypothesis is `m_j | inv_ij m_i - 1`, which
+`inverses` gives. **Statements.** `garner_hits`, `part_horner` (Horner form equals the prefix
+sum), `temp_inv` (the loop invariant `t * pre_i = c - part_i mod m_j`), `bal_range`. **Not done:**
+the window of the rebuilt integer as a theorem (checked numerically by `ozaki2.check_bounds`).
 
 ## T9: fp8 decoders (`Fp8.lean`)
 

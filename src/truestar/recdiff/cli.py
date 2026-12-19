@@ -15,6 +15,7 @@ import os
 import sys
 
 from .._commands import REPRO_DIR
+from ..outflags import add_json_out as _add_json_out
 
 EXIT_OK, EXIT_DIVERGENT, EXIT_USAGE = 0, 1, 2
 
@@ -50,7 +51,7 @@ def add_parsers(sub) -> None:
     d.add_argument("--repro-dir", default=REPRO_DIR, help="where to write the op repro")
     d.add_argument("--no-repro", action="store_true", help="do not write an op repro")
     d.add_argument("--strict", action="store_true", help="exit 1 on precision changes too")
-    d.add_argument("--json", dest="json_path", help="also write the full report as JSON here")
+    _add_json_out(d, help="also write the full report as JSON here")
     d.add_argument("--top", type=int, default=8, help="changed modules to list")
     d.add_argument("--format", choices=("text", "json", "agent"), default="text",
                    help="text: a report for people; json: the report as JSON; agent: one JSON document")
@@ -69,7 +70,7 @@ def add_parsers(sub) -> None:
                    help="compare bits instead of the dtype noise band (same bits builds)")
     s.add_argument("--repro-dir", default=REPRO_DIR, help="where to write the one op repro")
     s.add_argument("--no-repro", action="store_true", help="do not write a one op repro")
-    s.add_argument("--json", dest="json_path", help="also write the full report as JSON here")
+    _add_json_out(s, help="also write the full report as JSON here")
     s.add_argument("--format", choices=("text", "json", "agent"), default="text",
                    help="text: a report for people; json: the report as JSON; agent: one JSON document")
 

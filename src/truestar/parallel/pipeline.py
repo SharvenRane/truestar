@@ -724,9 +724,9 @@ class PipelineStep:
                                time.perf_counter() - t0)
 
 
-def pipeline_step(loss_fn, stages: Sequence[Tuple[str, Any]], optimizer, comm, *, micro_batches: int,
-                  params: str = "p", clip: Optional[float] = None, clip_value: Optional[float] = None,
-                  clip_norm_type: float = 2.0, executor=None, static: Optional[Dict[str, Any]] = None,
+def pipeline_step(loss_fn: Any, stages: Sequence[Tuple[str, Any]], optimizer: Any, comm: Any, *,
+                  micro_batches: int, params: str = "p", clip: Optional[float] = None,
+                  clip_value: Optional[float] = None, clip_norm_type: float = 2.0, executor: Any = None, static: Optional[Dict[str, Any]] = None,
                   data_parallel: int = 1, schedule: str = "1f1b") -> PipelineStep:
     """A pipeline parallel training step over ``len(stages)`` ranks, bitwise the single device accumulated step.
 

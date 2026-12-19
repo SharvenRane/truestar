@@ -22,7 +22,7 @@ Two simulators:
 ``run_schedules`` draws cases from seeds and compares every rank's decoded bits with the single
 process reference (all n units encoded and summed at W = 1 in unit order). The CLI writes its summary:
 
-    python -m truestar.parallel.dsim --seeds 10000 --json results/dist_sim_10000.json
+    python -m truestar.parallel.dsim --seeds 10000 --json-out results/dist_sim_10000.json
 
 Written from the definitions above; no code from another simulator or collective library is used.
 """
@@ -42,6 +42,7 @@ import torch
 
 from . import fixedpoint as fp
 from .transport import Transport, exact_all_reduce
+from ..outflags import add_json_out as _add_json_out
 
 Combine = Callable[[torch.Tensor, torch.Tensor], torch.Tensor]
 PURE_ALGORITHMS = ("ring", "tree", "halving_doubling", "arrival")
@@ -704,7 +705,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     ap.add_argument("--start", type=int, default=0, help="first seed")
     ap.add_argument("--thread-every", type=int, default=10, help="SimTransport schedules every k-th seed (0: none)")
     ap.add_argument("--max-delay-ms", type=float, default=2.0)
-    ap.add_argument("--json", default=None, help="write the summary here")
+    _add_json_out(ap, help="write the summary here", dest="json")
     args = ap.parse_args(argv)
     torch.set_num_threads(1)  # tiny tensors: intra op threads only add contention
     summary = run_schedules(range(args.start, args.start + args.seeds), thread_every=args.thread_every,

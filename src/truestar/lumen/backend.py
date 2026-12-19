@@ -28,6 +28,22 @@ from . import driver, ptx, spec, tile
 from .errors import I32_MAX, LumenError, Unsupported, refuse_over_i32, require_sm80_forms
 
 _modules: Dict[str, "driver.Module"] = {}
+
+
+def _image(text: str, arch: str):
+    """What the driver loads for an E1 kernel (05-35): the cubin of the pinned ptxas (--fmad=false,
+    spill check, fused multiply add audit, disk cached), so no driver JIT decides its machine code;
+    the PTX text only when no pinned ptxas exists (the driver JIT then compiles it, as before).
+    A kernel the assembler step refuses (spills, an unexplained contraction) stays on Triton."""
+    from .gemm import assemble, ptxas
+    if ptxas() is None:
+        stats["driver_jit"] = stats.get("driver_jit", 0) + 1
+        return text
+    try:
+        image, _ = assemble(text, arch)
+    except LumenError as e:
+        raise Unsupported("TS1600", f"assembler step refused the kernel: {e}") from e
+    return image
 _lock = threading.Lock()
 
 stats = {"compiles": 0, "codegen_s": 0.0, "validate_s": 0.0, "jit_s": 0.0}
@@ -222,7 +238,7 @@ class LumenKernel:
         with _lock:
             mod = _modules.get(h)
             if mod is None:
-                mod = driver.Module(text, dev.index or 0)
+                mod = driver.Module(_image(text, arch), dev.index or 0)
                 _modules[h] = mod
         t3 = time.perf_counter()
         stats["compiles"] += 1
@@ -326,9 +342,15 @@ class Routed:
         import torch
         if _chk is not None:
             return self._tk(*args, _chk=_chk, **kwargs)
-        names = [b.name for b in sorted(self._lk.kernel.inputs, key=lambda b: b.name)]
-        got = dict(zip(names, args))
-        got.update(kwargs)
+        # positional inputs bind as the Triton kernel binds them (the kernel's declared input order;
+        # sorting by name swapped them for a kernel declaring y before x: a shape error, or, for two
+        # inputs of one shape, Lumen launched on swapped operands)
+        gather = getattr(self._tk, "_gather", None)
+        if gather is not None:
+            got = gather(args, kwargs)
+        else:
+            got = dict(zip([b.name for b in self._lk.kernel.inputs], args))
+            got.update(kwargs)
         sig = tuple((n, tuple(t.shape), tuple(t.stride()), str(t.dtype), str(t.device))
                     for n, t in sorted(got.items()) if isinstance(t, torch.Tensor))
         ok = self._ok.get(sig)

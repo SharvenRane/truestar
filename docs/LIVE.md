@@ -95,6 +95,24 @@ One check takes 2.62 ms against 0.29 ms for the checked call. Most of it is the 
 of the same inputs measured 0.03 to 0.06 ms, so on a program like this one `clone_inputs=True` is
 the cheaper setting. These are dev numbers from one machine, not a quotable row.
 
+On the ranking GPU, the L40S (2026-12-16, 1500 MHz lock, one run each):
+
+* the same test (dev): unguarded 0.634 ms per call; rate 1: 200 checked, cost 4.08, 3.66 ms per call;
+  rate 0.1: 21 checked, cost 0.42, 0.943 ms; rate 0.01: 1 checked, cost 0.021, 0.632 ms. One check
+  took 2.92 ms against 0.72 ms for the checked call. Detection latency: inline, the flipped call 3 was
+  seen at call 3 (4.6 ms); behind, at call 7 (7.4 ms).
+  [data/owed07/live_l40s_test.json](data/owed07/live_l40s_test.json)
+* the gate script `scripts/bench_check_cost.py` through `bench_run.py` (benchspec QUOTABLE, one run; batch 4096, 5 rounds of 20,
+  outputs bit equal to the unchecked program in every mode): unchecked 0.661 ms; rate 1 3.744 ms
+  (overhead 4.66x); rate 0.1 0.672 ms (+1.6%); rate 0.01 0.670 ms (+1.4%).
+  [data/owed07/check_cost_l40s.json](data/owed07/check_cost_l40s.json)
+* the planned lockstep of a 94M Llama training step, two lanes on the one L40S (dev, `scripts/live_lockstep.py
+  --spawn 2 --same-bits --steps 20 --flip-step 10 --flip-rank 1`): steps 0 to 9 agree, the bit flipped
+  into `blocks.0.attn_norm.weight` on lane 1 at step 10 is refused at step 10 on both lanes (latency 0
+  steps), naming that leaf; `stats.cost` 2.14 and 2.63 per lane.
+  [data/owed07/live_lockstep_94m_l40s.json](data/owed07/live_lockstep_94m_l40s.json) Two GPUs of
+  different vendors are still owed.
+
 ### Fault drills
 
 `with_bit_flip(fn, calls, leaf, index, bit)` wraps a callable so that one bit of one output comes
@@ -165,7 +183,7 @@ local lanes naming the flipped one
   a certified redundancy scheme.
 * A twin on the same lane does not see a fault that repeats on every run of that lane (a broken
   unit computing the same wrong answer twice); a twin on another lane does.
-* Not measured yet: the quotable cost and detection latency on the ranking GPU and the planned lockstep of a 94M Llama
+* Measured on the L40S 2026-12-16 (section "Cost" above): the cost and detection latency and a 94M Llama lockstep on one GPU. Not measured yet: the 94M Llama
   training step on two GPUs of different vendors. The tests are written and owed
   ([OWED_GPU.md](../OWED_GPU.md), "Live checks").
 * Left for an owner decision, not built: making any check beyond the first call a default ("Checking

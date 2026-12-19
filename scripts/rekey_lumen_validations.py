@@ -37,7 +37,9 @@ import tempfile
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.join(ROOT, "src"))
+sys.path.insert(0, os.path.join(ROOT, "scripts"))
 
+import lumen_archs  # noqa: E402
 from truestar.lumen import gemm, gemm_f32 as g  # noqa: E402
 
 SHIPPED = gemm.SHIPPED
@@ -100,10 +102,13 @@ def key(tag: str, proof: str, text: str) -> str:
     return hashlib.sha256(f"{tag}|{proof}|".encode() + text.encode()).hexdigest()[:40]
 
 
-def shipped_entries(directory: str = SHIPPED):
+def shipped_entries(directory: str = SHIPPED, arch: str = None):
+    """{key: entry} of the validations in ``directory``; with ``arch``, without those the arch record
+    (lumen_archs) lists under another arch (their PTX targets that arch, no ``arch`` build has it)."""
     out = {}
+    other = lumen_archs.of_other_archs(directory, arch) if arch is not None else set()
     for f in sorted(os.listdir(directory)):
-        if f.startswith("v_") and f.endswith(".json"):
+        if f.startswith("v_") and f.endswith(".json") and f[2:-5] not in other:
             with open(os.path.join(directory, f)) as fh:
                 out[f[2:-5]] = json.load(fh)
     return out
@@ -112,7 +117,7 @@ def shipped_entries(directory: str = SHIPPED):
 def match(old_proof: str, arch: str, directory: str = SHIPPED):
     """{shipped key: (unit, tag, text)} for the shipped keys made under ``old_proof``, and the
     shipped keys that match no build."""
-    want = shipped_entries(directory)
+    want = shipped_entries(directory, arch)
     found = {}
     for unit, tag, text in builds(arch):
         k = key(tag, old_proof, text)
@@ -166,14 +171,14 @@ def main(argv=None) -> int:
     a = ap.parse_args(argv)
     if a.check:
         missing = check(a.arch, a.dir)
-        n = len(shipped_entries(a.dir))
+        n = len(shipped_entries(a.dir, a.arch))
         print(f"{n - len(missing)} of {n} shipped validations carry this tree's key"
               + ("" if not missing else f"; stale, first: {missing[:3]}"))
         return 1 if missing else 0
     old = a.old_id or old_proof_key(*a.old_from)
     gemm._VALIDATOR_ID = None
     new = gemm._validator_id()
-    shipped = shipped_entries(a.dir)
+    shipped = shipped_entries(a.dir, a.arch)
     found, missing = match(old, a.arch, a.dir)
     print(f"old proof key {old}, new {new}: {len(found)} of {len(shipped)} shipped keys matched")
     if missing:
@@ -197,6 +202,12 @@ def main(argv=None) -> int:
     for k, (nk, body) in out.items():
         with open(os.path.join(a.dir, f"v_{nk}.json"), "wb") as f:
             f.write(json.dumps(body, default=str).encode())
+    record = lumen_archs.read(a.dir)
+    if record:
+        for other in record.values():
+            other.difference_update(out)
+        record[a.arch] = record.get(a.arch, set()) | {nk for nk, _ in out.values()}
+        lumen_archs.write(a.dir, record)
     print(f"rekeyed {len(out)} entries: each validated again on the CPU under {new}, verdict and info the shipped ones")
     return 0
 

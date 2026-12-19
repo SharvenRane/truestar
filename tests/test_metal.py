@@ -457,14 +457,14 @@ def test_attention_shape_matches_float64(S, D, causal, group, monkeypatch):
     dims above the group size (several accumulators per thread), causal and full; bitwise equal run
     to run."""
     monkeypatch.delenv("TRUESTAR_METAL_ATTENTION", raising=False)
-    monkeypatch.delenv("TRUESTAR_METAL_ATT_GROUP", raising=False)
+    monkeypatch.setattr("truestar.kernel.metal_backend.ATT_GROUP_PICK", None)
     if group == "simd16":
         monkeypatch.setenv("TRUESTAR_METAL_ATTENTION", "simd")
-        monkeypatch.setenv("TRUESTAR_METAL_ATT_TILE", "16")
+        monkeypatch.setattr("truestar.kernel.metal_backend.ATT_TILE_PICK", 16)
     elif group in ("loops", "auto", "rows"):
         monkeypatch.setenv("TRUESTAR_METAL_ATTENTION", group)
     else:
-        monkeypatch.setenv("TRUESTAR_METAL_ATT_GROUP", group)
+        monkeypatch.setattr("truestar.kernel.metal_backend.ATT_GROUP_PICK", int(group))
     gr, outs, (B, H, _, _) = attention_graph(S=S, D=D, causal=causal)
     fn = gr.compile(outs, "metal")
     q, k, v = (rnd(B, H, S, D) for _ in range(3))

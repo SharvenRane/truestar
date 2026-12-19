@@ -33,7 +33,7 @@ CPU row for that side runs on the Linux box, where g++ exists:
 and the header names the C++ compiler inductor uses and where it finds Python.h (the OVH box has
 g++ but no python3-dev: tools/ovh_bench_cpu.sh points CPATH at a CPython 3.12 include directory).
 
-``--ab`` compiles each case twice more with ``TRUESTAR_CPU_TILE=0`` (the loop nests of the
+``--ab`` compiles each case twice more with ``kernel.cpu_backend.TILE`` off (the loop nests of the
 previous CPU code generation, launched through the kernel layer's name keyed path as before) and
 times it in the same rounds.
 """
@@ -90,15 +90,13 @@ SETUP = {}   # arm: seconds from compile to the end of the checked first call
 
 def _compile_ts(prog, tile: bool):
     from truestar.compiler import compile_program
-    old = os.environ.get("TRUESTAR_CPU_TILE")
-    os.environ["TRUESTAR_CPU_TILE"] = "1" if tile else "0"
+    from truestar.kernel import cpu_backend
+    old = cpu_backend.TILE
+    cpu_backend.TILE = tile
     try:
         cp = compile_program(prog, "cpu", "float32")
     finally:
-        if old is None:
-            os.environ.pop("TRUESTAR_CPU_TILE", None)
-        else:
-            os.environ["TRUESTAR_CPU_TILE"] = old
+        cpu_backend.TILE = old
     return cp
 
 
@@ -239,8 +237,9 @@ def case_mlp_train(ab):
         arms["torch.compile"] = f"{type(e).__name__}: {str(e).splitlines()[0][:80] if str(e) else ''}"
     refs = None
     for tile in ([False, True] if ab else [True]):
-        old = os.environ.get("TRUESTAR_CPU_TILE")
-        os.environ["TRUESTAR_CPU_TILE"] = "1" if tile else "0"
+        from truestar.kernel import cpu_backend
+        old = cpu_backend.TILE
+        cpu_backend.TILE = tile
         t0 = time.perf_counter()
         try:
             step = truestar.train_step(loss, optim.AdamW(lr=1e-3, weight_decay=0.01),
@@ -249,10 +248,7 @@ def case_mlp_train(ab):
             st1, r = step(st, x, y)        # first call: compiled and checked against float64
             SETUP["truestar" if tile else "truestar (old kernels)"] = time.perf_counter() - t0
         finally:
-            if old is None:
-                os.environ.pop("TRUESTAR_CPU_TILE", None)
-            else:
-                os.environ["TRUESTAR_CPU_TILE"] = old
+            cpu_backend.TILE = old
         # the timed call always restarts from the same state, so every call computes the same step
         arms["truestar" if tile else "truestar (old kernels)"] = _arm(lambda step=step, st=st: step(st, x, y), tile)
     return f"batch {B}, {D}-{H}-{H}-{C}, AdamW", arms, refs

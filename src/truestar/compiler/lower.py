@@ -479,12 +479,21 @@ for _op in UNARY:
 def _cast_rule(L, node):
     """Every float value is computed in the executor's one precision, so a cast to float32, float64 or
     the executor's own dtype is a copy; a bool or integer source becomes its number (integers exact
-    up to 2^24 in float32). A cast that rounds to another 16 bit dtype, or to an integer or bool
-    result, is not a kernel (it takes the fallback)."""
+    up to 2^24 in float32). A cast to float8 E4M3 FN is torch's rounding in the kernel. A cast that
+    rounds to another 16 bit dtype, or to an integer or bool result, is not a kernel (it takes the
+    fallback)."""
     x = L.operand(node.inputs[0])
     to = node.output.type.dtype
     if not to.is_floating_point:
         raise NotLowerable("a cast to an integer or bool dtype has no kernel type")
+    if to == torch.float8_e4m3fn:
+        # a model's cast to float8 E4M3 FN (Kolibri 1.1's indexer): torch's rounding bit for bit
+        # (kir.rnd, ir.EXACT_ROUND_OPS), which the float64 references compute too. The operand is
+        # stored first, so the rounding reads the float32 bits the cast reads in torch
+        if x.kind == "f" and not x.leaf:
+            x.force_mat = True
+        return L.pointwise(L.new(L.shape_of(node.output), "f",
+                                 lambda idx, lo: kir.rnd(_num(lo(x, idx), x.kind), "float8_e4m3fn"), (x,), node=node))
     if torch.finfo(to).bits < 32 and to != L.opts.torch_dtype:
         # the reference rounds through 16 bit dtypes; a copy in the working precision would not
         raise NotLowerable(f"a cast to {to} rounds, and the executor computes in {L.opts.dtype}")
@@ -817,7 +826,12 @@ def _softmax(L, node):
 @rule("log_softmax")
 def _log_softmax(L, node):
     """x - m - log(sum(exp(x - m))) with m the max along the dim: the reference's stable form, one
-    kernel with two reductions (a training program's cross entropy reads it)."""
+    kernel (a training program's cross entropy reads it). The entry that is its row's maximum while
+    the row's sum is below 2 (it holds more than half the mass) is -log1p(rest) instead, rest the sum
+    over the entries below the maximum, a third reduction: log(sum) is 0 once 1 + rest rounds to 1,
+    so the loss and, through -expm1(y), the target's gradient were 0 (softmax_stable.py). log1p is
+    log(w), w = 1 + rest, with one Newton step on expm1(L) = rest (exact where w rounds to 1). Every
+    other entry is the two reduction form, the same bits."""
     x = L.operand(node.inputs[0])
     if x.kind != "f" or not x.shape:
         raise NotLowerable("log_softmax needs a float tensor with at least one dim")
@@ -831,10 +845,17 @@ def _log_softmax(L, node):
             ix[a] = ax
             return lo(x, tuple(ix))
 
-        r1, r2 = K.axis(f"r{lid}m", size), K.axis(f"r{lid}s", size)
+        r1, r2, r3 = K.axis(f"r{lid}m", size), K.axis(f"r{lid}s", size), K.axis(f"r{lid}r", size)
         m = kir.Reduce("max", r1, at(r1))
         total = kir.Reduce("sum", r2, K.exp(at(r2) - m))
-        return (lo(x, idx) - m) - kir.Unary("log", total)
+        xi = lo(x, idx)
+        old = (xi - m) - kir.Unary("log", total)
+        rest = kir.Reduce("sum", r3, K.where(K.eq(at(r3), m), 0.0, K.exp(at(r3) - m)))
+        w = rest + 1.0
+        l0 = kir.Unary("log", w)
+        l1 = l0 - (kir.Unary("expm1", l0) - rest) / w
+        lone = kir.Binary("and", K.eq(xi, m), kir.Binary("lt", total, 2.0))
+        return K.where(lone, (xi - m) - l1, old)
 
     return L.new(x.shape, "f", fn, (x,), heavy=True, node=node)
 
@@ -863,7 +884,7 @@ def _dot_rounded(*operands):
     float64 check's rounded run and error model. Loads and exact selects are left as they are. A fused
     rotary attention with large scores was otherwise judged against an unrounded query and failed its
     first call check (12-02, a float16 EXL2 model's B 1 prefill: 0.00311 > 0.003)."""
-    dts = {n.buffer.dtype for x in operands for n in kir.walk(x) if isinstance(n, kir.Load)}
+    dts = {n.buffer.dtype for x in operands for n in kir.walk(x) if isinstance(n, kir.Load) and n.buffer.dtype in kir.DTYPES}
     if len(dts) != 1 or next(iter(dts)) not in kir.ROUND_OPS.values():
         return operands
     dt = next(iter(dts))
@@ -1119,6 +1140,14 @@ def _attention(L, node):
     causal = bool(node.attrs.get("is_causal", False))
     lid = len(L.lvs)
     nb = len(batch)
+    # a boolean mask: each query row's first live key and last live key + 1, values of their own over
+    # the mask's rows (mask_live_ranges). The scores also require first <= j < last + 1, which the mask
+    # already implies, so the scores are the same numbers; the GPU attention kernel reads the two
+    # values to walk only the key blocks its rows' ranges cover (triton_backend._dyn_bounds), and the
+    # interior runs to skip the mask load inside them (_dyn_inner)
+    ranges = _shared_mask_scan(L, node, mask, q, k) if mask is not None and mask.kind == "b" else None
+    if ranges is None and mask is not None and mask.kind == "b":
+        ranges = mask_live_ranges(L, node, mask, runs=isinstance(e, int) and e <= MASK_RUNS_MAX_HEAD)
 
     def scores(idx, lo):
         c = K.axis(f"r{lid}", e)
@@ -1135,11 +1164,20 @@ def _attention(L, node):
         if causal:
             s = K.where(_index_expr(idx[-1]) <= _index_expr(idx[-2]), s, K.NEG_INF)
         if mask is not None:
-            m = lo(mask, bidx(mask.shape, s_shape, idx))
+            mi = bidx(mask.shape, s_shape, idx)
+            m = lo(mask, mi)
+            j = _index_expr(idx[-1])
+            if ranges is not None and len(ranges) == 4:
+                # m or a key of the row's interior run: the same truth value (every key of the run is
+                # live), which tells the kernel the blocks inside every row's run need no mask load
+                m = m | ((j >= lo(ranges[2], mi[:-1])) & (j < lo(ranges[3], mi[:-1])))
             s = K.where(m, s, K.NEG_INF) if mask.kind == "b" else s + m
+            if ranges is not None:
+                s = K.where((j >= lo(ranges[0], mi[:-1])) & (j < lo(ranges[1], mi[:-1])), s, K.NEG_INF)
         return s
 
-    s_lv = L.new(s_shape, "f", scores, (q, k) + (() if mask is None else (mask,)), heavy=True, node=node)
+    s_lv = L.new(s_shape, "f", scores, (q, k) + (() if mask is None else (mask,)) + tuple(ranges or ()),
+                 heavy=True, node=node)
     s_lv.contract = True
     w_lv = _softmax_lv(L, node, s_lv, len(s_shape) - 1)
     heads = [d for d in (e, v.shape[-1])]
@@ -1149,16 +1187,143 @@ def _attention(L, node):
     if mask is None and not s_lv.force_mat:
         L.attention_scores[out.id] = s_lv      # for a log sum exp output of the same kernel (request_lse)
     if mask is not None and node.attrs.get("masked_rows") == "zero":
-        if s_lv.force_mat:      # the scores are stored anyway: the select reads them
+        if s_lv.force_mat or L.opts.device == "cpu":
+            # the scores are stored anyway (forced, or on the CPU, which has no fused attention
+            # kernel: the softmax reads them from memory): the select reads the same buffer. A value
+            # of its own would compute and store every score a second time (the S7 CPU decode step:
+            # 13 us of its 0.73 ms per layer, 2026-12-16)
             s_dead = s_lv
         else:
             # the same scores as a value of their own, read by the select only: fused, the kernel is
             # one attention shape with the select as its epilogue (a second reader of s_lv would
             # store the scores); alone, each value is a kernel of its own as the rule requires
-            s_dead = L.new(s_shape, "f", scores, (q, k, mask), heavy=True, node=node)
+            s_dead = L.new(s_shape, "f", scores, (q, k, mask) + tuple(ranges or ()), heavy=True, node=node)
             s_dead.contract = True
         out = _dead_rows_zero(L, node, s_dead, out)
+        if ranges is not None and not s_lv.force_mat:
+            # the masked backward takes the forward's log sum exp too (request_lse): a row with no
+            # live key has -inf there, and the backward gives it no probability at all
+            L.attention_scores[out.id] = s_lv
     return out
+
+
+# Masks whose live ranges the attention scores read (mask_live_ranges). False keeps the dense masked
+# scores of before: every key block of every row is visited (a measurement hook for the bitwise test
+# against that path and the before and after timing, not an environment switch).
+MASK_RANGES = True
+# Head dims up to this one also take the rows' interior runs (mask_live_ranges ``runs``): one more pass
+# over the mask (the live count) buys mask free key blocks in the forward. Measured 2026-12-09 on an
+# L40S at 1500 MHz, forward and backward step: head dim 64 at 4096 keys 3.301 to 3.224 ms (window
+# mask) and 2.365 to 2.312 (document mask); head dim 128 at 8192 keys the count pass alone took 0.19 ms
+# (a mask larger than the L2 cache) against 0.06 ms the forward kernel saved.
+# A function of the head dim only; the scores are the same numbers either way.
+MASK_RUNS_MAX_HEAD = 64
+# Boolean leaves read by CUDA kernels as uint8 views (Lowering.bool_bytes), as the 32 bit words that
+# hold the bytes (triton_backend Emitter.load: an 8 bit load changed the attention dots' operand
+# packing and so a few outputs' bits). False keeps the float copy (a measurement hook for the before
+# and after timing and the bitwise tests, not an environment switch).
+BOOL_BYTES = True
+
+
+# One scan of a boolean mask leaf shared by the attention forward and its backward on CUDA
+# (_shared_mask_scan). False keeps the forward's own range reductions (a measurement hook for the
+# before and after timing and the bitwise tests, not an environment switch).
+MASK_SCAN = True
+_SCAN_NAMES = ("lo", "hi", "ilo", "ihi", "clo", "chi", "cilo", "cihi")
+
+
+def _shared_mask_scan(L: "Lowering", node: Node, mask: LV, q: LV, k: LV):
+    """The four row range values of ``mask_live_ranges`` (first, last + 1, the interior run) as int32
+    arrays a library step makes (runtime.MaskScanStep, attention_bwd.mask_scan) with the column
+    ranges the backward needs, in one read of the mask: for a boolean mask leaf of [T, T] or
+    [B or 1, H or 1, T, T] on CUDA, when the program also has this attention's backward
+    (``attention_grad`` of the same q, k, v, mask and causal flag) and the head dim is one the
+    backward's Triton kernels take. Before, the forward computed its ranges as reductions over the
+    mask and the backward scanned it again: on an L40S at [2, 8, 8192, 128] under a window mask the
+    reductions took 0.21 ms and the backward's scan 0.16 ms of a 3.4 ms step. The interior runs
+    come at any head dim (no count pass of their own). The scan keeps j <= i under the causal flag,
+    which the scores require anyway, so the scores are the same numbers. None: not taken."""
+    from .attention_bwd import BWD_MAX_HEAD
+    if not MASK_SCAN or not mask.leaf or mask.const is not None or L.opts.device != "cuda" \
+            or L.opts.platform == "rocm" or mask.shape is None or q.shape is None or k.shape is None:
+        return None
+    ms = mask.shape
+    if len(ms) not in (2, 4) or (len(ms) == 4 and len(q.shape) != 4) or not all(isinstance(d, int) for d in ms):
+        return None
+    n, e = ms[-1], q.shape[-1]
+    if n >= 1 << 24 or ms[-2] != n or q.shape[-2] != n or k.shape[-2] != n or not isinstance(e, int) \
+            or e > BWD_MAX_HEAD:
+        return None
+    causal = bool(node.attrs.get("is_causal", False))
+    grads = [g for g in L.prog.nodes if g.op == "attention_grad" and len(g.inputs) > 5
+             and g.inputs[5] is node.inputs[3] and all(a is b for a, b in zip(g.inputs[:3], node.inputs[:3]))
+             and bool(g.attrs.get("is_causal", False)) == causal]
+    if not grads:
+        return None
+    key = (id(node.inputs[3]), causal)
+    hit = L.mask_scans.get(key)
+    if hit is None:
+        lvs = []
+        for nm in _SCAN_NAMES:
+            lv = LV(len(L.lvs), tuple(ms[:-1]), "f", leaf=True, pos=L.tick(), name=f"{mask.name}.{nm}")
+            lv.fdtype = "int32"
+            lv.slot = lv.kslot = L.slot()
+            L.lvs.append(lv)
+            lvs.append(lv)
+        hit = L.mask_scans[key] = (mask, causal, lvs)
+    for g in grads:
+        L.grad_scans[id(g)] = key
+    return tuple(hit[2][:4])
+
+
+def mask_live_ranges(L: "Lowering", node: Node, mask: LV, runs: bool = True):
+    """(first, last + 1) of each row of a boolean attention mask, over the mask's own leading dims
+    and rows: first = min over keys j of where(mask, j, N), last + 1 = max of where(mask, j + 1, 0)
+    (N, 0 for a row with no live key). Integer values (stored as float32: exact below 2^24 keys),
+    each a reduction of its own, read by the scores at the row's index. None when off
+    (``MASK_RANGES``), for a symbolic key count or one past 2^24. Then the row's interior run:
+    (first, last + 1) again when every key of [first, last + 1) is live (the live count is
+    last + 1 - first), else (N, 0); the keys where the mask is known true without reading it
+    (triton_backend._dyn_inner). ``runs`` False leaves the runs out (two values, not four)."""
+    n = mask.shape[-1] if mask.shape else None
+    if not MASK_RANGES or len(mask.shape) < 2 or not isinstance(n, int) or n >= 1 << 24:
+        return None
+    lid = len(L.lvs)
+
+    def first(idx, lo):
+        r = K.axis(f"r{lid}f", n)
+        return kir.Reduce("min", r, K.where(lo(mask, tuple(idx) + (r,)), kir.Index(r), float(n)))
+
+    def last(idx, lo):
+        r = K.axis(f"r{lid}l", n)
+        return kir.Reduce("max", r, K.where(lo(mask, tuple(idx) + (r,)), kir.Index(r) + 1.0, 0.0))
+
+    def count(idx, lo):
+        r = K.axis(f"r{lid}c", n)
+        return kir.Reduce("sum", r, K.where(lo(mask, tuple(idx) + (r,)), 1.0, 0.0))
+
+    shape = tuple(mask.shape[:-1])
+    out = (L.new(shape, "f", first, (mask,), heavy=True, node=node),
+           L.new(shape, "f", last, (mask,), heavy=True, node=node))
+    if not runs:
+        for x in out:       # stored in float32 (exact integers): the attention kernel loads them
+            x.force_mat = True
+            x.fdtype = "float32"
+        return out
+    cnt = L.new(shape, "f", count, (mask,), heavy=True, node=node)
+
+    def whole(idx, lo):
+        a, b, c = lo(out[0], tuple(idx)), lo(out[1], tuple(idx)), lo(cnt, tuple(idx))
+        return K.ne(c, 0.0) & K.eq(c, b - a)
+
+    inner = (L.new(shape, "f", lambda idx, lo: K.where(whole(idx, lo), lo(out[0], tuple(idx)), float(n)),
+                   (out[0], out[1], cnt), node=node),
+             L.new(shape, "f", lambda idx, lo: K.where(whole(idx, lo), lo(out[1], tuple(idx)), 0.0),
+                   (out[0], out[1], cnt), node=node))
+    for x in out + (cnt,) + inner:   # stored in float32 (exact integers): the attention kernel loads them
+        x.force_mat = True
+        x.fdtype = "float32"
+    return out + inner
 
 
 def _dead_rows_zero(L: "Lowering", node: Node, s_lv: LV, out: LV) -> LV:
@@ -1379,6 +1544,33 @@ class KernelSpec:
 
 
 MULTI_OUTPUT_MAX = 8      # most outputs one fused kernel writes (an optimizer update writes 2 to 4)
+# Fewest summed terms (K) from which a half precision weight gradient product keeps its own kernel and
+# its optimizer update runs after it (Lowering._wgrad_long_k); 0 never.
+WGRAD_FUSE_MAX_K = 16384
+# A float32 CPU program's 3 x 3 convs read their padded input from the kernel that computes it
+# (Lowering._pad_feeds); False keeps each conv's own padded copy (the same bits, for timing).
+CPU_PAD_FEED = True
+# The LayerNorm row program joins (Lowering.ARCH_MEASURED): "auto" on the GPUs they were measured
+# faster on, "on" everywhere, "off" nowhere (the same bits either way; a measurement hook).
+ROW_JOINS = "auto"
+# Kernel formation choices with the same bits either way, kept as hooks for the tests that compare
+# them ("0" off; "all" also forms them on the CPU backend, for tests without a GPU; ROW_OUTPUTS
+# "update" also joins a gradient's row values to its optimizer update, measured slower).
+VIEW_FUSION = "1"
+ROW_OUTPUTS = "1"
+MULTI_OUTPUT = "1"
+WGRAD_UPDATE = "1"         # the optimizer update in the weight gradient kernel's epilogue
+CONV_TAIL = "1"            # a conv weight's update applied in its gradient's last pass
+VIEW_STORE = True          # a permute or reshape chain stored by the kernel that computes it
+RECOMPUTE_CHEAP = True     # cheap elementwise values recomputed in each reader (GPU)
+
+
+def wgrad_fuse_max_k() -> int:
+    """WGRAD_FUSE_MAX_K: from this K a 16 bit weight gradient product and its update run as two
+    kernels (Lowering._wgrad_long_k); 0 keeps every update in the product's epilogue (the 0.5 rule)."""
+    return int(WGRAD_FUSE_MAX_K)
+
+
 # the smallest weight gradient (elements) whose row reductions join its kernel (_monitor_rows_in):
 # 128 tiles of 128 x 128, about one wave of an L40S. The fold runs one program along K, and a smaller
 # gradient over many tokens wants split K: on an L40S the S1 Llama's 512 x 512 to 1408 x 512 gradients
@@ -1419,6 +1611,10 @@ class Lowering:
         self.attention_scores: Dict[int, LV] = {}   # attention output (lowered value id): its scores
         self.lse_requests: Dict[int, int] = {}      # attention output id: slot asked for its log sum exp
         self.lse_made: set = set()                  # the slots a kernel does write (_fuse)
+        # (mask value id, causal): (mask leaf, causal, the eight int32 range values) of a mask scan
+        # shared by an attention forward and its backward (_shared_mask_scan, runtime.MaskScanStep)
+        self.mask_scans: Dict[Tuple[int, bool], Tuple[LV, bool, List[LV]]] = {}
+        self.grad_scans: Dict[int, Tuple[int, bool]] = {}   # attention_grad node id: its mask scan key
         self.wgrad_heads: set = set()               # group heads whose kernel also computes the weight gradient
         self.conv_wgrad_outs: Dict[int, Any] = {}   # native conv weight gradient (lowered value id): its node
         self.conv_tails: Dict[int, int] = {}        # update group head: the native weight gradient it reads
@@ -1527,10 +1723,10 @@ class Lowering:
         at an index that is not its own: a ``cat`` operand, a ``slice``, ``reshape``, ``permute`` or
         ``expand`` of an elementwise value become index maps inside their reader instead of a stored
         tensor and a layout step, and a value stored only to round it to 16 bits is computed, and
-        rounded, inside its reader. TRUESTAR_VIEW_FUSION=0 turns all of it off (the plan as before);
-        =all also applies it on the CPU backend (tests of the lowering without a GPU). Off with
+        rounded, inside its reader. VIEW_FUSION "0" turns all of it off (the plan as before);
+        "all" also applies it on the CPU backend (tests of the lowering without a GPU). Off with
         compiled in checks: an overflow check sits on the 16 bit store it would remove."""
-        v = os.environ.get("TRUESTAR_VIEW_FUSION", "1").strip().lower()
+        v = str(VIEW_FUSION).strip().lower()
         if v in ("0", "off", "false", "no") or self.opts.checks:
             return False
         if v in ("all", "force"):
@@ -1546,7 +1742,7 @@ class Lowering:
         """Measurement hook: TRUESTAR_FUSE_SKIP names parts of view fusion and of the groupings to
         leave out (comma separated: cat, views, rnd, reduce_inline, reduce_same, reduce_vec, epi_round, rows, rows_same, rowonly_same, rowonly, rowpairs, pairs,
         redpairs, rowbundles, updatebundles, rowreaders, rowcopies, rowsums, wgradbias, rowcasts, castbundles, epireaders,
-        rowloads, normfold, normtwin, foldinline, poolwin, rowchain, rowtail, winrecomp, chanrecomp, actcl, reduce_same16, clrecomp;
+        rowloads, normfold, normtwin, foldinline, poolwin, rowchain, rowtail, winrecomp, chanrecomp, actcl, cotcl, reduce_same16, clrecomp;
         updbundles is the same as updatebundles),
         to find which one a difference comes from (the program record key includes it).
 
@@ -1576,15 +1772,14 @@ class Lowering:
     # on the compute capabilities they were measured faster on. The LayerNorm joins (rowchain, rowtail)
     # took tel's graphed step from 4.458 to 4.355 ms on an A10G (sm_86) and from 1.887 to 1.924 ms on
     # an L40S (sm_89, 2026-12-06: the joined row programs ran slower than the two kernels they
-    # replace). TRUESTAR_ROW_JOINS=1 turns them on everywhere, 0 off everywhere (the program record
+    # replace). ROW_JOINS "on" turns them on everywhere, "off" off everywhere (the program record
     # key holds the GPU's capability and this setting).
     ARCH_MEASURED = {"rowchain": ((8, 6),), "rowtail": ((8, 6),)}
 
     def _joins_measured(self, part: str) -> bool:
-        v = os.environ.get("TRUESTAR_ROW_JOINS", "auto").strip().lower()
-        if v in ("1", "on", "true", "yes"):
+        if ROW_JOINS == "on":
             return True
-        if v in ("0", "off", "false", "no") or self.opts.device != "cuda":
+        if ROW_JOINS == "off" or self.opts.device != "cuda":
             return False
         import torch
         if not torch.cuda.is_available():
@@ -1711,6 +1906,15 @@ class Lowering:
             lv.kslot = self.slot()
         return lv.kslot
 
+    def bool_bytes(self) -> bool:
+        """True when CUDA kernels read a boolean leaf (an input or constant mask) as its bytes, a uint8
+        view of the tensor, instead of a copy cast to the working float dtype (AdapterStep). The copy of
+        an [8192, 8192] attention mask was 0.31 ms of a 3.4 ms training step on an L40S, and kernels
+        then read 2 bytes per entry. NVIDIA only (BOOL_BYTES); the values every kernel computes are the
+        same (a load compared with 0). Not in the cross vendor mode (same_bits): round once kernels take
+        float inputs only (roundonce.check_kernel, TS1091), so the mask keeps its float copy there."""
+        return BOOL_BYTES and self.opts.device == "cuda" and self.opts.platform != "rocm" and not self.opts.same_bits
+
     def kernel_slot(self, lv: LV) -> int:
         """Slot of the form of ``lv`` that kernels load (a float tensor)."""
         if lv.kslot is None:
@@ -1735,6 +1939,12 @@ class Lowering:
             lv: the lowered value the buffer holds.
         """
         dtype = "float32" if lv.kind == "i" else (lv.fdtype or self.opts.dtype) if lv.kind == "f" else self.opts.dtype
+        if dtype == "int32":         # a library step's integers (_shared_mask_scan), loaded as numbers
+            return K.Buffer(f"b{lv.id}", lv.shape or (1,), dtype, 0, False)
+        if lv.kind == "b" and lv.leaf and self.bool_bytes():
+            # a boolean leaf as its bytes (bool_bytes): no float copy, a quarter of the float32 reads
+            return K.Buffer(f"b{lv.id}", lv.shape or (1,), "uint8", 0,
+                            bool(lv.cl_store) and lv.shape is not None and len(lv.shape) == 4)
         # a 16 bit value read in float32 sized vectors by the kernel being built (_same_width_loads)
         vec = 4 if lv.id in self.__dict__.get("_kernel_caps", ()) else 0
         # a channels last activation (LV.cl_store): its memory is [N, H, W, C] (ir.Buffer.cl)
@@ -2742,7 +2952,10 @@ class Lowering:
         if op in HOST_OPS:
             handlers.host(self, node)
             return
-        if op in INT_RESULT_OPS and hasattr(handlers, "int_device") and all(k in "ib" for k in kinds)                 and node.inputs[0] is not None and node.inputs[0].type.rank > 0:
+        if op in INT_RESULT_OPS and hasattr(handlers, "int_device") and all(k in "ib" for k in kinds) \
+                and node.inputs[0] is not None and (node.inputs[0].type.rank > 0 or op == "require"):
+            # a require of one bool (a traced count check, Kolibri 1.1's indexer) too: the host scalar
+            # path takes integer scalars only
             handlers.int_device(self, node)
             return
         if op in ("random", "random_batched") and hasattr(handlers, "random"):
@@ -2760,9 +2973,11 @@ class Lowering:
         if op in INDEX_OPS and hasattr(handlers, "index") and node.inputs[0] is not None                 and node.inputs[0].type.rank > 0:
             handlers.index(self, node)
             return
-        if op == "pad" and hasattr(handlers, "int_device") and kinds[0] in "ib" and node.inputs[0] is not None                 and kind_of(node.inputs[0].type.dtype) != "f":
-            # a bool or integer pad (Gemma 3's image block ids and their mask): the pad rule reads a float
-            # buffer, so it runs on the device by the reference implementation, checked exactly
+        if op in ("pad", "flip") and hasattr(handlers, "int_device") and kinds[0] in "ib" \
+                and node.inputs[0] is not None and kind_of(node.inputs[0].type.dtype) != "f":
+            # a bool or integer pad (Gemma 3's image block ids and their mask) or flip (Kolibri 1.1's
+            # visible mask, flipped to find each row's last document start): the pad and flip rules read
+            # a float buffer, so it runs on the device by the reference implementation, checked exactly
             handlers.int_device(self, node)
             return
         if op in BOOL_ARITH_OPS and hasattr(handlers, "int_device") and kinds == ["b"] \
@@ -2872,9 +3087,9 @@ class Lowering:
         value, at the result's own index: the tensor the copy made (contiguous, the same entries),
         without storing the value in its own order first and copying it (an encoder layer's in_proj
         gradient: its q, k and v parts stacked, then [3, S, B, E] to [S, B, 3E], 25 MB a step).
-        Readers after it see the stored result, as they saw the copy. TRUESTAR_VIEW_STORE=0 turns
+        Readers after it see the stored result, as they saw the copy. VIEW_STORE False turns
         it off."""
-        if os.environ.get("TRUESTAR_VIEW_STORE", "1") == "0" or node.op not in ("permute", "reshape"):
+        if not VIEW_STORE or node.op not in ("permute", "reshape"):
             return False
         chain_ops = ("permute", "reshape")
 
@@ -2926,7 +3141,7 @@ class Lowering:
         return False
 
     def _recompute_on(self) -> bool:
-        return self.opts.device != "cpu" and os.environ.get("TRUESTAR_RECOMPUTE_CHEAP", "1") != "0"
+        return self.opts.device != "cpu" and bool(RECOMPUTE_CHEAP)
 
     def _recomputable_cheap(self, lv: LV, readers: List[LV], mat) -> bool:
         """A cheap elementwise value read by several kernels is computed again in each of them instead
@@ -2937,7 +3152,7 @@ class Lowering:
         kernel go away. Readers that are contractions keep reading a stored value (a prologue in a
         tile loop would be recomputed for every output tile). Each recomputation runs the same
         float32 operations on the same operands, so the result is the same on every run; it is
-        checked against float64 like every kernel. GPU only; TRUESTAR_RECOMPUTE_CHEAP=0 turns it off."""
+        checked against float64 like every kernel. GPU only; RECOMPUTE_CHEAP False turns it off."""
         if not self._recompute_on():
             return False
         if lv.heavy or lv.contract or lv.kind != "f" or not lv.shape:
@@ -3000,6 +3215,7 @@ class Lowering:
         del self.lvs[first:]
         self.attention_scores = {i: s for i, s in self.attention_scores.items() if i < first}
         self.derived_params = [d for d in self.derived_params if d[0].id < first]
+        self.mask_scans = {k_: v_ for k_, v_ in self.mask_scans.items() if v_[2][0].id < first}
         self._pos = pos
         while self.marks and self.marks[-1][0] >= first:   # undo what the failed rule marked
             _, lv_, field_, before = self.marks.pop()
@@ -3187,12 +3403,14 @@ class Lowering:
                 for n in carried.get(a.id, ()):
                     nodes[id(n)] = n
             ordered = sorted(nodes.values(), key=lambda n: self.node_index[id(n)])
-            if root.value is None:
+            if root.value is None and not any(r is root for r in roots or ()):
                 carried[root.id] = ordered
             for r in roots or ():
-                if r.value is None and r is not root:
-                    # a step inside a longer reduction paired with another (_reduction_pairs): its
-                    # own nodes go to its reader's region check, as from a kernel of its own
+                if r.value is None:
+                    # a step inside a longer reduction in a kernel with other outputs (_reduction_pairs,
+                    # _row_bundles: the head too): its own nodes go to its reader's region check, as from a
+                    # kernel of its own. All of the kernel's nodes would make each reader of one output check
+                    # the nodes of the others, and read their operands (two layers' mask ranges, one bundle)
                     own = {}
                     for m in [r] + self.inlined(r, stored):
                         if m.node is not None:
@@ -3228,10 +3446,9 @@ class Lowering:
     # ---- padded feeds: a 3 x 3 conv's padded float64 input stored by the kernel that computes it
     def pad_feeds_on(self) -> bool:
         """Padded feeds (_pad_feeds) are formed for float32 CPU programs with the CPU loop nests on
-        (TRUESTAR_CPU_TILE, the default) and no compiled in checks. TRUESTAR_CPU_PAD_FEED=0 turns
-        them off: each conv makes its padded copy itself, as before."""
-        v = os.environ.get("TRUESTAR_CPU_PAD_FEED", "1").strip().lower()
-        if v in ("0", "off", "false", "no") or self.opts.device != "cpu" or self.opts.dtype != "float32" \
+        (cpu_backend.TILE, the default) and no compiled in checks. CPU_PAD_FEED False turns them
+        off: each conv makes its padded copy itself, as before."""
+        if not CPU_PAD_FEED or self.opts.device != "cpu" or self.opts.dtype != "float32" \
                 or self.opts.checks:
             return False
         from ..kernel import cpu_backend
@@ -3373,9 +3590,9 @@ class Lowering:
     def row_outputs_on(self) -> bool:
         """Kernels with outputs per row next to outputs per element are formed for CUDA programs
         (``Options.row_outputs``; view fusion and kernels with several outputs on), also those
-        compiled with ``recompute=``, whose passes rerun such a kernel whole. TRUESTAR_ROW_OUTPUTS=0 turns them off; =all also forms them on the CPU backend
+        compiled with ``recompute=``, whose passes rerun such a kernel whole. ROW_OUTPUTS "0" turns them off; "all" also forms them on the CPU backend
         (each output keeps its own loop nest there), for tests of the runtime path without a GPU."""
-        v = os.environ.get("TRUESTAR_ROW_OUTPUTS", "1").strip().lower()
+        v = str(ROW_OUTPUTS).strip().lower()
         if v in ("0", "off", "false", "no"):
             return False
         devices = ("cuda", "cpu") if v in ("all", "force") else ("cuda",)
@@ -4169,7 +4386,11 @@ class Lowering:
 
         cands = []
         for h in sorted(mat):
-            if h in absorbed:
+            if h in absorbed or h in self.conv_tails:
+                # a conv tail (_wgrad_groups) runs in its weight gradient's last pass only while its kernel
+                # is exactly the momentum update (runtime.momentum_pattern): one more output, such as
+                # another weight's 16 bit copy (train/step.py _weight_copies), would turn it back into
+                # a kernel of its own
                 continue
             ids, outs = groups.get(h, ([h], [h]))
             lvs = [self.lvs[x] for x in ids]
@@ -4599,12 +4820,15 @@ class Lowering:
         stores those in vectors of 4 (ir.Output.vec, the vector of the float32 stores), when every
         stored row value's own kernel plans with the joined kernel's rows (unit dims aside), reduced
         size and written out form, so its sum keeps its order (TRUESTAR_FUSE_SKIP=rowcasts). And a
-        head with 16 bit loads takes float32 row values that load nothing the head does not (an
-        RMSNorm backward's row sum over its 16 bit incoming gradient, computed in the kernel that
-        reads it, rowonly): the row sum's own kernel has those 16 bit loads too, so both lay the
-        block out alike, when every row value's own kernel plans with the joined kernel's rows,
-        reduced size and written out form (TRUESTAR_FUSE_SKIP=rowloads; the same bits measured on
-        the 8 S1 configs, round 11).
+        head with 16 bit loads and float32 stores only takes float32 row values that load every 16
+        bit tensor the head loads and nothing the head does not (an RMSNorm backward's row sum over
+        its 16 bit incoming gradient, computed in the kernel that reads it, rowonly): the row sum's
+        own kernel has those 16 bit loads too, so both lay the block out alike, when every row
+        value's own kernel plans with the joined kernel's rows, reduced size and written out form
+        (TRUESTAR_FUSE_SKIP=rowloads). A head that stores 16 bits (an RMSNorm forward whose 4 wide
+        store rowcasts left out) or a row value without the head's 16 bit loads does not join: the
+        block would be laid out 8 wide where the row value's own kernel sums 4 wide, other bits
+        (tests/test_update_bundles.py, measured on an A10G and an L40S, 2026-12-16).
 
         The memory passes (``recompute=``) rerun such a kernel whole when they recompute one of its
         outputs: every output is written again with the same bits (recompute.recomputable).
@@ -4641,12 +4865,12 @@ class Lowering:
             head = head_of.get(lid, lid)
             return rowpos.get(head, self.lvs[head].pos)
 
-        # TRUESTAR_ROW_OUTPUTS=update (with TRUESTAR_ROW_FUSION=1): a row value joins a kernel that reads the same tensor even when
+        # ROW_OUTPUTS "update" (with TRUESTAR_ROW_FUSION=1): a row value joins a kernel that reads the same tensor even when
         # no member reads the row value (a gradient's row sums and row flags as outputs of the
         # optimizer update). Measured slower than the default on an RTX 5070 Ti: the update then
         # runs as a row program (12.7 us against 6.7 us pointwise plus 1.7 us for the two row
         # values in a kernel of their own, AdamW over 1408 x 512), so it is off unless asked for.
-        with_updates = os.environ.get("TRUESTAR_ROW_OUTPUTS", "1").strip().lower() == "update"
+        with_updates = str(ROW_OUTPUTS).strip().lower() == "update"
         heads = [lid for lid in roots if head_of.get(lid, lid) == lid]
         for rid in heads:
             r = self.lvs[rid]
@@ -4661,6 +4885,7 @@ class Lowering:
             mine = set().union(*(reads[x] for x in ids))
             cap16: set = set()      # 16 bit members stored 4 wide (rowcasts)
             loose = False           # 16 bit loads the row values' own kernels share (rowloads)
+            narrow: set = set()     # rowloads: the head's 16 bit loads, each row value loads them all
             if not rows_all and not self._float32_only(r, full, mine, self._caps_of(full)):
                 # an RMSNorm forward writes its 16 bit output: stored in vectors of 4 (ir.Output.vec,
                 # the vector of the float32 stores), the block keeps the layout of the row value's
@@ -4671,7 +4896,14 @@ class Lowering:
                     cap16 = set()
                     if self._skip("rowloads") or self.opts.device != "cuda":
                         continue
+                    # rowloads holds for 16 bit LOADS only: a member stored in 16 bits (an RMSNorm
+                    # forward whose 4 wide store rowcasts left out) is stored 8 wide, which lays the
+                    # block out for 8 element vectors where the row value's own kernel, reading
+                    # float32 rows, sums 4 wide (another order; measured on an A10G, 2026-12-16)
+                    if not self._float32_only(r, full, ()):
+                        continue
                     loose = True
+                    narrow = {a for a in mine if self._bytes_per(self.lvs[a], r) == 2}
             big = {a for a in mine if self.lvs[a].shape is not None and tuple(self.lvs[a].shape) == tuple(r.shape)}
             cands = []
             for a in sorted(big):
@@ -4686,7 +4918,8 @@ class Lowering:
                     if (h.fdtype or self.opts.dtype) == "float64":
                         continue
                     if not rows_all and not self._float32_only(r, [h], reads[q], self._caps_of(full + [h])) \
-                            and not (loose and (h.fdtype or self.opts.dtype) == "float32" and reads[q] <= mine):
+                            and not (loose and (h.fdtype or self.opts.dtype) == "float32" and reads[q] <= mine
+                                     and narrow <= reads[q]):
                         continue
                     if q not in mine and not with_updates:
                         continue        # no member reads it: it pairs with its sibling instead (_sibling_pairs)
@@ -4783,10 +5016,17 @@ class Lowering:
         from . import attention_bwd
         return "lse" in inspect.signature(attention_bwd.attention_grad).parameters
 
+    def mask_scan_slots(self, node: Node) -> Optional[List[int]]:
+        """The slots of the eight mask range arrays an ``attention_grad`` node's forward had scanned
+        for it (_shared_mask_scan), or None."""
+        key = self.grad_scans.get(id(node))
+        hit = None if key is None else self.mask_scans.get(key)
+        return None if hit is None else [lv.slot for lv in hit[2]]
+
     def request_lse(self, node: Node) -> Optional[int]:
         """Called for an ``attention_grad(q, k, v, o, do)`` node: when ``o`` is, in this program, the
-        output of the plain attention of the same q, k and v (no mask, the same scale and causal
-        flag), ask that attention's kernel to also store each query row's natural log sum exp, and
+        output of the attention of the same q, k and v (no mask or the same boolean mask, the same
+        scale and causal flag), ask that attention's kernel to also store each query row's natural log sum exp, and
         return the slot it will be in. The backward then skips the pass over all keys that
         recomputes it. None: nothing asked (the backward computes it itself, as before). ``_fuse``
         decides whether the kernel can (``lse_made``); a slot it did not make is dropped."""
@@ -4798,7 +5038,8 @@ class Lowering:
                 or lv.id not in self.attention_scores:
             return None
         fwd = lv.node
-        if any(a is not b for a, b in zip(fwd.inputs[:3], node.inputs[:3])) or fwd.inputs[3] is not None:
+        bmask = node.inputs[5] if len(node.inputs) > 5 else None     # the backward's mask: the forward's own
+        if any(a is not b for a, b in zip(fwd.inputs[:3], node.inputs[:3])) or fwd.inputs[3] is not bmask:
             return None
         if bool(fwd.attrs.get("is_causal", False)) != bool(node.attrs.get("is_causal", False)):
             return None
@@ -4836,12 +5077,12 @@ class Lowering:
     # ---- kernels with several outputs
     def multi_output_on(self) -> bool:
         """Kernels with several outputs are formed for CUDA programs and, with the CPU loop nests
-        on (TRUESTAR_CPU_TILE, the default) and no compiled in checks, for CPU programs, where the
+        on (cpu_backend.TILE, the default) and no compiled in checks, for CPU programs, where the
         outputs share one loop nest (kernel/cpu_backend.py emit_fused: an AdamW update is one pass
-        over the param instead of three). TRUESTAR_MULTI_OUTPUT=0 turns them off: one kernel per
-        stored value, as before; =all also forms them with TRUESTAR_CPU_TILE=0, where each output
+        over the param instead of three). MULTI_OUTPUT "0" turns them off: one kernel per
+        stored value, as before; "all" also forms them with cpu_backend.TILE off, where each output
         keeps its own loop nest."""
-        v = os.environ.get("TRUESTAR_MULTI_OUTPUT", "1").strip().lower()
+        v = str(MULTI_OUTPUT).strip().lower()
         if v in ("0", "off", "false", "no"):
             return False
         if v in ("all", "force"):
@@ -5051,14 +5292,14 @@ class Lowering:
     def wgrad_update_on(self) -> bool:
         """The update of a param runs in the epilogue of the kernel that computes its gradient
         (``_wgrad_groups``) where kernels with several outputs are formed (``multi_output_on``);
-        TRUESTAR_WGRAD_UPDATE=0 turns it off. CUDA only: a Triton kernel computes in float32
+        WGRAD_UPDATE "0" turns it off. CUDA only: a Triton kernel computes in float32
         throughout, so the gradient in a register is the gradient a store and a load give. The CPU
         loops mix widths (a loaded value is float32, a sum or a rounded value float64), so an update
         there would see the gradient in float64 and its bits would change (measured: the second
         AdamW step's first moments). With compiled in checks a 16 bit gradient must stay stored (its
         overflow check sits on that store, _wgrad_groups). Needs the fpstrict stage hook
         (truestar/fpstrict.py), which keeps every multiply and add rounded on its own."""
-        v = os.environ.get("TRUESTAR_WGRAD_UPDATE", "1").strip().lower()
+        v = str(WGRAD_UPDATE).strip().lower()
         if v in ("0", "off", "false", "no") or self.opts.device != "cuda" \
                 or not self.multi_output_on() or self.opts.platform:
             return False
@@ -5432,9 +5673,9 @@ class Lowering:
     def conv_tails_on(self) -> bool:
         """An optimizer update reading a native convolution weight gradient runs right after it, so
         the gradient step can apply it in its last pass (_wgrad_groups, runtime.ConvGradStep);
-        TRUESTAR_CONV_TAIL=0 leaves the update where it was. Same bits: the update's own arithmetic on
+        CONV_TAIL "0" leaves the update where it was. Same bits: the update's own arithmetic on
         the stored gradient's value (conv_bwd.conv_weight_grad_tail)."""
-        v = os.environ.get("TRUESTAR_CONV_TAIL", "1").strip().lower()
+        v = str(CONV_TAIL).strip().lower()
         return v not in ("0", "off", "false", "no") and self.opts.device == "cuda"
 
     def _tail_pattern(self, ids, outs, stored, gid: int) -> bool:
@@ -5471,6 +5712,33 @@ class Lowering:
                         and (old.fdtype or self.opts.dtype) == (lq.fdtype or self.opts.dtype):
                     return old.id
         return None
+
+    def _wgrad_long_k(self, g: "LV") -> bool:
+        """True when the weight gradient product ``g`` keeps a kernel of its own and its update runs
+        after it, instead of the update in its epilogue (``_wgrad_groups``): a half precision product
+        (16 bit operands, tensor core chain) summed over at least ``wgrad_fuse_max_k()`` terms.
+
+        Measured on an L40S at 1500 MHz (PLAN_06 M9, local_agents/DONE_06_L6_M9.md), Llama block
+        AdamW step, 8192 x 2048 weights, K = the tokens: the fused AdamW epilogue holds every tile at
+        64 x 64 (4 warps, 93 to 116 TFLOP/s; the 128 x 128, 8 warp tile with the epilogue took 1.88
+        ms against 0.77 ms for the product alone, 178 TFLOP/s), while the separate update is a fixed
+        0.65 ms memory pass plus a 0.13 ms 16 bit copy. Per MLP weight: K 4096 fused 1.20 to 1.44 ms,
+        apart 1.55; K 8192 fused 2.21 to 2.33, apart 2.30; K 16384 fused 4.26 to 4.37, apart 3.80. The
+        fused product's time grows with K and the update's does not, so from K 16384 the separate
+        kernels are faster (about 1.5 ms a step on three weights). The product's bits are the same
+        either way: a half precision chain sums each output as one chain of tensor core steps in K
+        order whatever its tile (the K block rule of kernel/triton_backend.py), and the update reads
+        the gradient rounded to its declared dtype, the number the fused epilogue computes from
+        (``rnd_inline``)."""
+        node = g.node
+        if node is None or node.op != "matmul":
+            return False
+        a, b = node.inputs[0].type, node.inputs[1].type
+        if a.dtype not in (torch.bfloat16, torch.float16) or b.dtype != a.dtype:
+            return False
+        k = a.shape[-1]
+        lim = wgrad_fuse_max_k()
+        return isinstance(k, int) and lim > 0 and k >= lim
 
     def _wgrad_groups(self, mat, groups, busy=frozenset(), runs_at=None):
         """(groups, positions): ``_output_groups``'s groups, where an update that reads a weight
@@ -5585,6 +5853,8 @@ class Lowering:
             if gid in used or gid in in_group or g.kind != "f" or self._BITS.get(gdt, 0) not in (16, 32) \
                     or gid in self.lse_requests or g.value is None:
                 continue
+            if not tail and self._wgrad_long_k(g):
+                continue            # the product alone runs on its own tile, the update after it
             if not all(early(a) for a in rd - {gid}):
                 continue
             at, inside, seen_all = g.pos, set(ids) | {gid}, True

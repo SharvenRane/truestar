@@ -34,7 +34,7 @@ and a whole attention block are each one kernel.
 | `Dim(size)` | the value of a size (an int, or a symbol bound at call time) |
 | `Index(axis)` | the current index along an axis, as a number |
 | `Load(buffer, index, pad=None)` | element of an input; each index entry is an `Axis`, an `int` (0 for a broadcast dim) or a strided index (below) |
-| `Unary(op, x)` | `neg exp log sqrt rsqrt sigmoid tanh abs not erf cos sin expm1` (`expm1` added 2026-11-24: `np.expm1`, `torch.expm1`, `cpu_math.expm1` in numba (Truestar's own, kernel/cpu_math.py), `libdevice.expm1` in Triton), and `round32` (2026-11-28, section 4b: the rounding of a float32 store; `np.float32` in numba, nothing in a float32 Triton, Metal or Lumen kernel, the identity in the float64 references), and `rnd_bfloat16 rnd_float16` (2026-11-28, below) |
+| `Unary(op, x)` | `neg exp log sqrt rsqrt sigmoid tanh abs not erf cos sin expm1` (`expm1` added 2026-11-24: `np.expm1`, `torch.expm1`, `cpu_math.expm1` in numba (Truestar's own, kernel/cpu_math.py), `libdevice.expm1` in Triton), and `round32` (2026-11-28, section 4b: the rounding of a float32 store; `np.float32` in numba, nothing in a float32 Triton, Metal or Lumen kernel, the identity in the float64 references), and `rnd_bfloat16 rnd_float16` (2026-11-28, below), and `rnd_float8_e4m3fn` (2026-12-16: a model's cast to float8 E4M3 FN and back by the IR's cast rule, nearest even, a finite value past 448 saturates to +-448, an infinity or NaN gives NaN; computed exactly in the float64 references, so it takes no 16 bit tolerance; a helper on the bits in numba and in Triton, added to a kernel's source only where it is used; not on Metal or Lumen tiles) |
 | `Binary(op, a, b)` | `add sub mul div maximum minimum`, comparisons `lt le gt ge eq ne`, logic `and or` |
 | `Where(c, a, b)` | select |
 | `Reduce(op, axis, body)` | `sum max min` of body over axis |
@@ -493,7 +493,7 @@ the check and the copy in one kernel (before the review fix, which stored a clam
 flag was read) an ungraphed step went from 133 to 109 GPU launches and the replayed graph did not
 get faster (745 us with and without); the two kernel form adds one launch per copy and has not
 been timed yet.
-`TRUESTAR_NATIVE_INDEX_COPY=0` keeps the torch step. Tests: tests/test_native_index_copy.py.
+`compiler.gather_native.NATIVE_INDEX_COPY = False` (a test hook) keeps the torch step. Tests: tests/test_native_index_copy.py.
 
 ## 6b. Determinism
 
@@ -611,7 +611,7 @@ been timed yet.
   under a bitwise check (42 and 63 tiles of the 512 x 512 weight were all bitwise equal; launched
   from Python its timings are too compressed to choose tiles, the step profile is the tool), and
   `TRUESTAR_BUCKET_TILES=<file>` lays a JSON table over the built in one. The file can name tiles
-  only, so it cannot change a bit. `TRUESTAR_FROZEN_WALK=0` gives the tiles of before.
+  only, so it cannot change a bit. `kernel.triton_backend.FROZEN_WALK = False` (a measurement hook) gives the tiles of before.
   Folded rows (batch axes folded into M) take none of this: other tiles changed their bits on an
   L4, so until bitwise evidence exists there a deterministic folded contraction has one tile per
   operand class at every row count (`triton_backend.FOLDED_TILE`), no split K, and the table file
@@ -752,6 +752,45 @@ for debugging only.
   terms cancel exactly (one sign first, then the other), where 1% of max(|ref|, 1) is inside that
   worst case. A sum of computed terms (an attention's p times V, which a backend may round to 16 bit
   before the matrix unit) keeps the 16 bit allowance. The lean test keeps the older M.
+* Grid bound of a 16 bit sum (0.6, DUET-146, `verify.GRID_BITS`): beside that M a second one, the
+  smaller of the two sizing the sum. With S the sum of |terms| and 2^F the power of two at or above
+  S (1 + K 2^-22) (1 + 2^-20), every term rounded down or up to a multiple of Q = 2^(F - 24) gives
+  partial sums float32 holds exactly, in any order and any tree of adds. A float32 add is monotone
+  in its operands (round to nearest, toward zero, fused), so the computed sum lies between those two
+  exact sums, as the exact sum does: the error is at most max(A, n Q - A), n the terms off the grid
+  and A the sum of their distances up to it. The proof needs no order and no data assumption, only
+  exact terms: loads of one 16 bit dtype, products of two (exact in float32) and constants on that
+  dtype's grid. The bound is a median 0.037 of the older K 2^-23 S over the probe, so planted sums
+  1% and 3% wrong that passed now fail: 40 false passes of 273 before, 4 after, with 0 false
+  refusals of 7920 software and 1620 matrix unit correct outputs (scripts/checker_sum_sweep.py). The
+  4 left are K 1024 sums of exactly cancelling products, where an offset of 0.01 is inside what a
+  float32 accumulator does there (the largest error of the probe's orders was 0.0155). The matrix
+  unit models (aligned groups) are not covered by the monotone argument: `--parts gridprobe`
+  measures every float32 order and every model against the bound, 0 of 2280 above it. On a GPU
+  (`--parts gpu`, L40S): 0 of 360 float32 accumulators of Truestar's Triton sums above it, 0 of 2520
+  correct outputs refused. A float16 cuBLAS product with torch's default reduced precision reduction
+  adds partial sums in float16, outside these terms, and is refused on cancelling data at K 4096
+  (as bfloat16 already was); with the flag off it passes.
+* GPU false passes by cause (2026-12-10, L40S, `--parts gpuwhy`): 655 of Truestar's wrong outputs
+  passed by the sweep's measure. 224 were the sweep's error: it measured "over the plain
+  tolerance" without the stored dtype, so an element that overflowed to the correctly rounded
+  infinity counted as wrong (184 of them were the correct output bit for bit); measured as
+  check_outputs measures, they are within the tolerance. The other 431 pass the magnitude rescue on
+  rows whose terms cancel or nearly cancel (414) at K 1024 and 4096. 200 of them are below the
+  error of a correct accumulator of the same terms at every element (the GPU's own, five float32
+  orders, five matrix unit models), so no bar that passes those refuses them. A tighter bar was
+  measured: the probabilistic sum bound plus half an ulp of the store refuses 280 of 291 planted
+  outputs that are their sum, but also the L40S's own correct matmul at K 4096 (up to 16 times over
+  it, 78 rows) and the truncating orders (up to 262 times): the tensor cores' truncation grows with
+  K, outside its model. The sound bar is the grid bound, which correct accumulators reach (1.0 of
+  it at K 16); only 30 of the 431 lie between the grid bound and twice it (ACC_MARGIN).
+* An output that is its sum (0.6, `verify._stored_sum_size`): the sized M of a sum inside an
+  expression is ACC_MARGIN (2) times its grid bound B, room for the rounding of the ops above it and
+  of the store. An output whose expression is the sum itself has only the store after it, so its M is
+  B + u (|s| + B) + h over the tolerance: the float32 sum v is within B of the exact sum s, and the
+  store rounds v by at most u |v| + h (u 2^-11 for float16, 2^-8 for bfloat16, 2^-24 for float32; h
+  half the format's smallest spacing). On the L40S this refuses 16 more of Truestar's wrong outputs
+  (431 to 415) with 0 of 2880 correct GPU outputs refused.
 * Tolerance: by the lowest precision among inputs and outputs (`float32` 2e-5, `float16` 2e-3,
   `bfloat16` 1.6e-2, TF32 when allowed 2e-3), times `max(1, log2(longest reduction) / 4)`.
 * float32 dot products use IEEE precision unless `compile(..., allow_tf32=True)`. The kernel

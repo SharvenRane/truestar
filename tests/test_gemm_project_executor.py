@@ -40,6 +40,7 @@ def _contraction_step(cp):
 
 def test_the_default_never_projects(small, monkeypatch):
     monkeypatch.delenv("TRUESTAR_VERIFY", raising=False)
+    monkeypatch.setenv("TRUESTAR_RECHECK", "1")     # each pass checks again (no check receipt reuse)
     prog = _linear_prog()
     xs = _inputs()
     for env in (None, "first"):

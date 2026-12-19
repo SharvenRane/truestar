@@ -19,7 +19,7 @@ A kernel bug that is wrong the same way everywhere gives equal hashes on every r
 |---|---|---|---|
 | planted tail bug: hashes agree on 2 of 2 runs (1 distinct hash); check: cpu DIVERGENT, module fc2, op agreement_demo.tiled_linear.default | forward 1.4 ms; check 1.24 s = 908x one forward | cpu, 1 thread and cpu, 12 threads; torch 2.11.0+cu128; AMD64 Family 26 Model 68 Stepping 0, AuthenticAMD | [cpu_pc_2026-12-08.json](../results/agreement_demo/cpu_pc_2026-12-08.json) |
 | kernel fixed: hashes agree on 2 of 2 runs (1 distinct hash); check: cpu OK | forward 1.5 ms; check 302.1 ms = 208x one forward | cpu, 1 thread and cpu, 12 threads; torch 2.11.0+cu128; AMD64 Family 26 Model 68 Stepping 0, AuthenticAMD | [cpu_pc_fixed_2026-12-08.json](../results/agreement_demo/cpu_pc_fixed_2026-12-08.json) |
-| same demo on a GPU: hash equal to the CPU hash, check refuses on cuda | PENDING | CUDA or ROCm device | PENDING |
+| planted tail bug: hashes agree on 1 of 1 runs (1 distinct hash); check: cuda DIVERGENT, module fc2, op agreement_demo.tiled_linear.default | forward 3.5 ms; check 188.0 ms = 54x one forward | cuda:0 (NVIDIA L40S); torch 2.15.0+cu132; x86_64 | [cuda_l40s_2026-12-16.json](../results/agreement_demo/cuda_l40s_2026-12-16.json) |
 
 ## Installed library sentinel (docs/SENTINEL.md)
 
@@ -28,8 +28,9 @@ The libraries under PyTorch and JAX against float64 on op classes with known sil
 | correctness result | cost beside it | coverage (devices, versions) | measured file |
 |---|---|---|---|
 | installed library within the float64 bound: 31 of 31 cases (bmm, conv2d, gemm, sdpa, softmax, sum; bfloat16, float16, float32, tf32) | one full run 7.78 s | cpu; torch 2.11.0+cu128; AMD64 Family 26 Model 68 Stepping 0, AuthenticAMD | [cpu_pc_2026-12-08.json](../results/sentinel/cpu_pc_2026-12-08.json) |
+| installed library within the float64 bound: 31 of 31 cases (bmm, conv2d, gemm, sdpa, softmax, sum; bfloat16, float16, float32, tf32) | one full run 961.3 ms | cuda; torch 2.15.0+cu132; x86_64 | [cuda_l40s_2026-12-16.json](../results/sentinel/cuda_l40s_2026-12-16.json) |
 | planted library bugs refused: 34 of 34; the closest lands 4.0x over its bound | library calls 635.3 ms in all | cpu | [planted_cpu_pc_2026-12-08.json](../results/sentinel/planted_cpu_pc_2026-12-08.json) |
-| installed library within the float64 bound; planted bugs refused | PENDING | cuda (cuBLAS, cuDNN, flash attention) | PENDING |
+| planted library bugs refused: 34 of 34; the closest lands 4.0x over its bound | library calls 793.4 ms in all | cuda | [planted_cuda_l40s_2026-12-16.json](../results/sentinel/planted_cuda_l40s_2026-12-16.json) |
 | installed library within the float64 bound; planted bugs refused | PENDING | ROCm (hipBLASLt, MIOpen, AOTriton) | PENDING |
 | installed library within the float64 bound; planted bugs refused | PENDING | xla (JAX) | PENDING |
 

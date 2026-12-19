@@ -52,7 +52,7 @@ def kind(key: str) -> str:
     if key.startswith("runtime."):  # deployed artifact runtimes (docs/CONFORM.md)
         if key.endswith(".precision"):
             return PRECISION
-        if key.endswith("adapter"):
+        if key.endswith("adapter") or key == "runtime.cpu":
             return HARDWARE
         return VERSION
     if key in _PRECISION_KEYS:

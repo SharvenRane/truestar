@@ -1,0 +1,35 @@
+{
+ "rates": [],
+ "timing": [
+  {
+   "kind": "normal",
+   "M": 512,
+   "N": 512,
+   "K": 4096,
+   "t_float64_block_s": 0.005102389499995752,
+   "t_int8_rows_s": 0.002136445000076037,
+   "speedup": 2.388261574631762,
+   "out_int8": 1.0,
+   "device": "cuda",
+   "bits_differ": 0,
+   "label": "dev record, not a ranking number"
+  },
+  {
+   "kind": "t2",
+   "M": 512,
+   "N": 512,
+   "K": 4096,
+   "t_float64_block_s": 0.0051046349999523954,
+   "t_int8_rows_s": 0.011952788499968392,
+   "speedup": 0.4270664539881965,
+   "out_int8": 0.00115966796875,
+   "device": "cuda",
+   "bits_differ": 0,
+   "label": "dev record, not a ranking number"
+  }
+ ],
+ "torch": "2.15.0+cu132",
+ "threads": 4,
+ "device": "cuda",
+ "gpu": "NVIDIA L40S"
+}

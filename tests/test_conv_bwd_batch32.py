@@ -38,9 +38,15 @@ F32_DGRAD = {
 
 # weight gradient (per tap kernel), layer key (C, O, KH, KW, stride, OH, OW): (earlier config, new config)
 B16_WGRAD = {
-    (64, 128, 1, 1, 2, 28, 28): ((32, 64, 32, 4, 3, False, False), (32, 64, 64, 4, 3, False, False)),
+    (64, 128, 1, 1, 2, 28, 28): ((32, 64, 64, 4, 3, False, False), (32, 64, 32, 8, 3, True, True)),
     (128, 256, 3, 3, 2, 14, 14): ((64, 64, 64, 4, 3, True, True), (64, 64, 32, 4, 3, True, True)),
-    (128, 256, 1, 1, 2, 14, 14): ((64, 32, 32, 4, 3, False, False), (64, 128, 32, 8, 3, False, False)),
+    (128, 256, 1, 1, 2, 14, 14): ((64, 128, 32, 8, 3, False, False), (64, 64, 32, 4, 3, False, False)),
+    # the "xcl" entries (channels last input, resnet50): earlier = the shape rule's config
+    (64, 256, 1, 1, 1, 56, 56): ((64, 64, 32, 4, 3, True, True), (64, 64, 64, 8, 3, False, True)),
+    (64, 64, 1, 1, 1, 56, 56): ((64, 64, 32, 4, 3, True, True), (32, 64, 64, 8, 3, True, True)),
+    (256, 64, 1, 1, 1, 56, 56): ((64, 64, 32, 4, 3, True, True), (64, 64, 64, 8, 3, True, True)),
+    (256, 128, 1, 1, 1, 56, 56): ((64, 64, 32, 4, 3, True, True), (64, 64, 64, 4, 3, True, True)),
+    (256, 256, 3, 3, 2, 14, 14): ((64, 64, 32, 4, 3, True, True), (128, 128, 64, 8, 3, True, True)),
     (256, 512, 1, 1, 2, 7, 7): ((64, 64, 64, 4, 3, False, False), (64, 64, 32, 8, 3, False, False)),
 }
 
@@ -49,9 +55,7 @@ F32_WGRAD = {
 }
 
 
-def test_bf16_input_grad_table_has_the_batch32_entries(monkeypatch):
-    # FWD_DGRAD_TILES itself: Triton 3.9 and later replace some entries (FWD_DGRAD_TILES_TRITON)
-    monkeypatch.setattr(CB, "_triton_release", lambda: (3, 6))
+def test_bf16_input_grad_table_has_the_batch32_entries():
     for key, (_, new) in B16_DGRAD.items():
         assert CB.fwd_dgrad_config(torch.bfloat16, False, key, key[3], key[4]) == new, key
 

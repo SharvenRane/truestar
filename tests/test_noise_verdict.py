@@ -373,8 +373,8 @@ def test_a_stale_compile_cache_record_reruns_from_the_saved_inputs(device, monke
     st, lst, upd = _step(OPTS["sgd"](), device)
     first = compile_program(st.program, device, "float32", graphs="off")
     first([t.clone() for t in lst], update=upd)              # stores the program record
-    real = CC.load
-    monkeypatch.setattr(CC, "load", lambda key: (lambda r: r and dict(r, outputs="stale"))(real(key)))
+    real = CC.load_sealed     # the replay reads through load_sealed; the seal verdict is kept, the bits are stale
+    monkeypatch.setattr(CC, "load_sealed", lambda key: (lambda r: r and (dict(r[0], outputs="stale"), r[1]))(real(key)))
     cp = compile_program(st.program, device, "float32", graphs="off")
     cp([t.clone() for t in lst], update=upd)
     assert cp.verified and cp.compile_cache.get("code") == "TS1354"

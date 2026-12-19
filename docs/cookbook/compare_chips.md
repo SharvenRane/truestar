@@ -42,6 +42,9 @@ truestar check examples/device_softplus.py --backends cpu,sim:ieee-f16,sim:ane
 truestar check examples/size_cliff.py --backends cpu,sim:ieee-f16,sim:openvino-gpu-f16 --sweep n:512..8192
 ```
 
+Both exit 1, a finding: the softplus model diverges on the float16 profiles, and the sweep names the
+first size where the OpenVINO GPU profile breaks.
+
 Profiles: `sim:ane`, `sim:webgpu-f16`, `sim:mali-fp16`, `sim:neuron-bf16`, `sim:mi350-tf32`,
 `sim:openvino-gpu-f16`, `sim:openvino-npu-f16`, and bit accurate tensor core models such as
 `sim:a100-bf16`, `sim:h100-fp8`, `sim:sm120-fp16` ([DEVICES.md](../DEVICES.md),

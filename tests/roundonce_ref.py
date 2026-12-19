@@ -55,6 +55,14 @@ def _mp_value(name: str, x: float):
         if x == math.inf:
             return math.inf
         return mpmath.expm1(x)
+    if name in ("cos", "sin"):
+        # round once cos and sin are defined for |x| <= 2^24 (roundonce.TRIG_MAX); beyond, and for
+        # +-inf, the round once result is NaN by definition
+        if math.isinf(x) or abs(x) > 2.0 ** 24:
+            return math.nan
+        if name == "sin" and x == 0:
+            return x
+        return mpmath.cos(x) if name == "cos" else mpmath.sin(x)
     raise ValueError(name)
 
 

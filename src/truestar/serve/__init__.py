@@ -7,6 +7,7 @@ chunked prefill (docs/SERVE.md).
 * serve/buckets.py: opt in fixed size decode buckets (declared step row counts, pad rows kept apart).
 * serve/check.py: the guarantee, checked bit for bit, and the float64 check.
 * serve/http.py: the OpenAI compatible HTTP subset (/v1/completions, /v1/chat/completions, /v1/models).
+* serve/receipt.py: a receipt per request, its conditions and their scope from docs/BITS_SCOPE.md.
 """
 
 from .buckets import DecodeBuckets  # noqa: F401

@@ -82,6 +82,9 @@ logged losses before N.
 | both spike, batch N is normal on the checkpoint weights | optimizer (TS694) | the updates since the checkpoint; any step whose learning rate jumped |
 | no spike | none (TS696) | |
 
+`truestar replay` exits 0 when the replay finds no spike (TS696), 1 with any other verdict (the run
+of examples/spike_demo.py gives numerics at step 45), and 2 when the folder cannot be read.
+
 ## Constructed spikes (tests/spike_models.py)
 
 A net that normalizes its input first (a hand written RMS norm, `x * rsqrt(mean(x * x))`), two

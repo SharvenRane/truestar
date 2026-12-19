@@ -141,7 +141,9 @@ def test_a_build_replaces_its_own_stack_and_keeps_every_other(tmp_path):
     assert b.install(str(rec), str(out), str(lout), "triton-3.9.0_cuda-89", "ptxas-12.9.86_sm_89")
     assert _tree(out) == ["triton-3.6.0_cuda-89/STACK.json", "triton-3.6.0_cuda-89/old/entry.json",
                           "triton-3.9.0_cuda-89/STACK.json", "triton-3.9.0_cuda-89/new/entry.json"]
-    assert _tree(lout) == ["ptxas-12.8.93_sm_89/p_old.cubin", "ptxas-12.9.86_sm_89/p_new.cubin", "v_new.json"]
+    assert _tree(lout) == ["VALIDATION_ARCHS.json", "ptxas-12.8.93_sm_89/p_old.cubin", "ptxas-12.9.86_sm_89/p_new.cubin",
+                          "v_new.json"]
+    assert json.loads((lout / "VALIDATION_ARCHS.json").read_text()) == {"sm_89": ["new"]}
 
 
 def test_a_build_refuses_a_recording_of_another_stack(tmp_path):

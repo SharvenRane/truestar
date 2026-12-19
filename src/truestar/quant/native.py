@@ -10,15 +10,19 @@ model's tree holds exactly the checkpoint's codes and scales, never a dequantize
 | ``int8``, ``int8_dyn`` | int8 [N, K] | float32 [N] | | |
 | ``fp8_e4m3:channel`` / ``:tensor``, ``fp8_e5m2:...`` | uint8 [N, K], the FP8 bits | float32 [N] or [1] | | |
 | ``fp8_e4m3:b128`` | uint8 [N, K], the FP8 bits | float32 [ceil(N / 128), K / 128] | | |
+| ``mxfp4`` | uint8 [N, K / 2], two E2M1 codes per byte (input 2i low) | uint8 UE8M0 [N, K / 32] | | |
+| ``nvfp4`` | uint8 [N, K / 2], as mxfp4 | uint8, the E4M3 bits [N, K / 16] | float32 [1], the tensor scale | |
 
 ``ops.quant_linear`` becomes the IR op ``quant_linear``. The reference interpreter computes it in
-float64 from the exactly dequantized weight (and, for the W8A8 formats, the activations rounded by
-the format's own rule): the format's promise, the same as verdict (b) of docs/QUANT.md. On CUDA
+float64 from the exactly dequantized weight (and, for the W8A8 and W4A4 formats, the activations
+rounded by the format's own rule): the format's promise, the same as verdict (b) of docs/QUANT.md.
+NVFP4 has no zero point; its ``qzero`` slot carries the float32 tensor scale. On CUDA
 the compiled program runs the quantized kernel, and the first call of every input shape checks
 that kernel against the exact float64 product of the very operands it read (verdict a, the per
 element bound of ``quant.verify``), raising ``QuantKernelMismatchError`` (TS460 or TS461) on a
-kernel bug. Elsewhere (CPU, or float32 activations, which the kernels do not take) it computes
-the float64 reference and rounds once to the activation dtype.
+kernel bug. Elsewhere (CPU, float32 activations, which the kernels do not take, an FP4 input dim
+that is not a multiple of 128, or NVFP4 below sm_100, where Triton cannot compile its E4M3 scaled
+dot) it computes the float64 reference and rounds once to the activation dtype.
 """
 
 from __future__ import annotations
@@ -30,7 +34,8 @@ import torch
 from . import formats as F
 
 F64 = torch.float64
-SUPPORTED = ("int4", "int8", "int8_dyn", "fp8", "nf4", "affine")
+SUPPORTED = ("int4", "int8", "int8_dyn", "fp8", "nf4", "affine", "mxfp4", "nvfp4")
+FP4 = ("mxfp4", "nvfp4")
 
 
 def split_spec(quant: str) -> Tuple[str, bool]:
@@ -46,10 +51,15 @@ def param_layout(spec: str, n: int, k: int, perm: bool) -> Dict[str, Tuple[Tuple
     """{leaf name: (shape, dtype)} of a quantized linear's packed tensors (no bias)."""
     f = F.parse(spec)
     if f.kind not in SUPPORTED:
-        raise F.FormatError(f"{f.spec}: the native model runs int4, int8, int8_dyn, fp8, nf4 and affine linears")
+        raise F.FormatError(f"{f.spec}: the native model runs int4, int8, int8_dyn, fp8, nf4, affine, mxfp4 "
+                            "and nvfp4 linears")
     if f.group and k % f.group:
         raise F.FormatError(f"{f.spec}: the input dim {k} is not a multiple of {f.group}")
-    if f.kind == "int4":
+    if f.kind in FP4:
+        out = {"qdata": ((n, k // 2), torch.uint8), "qscale": ((n, k // f.group), torch.uint8)}
+        if f.kind == "nvfp4":
+            out["qzero"] = ((1,), torch.float32)
+    elif f.kind == "int4":
         out = {"qdata": ((n, k // 2), torch.uint8), "qscale": ((n, k // f.group), torch.float16)}
         if f.zp:
             out["qzero"] = ((n, k // f.group), torch.uint8)
@@ -76,7 +86,13 @@ def param_layout(spec: str, n: int, k: int, perm: bool) -> Dict[str, Tuple[Tuple
 
 
 def leaves_of(qw: F.QuantWeight) -> Dict[str, torch.Tensor]:
-    """The parameter leaves of an imported or quantized weight (FP8 data as its uint8 bits)."""
+    """The parameter leaves of an imported or quantized weight (FP8 data and NVFP4 block scales as
+    their uint8 bits, the NVFP4 tensor scale in the ``qzero`` slot)."""
+    if qw.fmt.kind in FP4:
+        out = {"qdata": qw.data, "qscale": qw.scale.view(torch.uint8)}
+        if qw.fmt.kind == "nvfp4":
+            out["qzero"] = qw.tensor_scale.to(torch.float32).reshape(1)
+        return out
     out = {"qdata": qw.data.view(torch.uint8) if qw.fmt.kind == "fp8" else qw.data, "qscale": qw.scale}
     if qw.zero is not None:
         out["qzero"] = qw.zero
@@ -91,6 +107,16 @@ def weight_of(spec: str, data: torch.Tensor, scale: torch.Tensor, zero: Optional
     the values are integers and exact float16 or float32 scales, so the casts below are exact)."""
     f = F.parse(spec)
     n = data.shape[0]
+    if f.kind in FP4:
+        k = 2 * data.shape[1]
+        d = data.to(torch.uint8)
+        s = scale.to(torch.uint8)
+        if f.kind == "nvfp4":
+            if zero is None:
+                raise F.FormatError("nvfp4: the tensor scale (the qzero leaf) is missing")
+            return F.QuantWeight(f, (n, k), d, s.view(torch.float8_e4m3fn),
+                                 zero.to(torch.float32).reshape(1))
+        return F.QuantWeight(f, (n, k), d, s)
     if f.kind in ("int4", "nf4"):
         k = 2 * data.shape[1]
         d = data.to(torch.uint8)
@@ -139,6 +165,25 @@ def act_rule(x64: torch.Tensor, fmt: F.Format) -> torch.Tensor:
             s = F.div_f32_rn(x2.abs().amax(dim=1), codec.max_finite).to(F64)[:, None]
         q = torch.where(s > 0, x2 / torch.where(s > 0, s, torch.ones_like(s)), torch.zeros_like(x2))
         return (codec.decode(codec.encode(q)) * s).reshape(shp)
+    if fmt.kind in FP4:
+        # W4A4 (kernels.quant_act_fp4, verify.check_quantizer): MXFP4 E8M0 block scales from the
+        # block amax exactly; NVFP4 a per call float32 tensor scale amax / (448 * 6) correctly
+        # rounded, then E4M3 block scales of amax / 6 over it (the kernel's two float32 divisions
+        # can land on the other side of an E4M3 midpoint, within 2^-21: the end to end check takes
+        # the device's own quantized product at that boundary, Runtime.quant_boundary)
+        G = fmt.group
+        am = x2.abs().view(M, K // G, G).amax(dim=2)
+        if fmt.kind == "nvfp4":
+            ts = F.div_f32_rn(x2.abs().amax().reshape(1), 448.0 * 6.0).to(F64)
+            if float(ts) > 0:
+                bs = F.E4M3.decode(F.E4M3.encode(am / 6.0 / ts)) * ts
+            else:
+                bs = torch.zeros_like(am)
+        else:
+            bs = F.e8m0_decode(F.mx_scale_code(am))
+        sv = bs.repeat_interleave(G, dim=1)
+        q = torch.where(sv > 0, x2 / torch.where(sv > 0, sv, torch.ones_like(sv)), torch.zeros_like(x2))
+        return (F.E2M1.decode(F.E2M1.encode(q)) * sv).reshape(shp)
     raise F.FormatError(f"{fmt.spec}: no native activation rule")
 
 
@@ -149,6 +194,20 @@ def reference(x: torch.Tensor, qw: F.QuantWeight, bias: Optional[torch.Tensor] =
         x64 = act_rule(x64, qw.fmt)
     y = x64 @ qw.dequantize().to(x64.device).T
     return y if bias is None else y + bias.to(F64)
+
+
+def _fp4_kernel(x2: torch.Tensor, qw: F.QuantWeight) -> bool:
+    """False for an FP4 weight the FP4 kernel cannot take here: an input dim that is not a multiple
+    of 128 (the activation quantizer's tile), or NVFP4 below sm_100 (kernels.NVFP4_MIN_CC). True for
+    every other format."""
+    if qw.fmt.kind not in FP4:
+        return True
+    if qw.shape[1] % 128:
+        return False
+    if qw.fmt.kind == "nvfp4":
+        from . import kernels as Q
+        return tuple(torch.cuda.get_device_capability(x2.device)) >= tuple(Q.NVFP4_MIN_CC)
+    return True
 
 
 class _Checked:
@@ -173,7 +232,7 @@ def run(x: torch.Tensor, qw: F.QuantWeight, bias: Optional[torch.Tensor] = None,
         hb = None if bias is None else bias.cpu()
         y = reference(x2.cpu(), qw.to("cpu"), hb).to(x.dtype).to(x2.device)
         return y.reshape(*lead, n)
-    if not (x2.is_cuda and x2.dtype in (torch.float16, torch.bfloat16) and Q.available()):
+    if not (x2.is_cuda and x2.dtype in (torch.float16, torch.bfloat16) and Q.available()) or not _fp4_kernel(x2, qw):
         y = reference(x2, qw, bias).to(x.dtype)
         return y.reshape(*lead, n)
     x2 = x2.contiguous()

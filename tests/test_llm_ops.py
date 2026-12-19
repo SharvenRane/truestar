@@ -332,10 +332,12 @@ def test_uneven_chunk_of_symbolic_dim_is_refused_in_the_front_end():
             return a + b
 
 
-def test_index_put_with_two_index_tensors_is_refused():
+def test_index_put_with_two_index_tensors_writes_the_rows():
+    # refused until 2026-12-16 (TS860); now one index_copy over the two flattened dims
     m = Fn(lambda s, x, i, v: torch.ops.aten.index_put.default(x, [i, i], v), 3).eval()
-    with pytest.raises(ir.UnsupportedOpError, match="2 index tensors"):
-        ir.import_module(m, (_x(4, 4), _idx(1, 2), _x(2, seed=1)))
+    args = (_x(4, 4), _idx(1, 2), _x(2, seed=1))
+    prog = ir.import_module(m, args)
+    assert rel_err(ir.run(prog, *args)[0], m(*(a.double() if a.is_floating_point() else a for a in args))) < TOL
 
 
 def test_aliased_example_inputs_are_refused():

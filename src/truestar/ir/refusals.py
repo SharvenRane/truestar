@@ -24,10 +24,12 @@ answer is never a silent CPU fallback or a number nobody checked:
   Mask and Keypoint R-CNN, RetinaNet, FCOS, SSD). Proposal selection and post processing (top k over
   anchors, score threshold, removal of small boxes, non maximum suppression, RoI align on the kept
   boxes) return a number of boxes that depends on the values; torch.export stops on it
-  (``GuardOnDataDependentSymNode``) and Truestar has no verified path for it. The dense part (the
-  backbone with FPN and the RPN or detection head) and the second stage on pooled RoI features
-  (box head and predictor, mask head and predictor) import, compile and train (vision and image
-  generation coverage, docs/MODEL_COVERAGE.md).
+  (``GuardOnDataDependentSymNode``), so ``import_module`` refuses it. ``ir.import_traced`` takes
+  the whole eval forward: it records the selection with the example's box counts fixed (non maximum
+  suppression and RoI align as plain tensor ops) and checks every count on each run (TS505). The
+  dense part (the backbone with FPN and the RPN or detection head) and the second stage on pooled
+  RoI features (box head and predictor, mask head and predictor) import, compile and train on
+  their own (vision and image generation coverage, docs/MODEL_COVERAGE.md).
 
 Since P60 (2026-11-24) the Mamba 2 SSD layers of Mamba 2, Falcon H1, Bamba and Zamba 2 and the
 Gated DeltaNet layer of Qwen3.5 are lowered to the verified ``linear_attention`` op instead
@@ -68,16 +70,17 @@ KINDS = {
     "detect": ("TS1260", "data dependent detection post processing",
                "proposal selection and post processing (top k over anchors, score threshold, removal of small "
                "boxes, non maximum suppression, RoI align on the kept boxes) return a number of boxes that "
-               "depends on the values, which torch.export cannot trace with fixed shapes and Truestar has no "
-               "verified path for"),
+               "depends on the values, which torch.export cannot trace with fixed shapes"),
 }
 
 # what a refusal tells the user to do next, per kind (default: where refused and lowered layers are listed)
 NEXT = {
-    "detect": "Import the dense part instead (model.backbone with model.rpn.head, or model.head for RetinaNet, "
-              "FCOS and SSD) and the second stage on pooled features (model.roi_heads.box_head and box_predictor, "
-              "mask_head and mask_predictor); see docs/MODEL_COVERAGE.md (image generation, detection and "
-              "segmentation).",
+    "detect": "Import the whole eval forward with ir.import_traced(model, args): it records the box selection "
+              "with the example's box counts fixed and checks them on every run (TS505 names a count that "
+              "changed; examples= adds inputs). Or import the dense part (model.backbone with model.rpn.head, "
+              "or model.head for RetinaNet, FCOS and SSD) and the second stage on pooled features "
+              "(model.roi_heads.box_head and box_predictor, mask_head and mask_predictor); see "
+              "docs/MODEL_COVERAGE.md (image generation, detection and segmentation).",
     "sparse": "Not planned: docs/MLA.md.",
 }
 
@@ -157,12 +160,12 @@ def _container_or_norm(path: str, cls: str, lifted) -> bool:
     return any(p.startswith(path + ".") or not path for p, _ in lifted)
 
 
-def refusal_for(modules: Iterable[Tuple[str, str]], lifted: Iterable[Tuple[str, str]] = ()
-                ) -> Optional[Tuple[str, str, str, str]]:
+def refusal_for(modules: Iterable[Tuple[str, str]], lifted: Iterable[Tuple[str, str]] = (),
+                allow: Iterable[str] = ()) -> Optional[Tuple[str, str, str, str]]:
     """(code, kind name, class, path) of the first refused (path, class name) pair: token sparse
     selection first, then MoE.
-    ``lifted`` pairs (layers lowered to linear_attention) are not refused."""
-    lifted = set(lifted)
+    ``lifted`` pairs (layers lowered to linear_attention) are not refused, nor the kinds in ``allow``."""
+    lifted, allow = set(lifted), set(allow)
     # per kind, the most specific layer: an exact class name first, then the deepest path, so a
     # message names the mixer or the expert block, not the model class that holds it
     from ..moe.coverage import is_lifted
@@ -170,7 +173,7 @@ def refusal_for(modules: Iterable[Tuple[str, str]], lifted: Iterable[Tuple[str, 
     for path, cls in modules:
         kind = classify(cls)    # qualified names too: torchvision's detectors match with their module
         short = _short(cls)
-        if kind is None or (kind in ("linear", "ssm") and (path, short) in lifted):
+        if kind is None or kind in allow or (kind in ("linear", "ssm") and (path, short) in lifted):
             continue
         if kind == "moe" and is_lifted(path):   # lowered by truestar.moe.lowered
             continue
@@ -235,7 +238,7 @@ def _kinds(modules, lifted=()):
             if k is not None}
 
 
-def check_module(model: torch.nn.Module, name: Optional[str] = None) -> None:
+def check_module(model: torch.nn.Module, name: Optional[str] = None, allow: Iterable[str] = ()) -> None:
     """Refuse a module holding a layer kind Truestar does not import (``KINDS``: MoE routing, chunked
     linear attention or SSD scans without a lowering, token sparse selection, detection post
     processing, ...) before anything is exported; layers with a verified lowering are allowed.
@@ -243,6 +246,8 @@ def check_module(model: torch.nn.Module, name: Optional[str] = None) -> None:
     Args:
         model: the module.
         name: the model name for the message; None uses its class name.
+        allow: kinds (``KINDS`` keys) the caller imports another way: ``ir.import_traced`` passes
+            "detect", since it records the detectors' box selection with the example's counts checked.
 
     Raises:
         UnsupportedOpError: with the kind's code (``KINDS``, such as TS940) naming the first refused
@@ -253,7 +258,7 @@ def check_module(model: torch.nn.Module, name: Optional[str] = None) -> None:
     named = dict(model.named_modules())
     mods = [(p, f"{type(m).__module__}.{type(m).__qualname__}") for p, m in named.items()]
     lifted = lowerable(model)
-    verdict = refusal_for(mods, lifted)
+    verdict = refusal_for(mods, lifted, allow)
     if verdict is not None:
         detail = unlowered_reason(named[verdict[3]]) if verdict[0] in ("TS941", "TS942") else None
         _raise(name or type(model).__name__, verdict, _kinds(mods, lifted) - {verdict[1]}, detail,

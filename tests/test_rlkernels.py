@@ -19,7 +19,7 @@ SRC = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "src", "tru
 # TorchFunctionMode subclasses that stay (reported 12-01, not part of this removal): the importer's
 # export twins, image keeping and traced import recorder, the float64 reference's exact float32
 # casts, the MoE tie rule's
-# stable top k. A new one fails this test and needs a decision.
+# stable top k, the tree check's batched matmuls. A new one fails this test and needs a decision.
 KNOWN_FUNCTION_MODES = {
     ("ir/export_twins.py", "_Twins"),
     ("ir/trace_import.py", "_Recorder"),   # the traced importer (one way import, integ-next import03)
@@ -27,6 +27,8 @@ KNOWN_FUNCTION_MODES = {
     ("ir/reference.py", "exact_float32_casts"),
     ("moe/routing.py", "stable_topk"),
     ("recdiff/provenance.py", "_Fn"),   # NonfiniteWatch(backward=True) only, opt in (docs/DEBUGGER.md)
+    ("softmax_stable.py", "_StableReferenceMode"),   # grad_check's float64 reference only (DONE_06_CESTABLE)
+    ("parallel/tree.py", "TreeBatchedMatmul"),   # the tree check's own step only (run_step tree=True, docs/PARALLEL.md)
 }
 
 

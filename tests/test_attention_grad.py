@@ -68,7 +68,7 @@ def test_self_attention_is_kept_whole_and_matches_the_lowering(causal, monkeypat
     _, g = _grad_prog(_Attn(causal), shapes)
     ops = g.op_counts()
     assert ops.get("attention_grad") == 1 and ops.get("attention") == 1 and "softmax" not in ops
-    monkeypatch.setenv("TRUESTAR_FUSED_ATTENTION_GRAD", "0")
+    monkeypatch.setattr("truestar.ir.attention_grad.ENABLED", False)
     _, g0 = _grad_prog(_Attn(causal), shapes)
     assert "attention_grad" not in g0.op_counts() and "softmax" in g0.op_counts()
     xs = _qkvd((2, 2, 9, 4), seed=3)[:3]
@@ -78,9 +78,18 @@ def test_self_attention_is_kept_whole_and_matches_the_lowering(causal, monkeypat
         assert torch.allclose(x, y, rtol=1e-12, atol=1e-13)
 
 
-def test_masked_and_cross_attention_keep_the_lowering():
+def test_masked_self_attention_is_whole_and_cross_attention_keeps_the_lowering(monkeypatch):
+    # a boolean mask is attention_grad's sixth operand (PLAN_06 M7); the float64 gradients are the
+    # lowering's (the check of the unmasked case above)
     _, g = _grad_prog(_Attn(mask=True), [(1, 2, 6, 4)] * 3)
-    assert "attention_grad" not in g.op_counts()
+    assert g.op_counts().get("attention_grad") == 1
+    monkeypatch.setattr("truestar.ir.attention_grad.ENABLED", False)
+    _, g0 = _grad_prog(_Attn(mask=True), [(1, 2, 6, 4)] * 3)
+    monkeypatch.setattr("truestar.ir.attention_grad.ENABLED", True)
+    assert "attention_grad" not in g0.op_counts()
+    xs = _qkvd((1, 2, 6, 4), seed=5)[:3]
+    for x, y in zip(ir.run(g, *xs), ir.run(g0, *xs)):
+        assert torch.allclose(x, y, rtol=1e-12, atol=1e-13)
     _, g = _grad_prog(_Attn(causal=False), [(1, 2, 6, 4), (1, 2, 5, 4), (1, 2, 5, 4)])
     assert "attention_grad" not in g.op_counts()
 
@@ -458,3 +467,90 @@ def test_d128_causal_masked_positions_do_not_leak_nan(dtype, case, T, use_ds):
         name = "dq dk dv".split()[gi]
         assert torch.isfinite(got[gi][:, :, rows]).all(), f"{case}: non finite {name} rows leaked"
         assert torch.equal(got[gi][:, :, rows], ref[gi][:, :, rows]), f"{case}: {name} rows changed bits"
+
+
+class _GQA(nn.Module):
+    def __init__(self, causal=True):
+        super().__init__()
+        self.causal = causal
+
+    def forward(self, q, k, v):
+        return F.scaled_dot_product_attention(q, k, v, is_causal=self.causal, enable_gqa=True)
+
+
+@pytest.mark.parametrize("causal", [False, True])
+def test_grouped_query_attention_is_kept_whole_and_matches_the_lowering(causal, monkeypatch):
+    """The importer's grouped query form (k and v of size 1 on a head group dim, ir/importer.py
+    _gqa_grouped) gets the fused backward: k and v are expanded to q's shape and the node is kept
+    whole, so no softmax and no [.., T, T] value is in the gradient program. Before (PLAN_06 M9) it
+    was lowered to its parts. Its float64 gradients equal the lowering's and torch.autograd's."""
+    shapes = [(2, 4, 9, 4), (2, 2, 9, 4), (2, 2, 9, 4)]
+    _, g = _grad_prog(_GQA(causal), shapes)
+    ops = g.op_counts()
+    assert ops.get("attention_grad") == 1 and ops.get("attention") == 1 and "softmax" not in ops
+    monkeypatch.setattr("truestar.ir.attention_grad.ENABLED", False)
+    _, g0 = _grad_prog(_GQA(causal), shapes)
+    assert "attention_grad" not in g0.op_counts() and "softmax" in g0.op_counts()
+    gen = torch.Generator().manual_seed(5)
+    xs = [torch.randn(s, generator=gen, dtype=torch.float64) for s in shapes]
+    a = ir.run(g, *xs)
+    b = ir.run(g0, *xs)
+    leaves = [t.clone().requires_grad_() for t in xs]
+    o = F.scaled_dot_product_attention(*leaves, is_causal=causal, enable_gqa=True)
+    want = torch.autograd.grad(o, leaves, torch.ones_like(o))
+    assert [tuple(t.shape) for t in a[-3:]] == [tuple(s) for s in shapes]
+    for x, y, w in zip(a[-3:], b[-3:], want):
+        assert torch.allclose(x, y, rtol=1e-12, atol=1e-13)
+        assert torch.allclose(x, w, rtol=1e-12, atol=1e-13)
+
+
+class _GQADecoder(nn.Module):
+    def __init__(self, d=64, heads=4, kv=2, vocab=64):
+        super().__init__()
+        self.h, self.kv, self.hd = heads, kv, d // heads
+        self.emb = nn.Embedding(vocab, d)
+        self.norm = nn.RMSNorm(d)
+        self.q = nn.Linear(d, d, bias=False)
+        self.k = nn.Linear(d, kv * self.hd, bias=False)
+        self.v = nn.Linear(d, kv * self.hd, bias=False)
+        self.o = nn.Linear(d, d, bias=False)
+        self.head = nn.Linear(d, vocab, bias=False)
+
+    def forward(self, idx):
+        x = self.emb(idx)
+        b, t, d = x.shape
+        h = self.norm(x)
+        q = self.q(h).view(b, t, self.h, self.hd).transpose(1, 2)
+        k = self.k(h).view(b, t, self.kv, self.hd).transpose(1, 2)
+        v = self.v(h).view(b, t, self.kv, self.hd).transpose(1, 2)
+        a = F.scaled_dot_product_attention(q, k, v, is_causal=True, enable_gqa=True)
+        x = x + self.o(a.transpose(1, 2).reshape(b, t, d))
+        return self.head(x)
+
+
+@pytest.mark.parametrize("device", ["cpu", pytest.param("cuda", marks=gpu)])
+def test_compiled_train_step_with_grouped_query_attention(device):
+    """A grouped query attention decoder trains with the fused backward (one attention_grad) and its
+    compiled steps pass the float64 first call checks and follow torch float64."""
+    from truestar.train.compiled import CompiledTrainStep
+    torch.manual_seed(0)
+    m = _GQADecoder().eval()
+    idx = torch.randint(0, 64, (4, 40))
+    prog = ir.import_module(copy.deepcopy(m), (idx,))
+    step = T.build_train_step(prog, T.CausalLM(), T.SGD(0.1, momentum=0.9), params=m)
+    ops = step.program.op_counts()
+    assert ops.get("attention_grad") == 1 and "softmax" not in ops
+    cs = CompiledTrainStep(step, device, "float32")
+    x = idx.to(device)
+    losses = [float(cs(x, x, lr=0.1)[0]) for _ in range(3)]
+    ref = copy.deepcopy(m).double()
+    opt = torch.optim.SGD(ref.parameters(), lr=0.1, momentum=0.9)
+    want = []
+    for _ in range(3):
+        out = ref(idx)
+        loss = F.cross_entropy(out[:, :-1].reshape(-1, 64), idx[:, 1:].reshape(-1))
+        want.append(float(loss))
+        opt.zero_grad()
+        loss.backward()
+        opt.step()
+    assert max(abs(a - b) / abs(b) for a, b in zip(losses, want)) < 1e-5

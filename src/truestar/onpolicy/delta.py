@@ -8,9 +8,14 @@ float16 as 16 bit words, float32 as 32 bit words), and sent in the smallest of f
 * ``bitmap``: one bit per element (packed) and the new words of the set bits;
 * ``full``: every word.
 
-The receiver writes the words in place and hashes the result: the digest must equal the trainer's
-(``param_digest``), else TS1832 and nothing is claimed. Bytes are counted as the payload arrays plus
-a 16 byte header per leaf, the size a wire format of these arrays has.
+A Delta names the digest of the weights it was made from (``base``) and of the weights it makes
+(``digest``). The receiver refuses a Delta whose base is not the digest of what it holds, or whose
+leaves, sizes or word widths do not fit its tree, before writing anything (TS1832, the weights stay
+as they were); otherwise it writes the words in place and hashes the result, which must equal the
+trainer's digest, else TS1832 and nothing is claimed. ``full_delta`` is the whole tree in ``full``
+form with no base: the first sync, or the resync after a refusal. Bytes are counted as the payload
+arrays plus a 16 byte header per leaf, the size a wire format of these arrays has
+(``onpolicy.wire``).
 """
 
 from __future__ import annotations
@@ -53,6 +58,7 @@ class Delta:
         nbytes: bytes sent, headers included.
         full: bytes of a full sync.
         forms: number of leaves per form.
+        base: ``param_digest`` of the weights the delta was made from; None for a full sync (any base).
     """
 
     parts: Dict[str, Tuple[str, tuple]]
@@ -61,6 +67,7 @@ class Delta:
     nbytes: int
     full: int
     forms: Dict[str, int] = field(default_factory=dict)
+    base: Optional[str] = None
 
 
 class DeltaSender:
@@ -68,11 +75,13 @@ class DeltaSender:
     weights into ``params`` and remembers ``params`` as synced.
 
     Args:
-        params: the weights the sampler starts with (sent in full once, outside the deltas).
+        params: the weights the sampler starts with (sent in full once, outside the deltas, for
+            example with ``full_delta``).
     """
 
     def __init__(self, params):
         self.last = {name: _words(t) for name, t in _leaves(params)}
+        self.digest = param_digest(params)
 
     def encode(self, params, version: Optional[PolicyVersion] = None) -> Delta:
         """The delta from the last synced weights to ``params``.
@@ -81,7 +90,7 @@ class DeltaSender:
             params: the trainer's new weights (the dtype the sampler runs).
             version: the PolicyVersion they are, default None.
         Returns:
-            a Delta.
+            a Delta whose ``base`` is the digest of the last synced weights.
         """
         parts, nbytes, full, forms = {}, 0, 0, {}
         for name, t in _leaves(params):
@@ -105,7 +114,52 @@ class DeltaSender:
             full += HEADER + n * es
             forms[form] = forms.get(form, 0) + 1
             self.last[name] = w
-        return Delta(parts, param_digest(params), version, nbytes, full, forms)
+        base, self.digest = self.digest, param_digest(params)
+        return Delta(parts, self.digest, version, nbytes, full, forms, base)
+
+
+def full_delta(params, version: Optional[PolicyVersion] = None) -> Delta:
+    """Every leaf in ``full`` form, with no base: the first sync of a sampler, or a resync.
+
+    Args:
+        params: the trainer's weights (the dtype the sampler runs).
+        version: the PolicyVersion they are, default None.
+    Returns:
+        a Delta.
+    """
+    parts, nbytes = {}, 0
+    for name, t in _leaves(params):
+        w = _words(t)
+        parts[name] = ("full", (w,))
+        nbytes += HEADER + w.nbytes
+    return Delta(parts, param_digest(params), version, nbytes, nbytes, {"full": len(parts)}, None)
+
+
+def _fits(params, delta: Delta) -> Optional[str]:
+    """Why ``delta`` cannot be written into ``params`` (None when it can): other leaf names, a word
+    width other than the leaf's, or a payload whose size is not the leaf's."""
+    mine = dict(_leaves(params))
+    if set(mine) != set(delta.parts):
+        extra, miss = sorted(set(delta.parts) - set(mine)), sorted(set(mine) - set(delta.parts))
+        return f"the delta's leaves are not the sampler's (unknown {extra[:3]}, missing {miss[:3]})"
+    for name, t in mine.items():
+        form, arrays = delta.parts[name]
+        n, es = t.numel(), t.element_size()
+        if form == "same":
+            ok = len(arrays) == 0
+        elif form == "full":
+            ok = len(arrays) == 1 and arrays[0].size == n and arrays[0].itemsize == es
+        elif form == "sparse":
+            ok = len(arrays) == 2 and arrays[0].size == arrays[1].size and arrays[1].itemsize == es and \
+                (arrays[0].size == 0 or int(arrays[0].max()) < n)
+        elif form == "bitmap":
+            ok = len(arrays) == 2 and arrays[0].size == (n + 7) // 8 and arrays[1].itemsize == es and \
+                int(np.unpackbits(arrays[0], count=n).sum()) == arrays[1].size
+        else:
+            ok = False
+        if not ok:
+            return f"leaf {name} ({form}) does not fit the sampler's {tuple(t.shape)} {t.dtype}"
+    return None
 
 
 def apply_delta(params, delta: Delta) -> None:
@@ -113,11 +167,21 @@ def apply_delta(params, delta: Delta) -> None:
 
     Args:
         params: the sampler's weights (a nested dict of tensors, on any device).
-        delta: from ``DeltaSender.encode``.
+        delta: from ``DeltaSender.encode`` or ``full_delta``.
     Raises:
-        TS1832: after the write the weights do not hash to the trainer's digest (PolicyError).
+        TS1832: the delta's base is not the digest of ``params``, or its leaves do not fit them
+            (nothing written); or after the write the weights do not hash to the trainer's digest
+            (PolicyError).
     """
     import torch
+    why = _fits(params, delta)
+    if why is None and delta.base is not None:
+        have = param_digest(params)
+        if have != delta.base:
+            why = (f"the delta was made from weights hashing to {delta.base[:12]}..., the sampler holds "
+                   f"{have[:12]}... (a missed or repeated sync)")
+    if why is not None:
+        raise PolicyError("TS1832", f"{why}; nothing was written, resync in full")
     for name, t in _leaves(params):
         form, arrays = delta.parts[name]
         if form == "same":

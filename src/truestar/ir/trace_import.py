@@ -60,8 +60,8 @@ def _code(err: UnsupportedOpError, code: str) -> UnsupportedOpError:
 
 def _where() -> str:
     """The innermost frame outside torch and truestar: the model line that made the call."""
-    torch_dir = os.path.dirname(torch.__file__)
-    here = os.path.dirname(os.path.dirname(__file__))
+    torch_dir = os.path.dirname(torch.__file__) + os.sep      # not torchvision's folder, whose name starts alike
+    here = os.path.dirname(os.path.dirname(__file__)) + os.sep
     for fr in inspect.stack(context=1)[2:]:
         f = fr.filename
         if f.startswith(torch_dir) or f.startswith(here) or "<frozen" in f or f.endswith("contextlib.py"):
@@ -96,6 +96,7 @@ class _Recorder(TorchFunctionMode):
         self.nodes: Dict[int, torch.fx.Node] = {}
         self.keep: List[Any] = []                   # every tensor seen stays alive, so an id is never reused
         self.decisions: List[Dict[str, Any]] = []
+        self.counts: List[Any] = []        # (call, traced count) of each fixed count form, in order
         self.where_reads: List[str] = []
         self.consts = 0
         for i, x in enumerate(inputs):
@@ -110,8 +111,11 @@ class _Recorder(TorchFunctionMode):
         self.attrs: Dict[int, torch.Tensor] = {}
         for mod in model.modules():                  # plain tensor attributes (not registered): constants
             for v in vars(mod).values():
-                if isinstance(v, torch.Tensor):
-                    self.attrs[id(v)] = v
+                # a tensor attribute, or tensors held in a list, tuple or dict attribute (torchvision's
+                # anchor generator keeps its cell anchors in a list): constants of the module
+                for t in pytree.tree_leaves(v) if isinstance(v, (list, tuple, dict)) else [v]:
+                    if isinstance(t, torch.Tensor):
+                        self.attrs[id(t)] = t
 
     # ------------------------------------------------------------------ tensors to nodes
     def node(self, t: torch.Tensor, func_name: str) -> torch.fx.Node:
@@ -172,10 +176,25 @@ class _Recorder(TorchFunctionMode):
             return out
         if not any(isinstance(v, torch.Tensor) for v in leaves):
             return out          # a Python value computed from metadata only (sizes, dtypes)
+        if name in _SIZE_FROM_TENSOR:
+            # a size given as a tensor (Longformer: torch.arange(num_global.max())): the value is read
+            # into the size, so it is a decision, checked on every run, and the graph gets the number
+            args, kwargs = self._sizes_read(name, args, kwargs)
         a, k = self._args(args, name), self._args(kwargs, name)
+        if name in ("empty", "new_empty") and isinstance(out, torch.Tensor) \
+                and not (out.is_floating_point() or out.is_complex()):
+            # an integer or bool torch.empty: torch leaves the values unset and any value is one torch
+            # may give, so the graph holds zeros (torchvision fills such a scalar right after: empty((), ..).fill_)
+            k = {kk: v for kk, v in k.items() if kk != "memory_format"}
+            n = (self.graph.call_function(torch.zeros, tuple(a), k) if name == "empty"
+                 else self.graph.call_method("new_zeros", tuple(a), k))
+            self._bind_result(out, n, name)
+            return out
         fixed = _fixed_count_form(name, args, kwargs, out)
         if fixed is not None:          # nonzero, x[mask], masked_select, unique: the traced count, checked
             fn, extra = fixed
+            if extra:
+                self.counts.append((name, extra))
             n = self.graph.call_function(fn, tuple(a[:1] if fn is _fixed_unique else a) + extra)
             self._bind_result(out, n, name)
             return out
@@ -191,6 +210,39 @@ class _Recorder(TorchFunctionMode):
                 return out
         self._bind_result(out, n, name)
         return out
+
+    def _constant(self, t: torch.Tensor) -> bool:
+        """True when ``t`` was recorded from Python values only: no input, weight, buffer or module
+        attribute among the calls that made it."""
+        n = self.nodes.get(id(t))
+        if n is None:
+            return False
+        todo, seen = [n], set()
+        while todo:
+            x = todo.pop()
+            if x in seen:
+                continue
+            seen.add(x)
+            if x.op in ("placeholder", "get_attr"):
+                return False
+            todo.extend(x.all_input_nodes)
+        return True
+
+    def _sizes_read(self, name, args, kwargs):
+        """``args`` and ``kwargs`` with every one element integer tensor in a size position replaced by
+        its Python value, each recorded as a decision (the program is valid for that value only)."""
+        skip = _SIZE_FROM_TENSOR[name]
+        where = _where()
+
+        def one(v):
+            if isinstance(v, torch.Tensor) and v.numel() == 1 and not (v.is_floating_point() or v.is_complex()):
+                self.decisions.append({"node": self.node(v, name), "value": v.detach().clone(), "where": where,
+                                       "read": f"{name} size"})
+                return int(v.item()) if v.dtype != torch.bool else bool(v.item())
+            return v
+        args = tuple(v if i in skip else pytree.tree_map(one, v) for i, v in enumerate(args))
+        kwargs = {kk: (v if kk in skip else pytree.tree_map(one, v)) for kk, v in kwargs.items()}
+        return args, kwargs
 
     def _pin(self, out, n: torch.fx.Node):
         """A result whose size is a count of the input's values (nonzero, a boolean mask index): the
@@ -266,6 +318,10 @@ class _Recorder(TorchFunctionMode):
             n = self.graph.call_method("any", (self.graph.call_function(_eq, (self.node(t, name), xn)),))
             self.decisions.append({"node": n, "value": val.detach().clone(), "where": where, "read": name})
             return out
+        if self._constant(t):
+            # a value built from Python numbers only (torchvision's pooler: 2 ** float(torch.tensor(s).log2()
+            # .round())): the same for every input, so it is part of the program, not a decision
+            return out
         if t.is_floating_point() or t.is_complex():
             raise _code(UnsupportedOpError(
                 f"[TS1772] {where} reads floating point tensor values into Python ({name}); a traced import "
@@ -287,6 +343,17 @@ def _getitem(x, i):
     return x[i]
 
 
+# calls that take sizes and accept a one element tensor for one: name -> argument positions and
+# keywords that are not sizes (the tensor a method is called on, a fill value, dtype and device)
+_NOT_SIZES = {"dtype", "device", "layout", "pin_memory", "requires_grad", "generator", "out", "memory_format"}
+_SIZE_FROM_TENSOR = {
+    "arange": _NOT_SIZES, "zeros": _NOT_SIZES, "ones": _NOT_SIZES, "empty": _NOT_SIZES, "eye": _NOT_SIZES,
+    "full": _NOT_SIZES | {1, "fill_value"}, "linspace": _NOT_SIZES,
+    "new_zeros": _NOT_SIZES | {0}, "new_ones": _NOT_SIZES | {0}, "new_empty": _NOT_SIZES | {0},
+    "new_full": _NOT_SIZES | {0, 2, "fill_value"},
+    "narrow": _NOT_SIZES | {0, 1, "dim"},
+}
+
 # calls whose result size is a count of the input's values
 _SIZED_BY_VALUES = {"nonzero", "argwhere", "masked_select", "unique", "unique_consecutive", "_unique", "_unique2"}
 
@@ -305,13 +372,17 @@ def _value_sized(name: str, args, kwargs) -> bool:
     return False
 
 
+# the text of the require a traced count writes (run_guarded and compile_growing read it)
+COUNT_FIXED = "the traced import fixed that count"
+
+
 def _count_checked(keep: torch.Tensor, n: int, what: str) -> torch.Tensor:
     """The stable order that puts the True entries of the flat ``keep`` first, cut to the ``n`` the
     trace counted; a ``require`` (TS505) stops the program when this input keeps another count."""
     from .require import require
     count = keep.to(torch.int64).sum()
     ok = require(count == n, f"{what} selected {n} entries in the traced example and another number "
-                             "for this input; the traced import fixed that count, import it again with "
+                             f"for this input; {COUNT_FIXED}, import it again with "
                              "this input (or pass it in examples=)")
     order = torch.argsort(torch.logical_not(keep).to(torch.int8), stable=True)[:n]
     return torch.where(ok, order, order)        # the order reads the check, so it is kept and runs first
@@ -370,6 +441,13 @@ def _fixed_count_form(name: str, args, kwargs, out):
         return (_fixed_unique, (int(out.shape[0]),))
     if any(k not in ("as_tuple",) for k in kwargs):
         return None
+    if name in ("roi_align", "roi_align.default") and len(args) == 7 and not kwargs and isinstance(args[5], int) \
+            and args[5] > 0 and isinstance(out, torch.Tensor):
+        return (_roi_align_ops, ())     # torchvision.ops.roi_align with a fixed sample grid, from plain tensor ops
+    if name in ("nms", "nms.default") and len(args) == 3 and isinstance(out, torch.Tensor) and not kwargs:
+        return (_fixed_nms, (int(out.shape[0]),))       # torchvision.ops.nms: the kept count, checked
+    if name == "where" and len(args) == 1 and isinstance(out, tuple):      # torch.where(cond): nonzero as a tuple
+        return (_nonzero_cols, (int(out[0].shape[0]) if out else 0,))
     if name in ("nonzero", "argwhere") and isinstance(out, (torch.Tensor, tuple)):
         if kwargs.get("out") is not None:
             return None
@@ -388,6 +466,90 @@ def _fixed_count_form(name: str, args, kwargs, out):
             n = int(parts[lead].sum())
             return (_fixed_mask_index, (n,))
     return None
+
+
+def _fixed_nms(boxes, scores, iou_threshold, n):
+    """Greedy non maximum suppression (torchvision.ops.nms) from plain tensor ops, with the traced count
+    ``n`` of kept boxes (checked on every run). Boxes in decreasing score order (stable on ties); box j
+    is dropped when a kept box before it overlaps it with IoU > ``iou_threshold``, the IoU written as
+    torchvision's kernel writes it (no +1 on widths). One loop step per box: step i drops what box i
+    suppresses when box i is still kept. Returns the kept indices in decreasing score order."""
+    k = boxes.shape[0]
+    order = torch.argsort(scores, descending=True, stable=True)
+    b = boxes.index_select(0, order)
+    x1, y1, x2, y2 = b[:, 0], b[:, 1], b[:, 2], b[:, 3]
+    area = (x2 - x1) * (y2 - y1)
+    w = (torch.minimum(x2[:, None], x2[None, :]) - torch.maximum(x1[:, None], x1[None, :])).clamp(min=0)
+    h = (torch.minimum(y2[:, None], y2[None, :]) - torch.maximum(y1[:, None], y1[None, :])).clamp(min=0)
+    inter = w * h
+    iou = inter / (area[:, None] + area[None, :] - inter)
+    idx = torch.arange(k, device=boxes.device)
+    sup = (iou > iou_threshold) & (idx[None, :] > idx[:, None])
+
+    def cond(i, keep):
+        return i < k
+
+    def body(i, keep):
+        row = sup.index_select(0, i.reshape(1)).reshape(k)
+        mine = keep.index_select(0, i.reshape(1))
+        return i + 1, keep & torch.logical_not(row & mine)
+
+    _, keep = torch._higher_order_ops.while_loop(cond, body, (torch.zeros((), dtype=torch.int64, device=boxes.device),
+                                                              torch.ones(k, dtype=torch.bool, device=boxes.device)))
+    return order.index_select(0, _count_checked(keep, n, "torchvision.ops.nms"))
+
+
+def _roi_align_ops(x, rois, spatial_scale, pooled_h, pooled_w, sampling_ratio, aligned):
+    """torchvision.ops.roi_align with a fixed ``sampling_ratio`` from plain tensor ops (gathers on the
+    flattened feature map), with the sample positions, the clamps at the borders and the bilinear weights
+    written as torchvision's kernel writes them: ``(start + p * bin) + ((s + 0.5) * bin) / grid``, a sample
+    outside ``[-1, size]`` adds nothing, the low corner is the truncated position, and the average divides
+    by ``grid * grid``. ``rois`` is ``[K, 5]`` (image index, x1, y1, x2, y2); the result ``[K, C, ph, pw]``."""
+    n, c, height, width = x.shape
+    k = rois.shape[0]
+    off = 0.5 if aligned else 0.0
+    dt = x.dtype
+    bi = rois[:, 0].to(torch.int64)
+    starts = [rois[:, j] * spatial_scale - off for j in (1, 2, 3, 4)]
+    x1, y1, x2, y2 = starts
+    rw, rh = x2 - x1, y2 - y1
+    if not aligned:
+        rw, rh = rw.clamp(min=1.0), rh.clamp(min=1.0)
+    grid = float(sampling_ratio)
+
+    def axis(start, extent, pooled, size):
+        bin_ = extent / pooled
+        p = torch.arange(pooled, device=x.device).to(dt)
+        s = torch.arange(sampling_ratio, device=x.device).to(dt)
+        pos = (start[:, None, None] + p[None, :, None] * bin_[:, None, None]) \
+            + ((s[None, None, :] + 0.5) * bin_[:, None, None]) / grid                  # [K, pooled, grid]
+        valid = (pos >= -1.0) & (pos <= float(size))
+        pos = pos.clamp(min=0.0)
+        low = pos.floor()
+        top = low >= float(size - 1)
+        low = torch.where(top, torch.full_like(low, float(size - 1)), low)
+        pos = torch.where(top, low, pos)
+        high = torch.where(top, low, low + 1.0)
+        frac = pos - low
+        return low.to(torch.int64), high.to(torch.int64), frac, 1.0 - frac, valid
+
+    yl, yh, ly, hy, vy = axis(y1, rh, pooled_h, height)
+    xl, xh, lx, hx, vx = axis(x1, rw, pooled_w, width)
+    feats = x.index_select(0, bi).reshape(k, c, height * width)
+    shape = (k, pooled_h, sampling_ratio, pooled_w, sampling_ratio)
+
+    m = pooled_h * sampling_ratio * pooled_w * sampling_ratio
+
+    def take(yi, xi):      # sizes written out: a level of a multi scale pooler may hold no box (k == 0)
+        flat = (yi[:, :, :, None, None] * width + xi[:, None, None, :, :]).expand(shape).reshape(k, 1, m)
+        return torch.gather(feats, 2, flat.expand(k, c, m)).reshape((k, c) + shape[1:])
+
+    ok = (vy[:, :, :, None, None] & vx[:, None, None, :, :]).to(dt)[:, None]
+    hy_, ly_ = hy[:, None, :, :, None, None], ly[:, None, :, :, None, None]
+    hx_, lx_ = hx[:, None, None, None, :, :], lx[:, None, None, None, :, :]
+    val = (hy_ * hx_) * take(yl, xl) + (hy_ * lx_) * take(yl, xh) + (ly_ * hx_) * take(yh, xl) \
+        + (ly_ * lx_) * take(yh, xh)
+    return (val * ok).sum(dim=(3, 5)) / (grid * grid)
 
 
 def _nonzero_rows(x, *rest):
@@ -476,12 +638,13 @@ def trace_graph(model: torch.nn.Module, args: Tuple[torch.Tensor, ...]):
         out_nodes.append(rec.node(o, "the output"))
     rec.graph.output(tuple(out_nodes) + tuple(d["node"] for d in rec.decisions))
     gm = _Replay(root, rec.graph)
+    gm.meta["fixed_counts"] = rec.counts
     return gm, rec.decisions, len(outs)
 
 
 def _same(got: torch.Tensor, want: torch.Tensor) -> bool:
     """True when a decision tensor read now equals the traced one (shape and every value)."""
-    got = got.detach().cpu()
+    got, want = got.detach().cpu(), want.detach().cpu()     # a model traced on CUDA holds CUDA values
     return got.shape == want.shape and torch.equal(got.to(want.dtype), want)
 
 
@@ -499,6 +662,7 @@ def run_guarded(options: List[Tuple[Any, List[Dict[str, Any]], int]], run, xs, n
     seen: Dict[int, torch.Tensor] = {}
     tried = set()
     miss = None
+    count_stop = None
     while True:
         pick = None
         for i, (_, decs, _) in enumerate(options):
@@ -508,6 +672,8 @@ def run_guarded(options: List[Tuple[Any, List[Dict[str, Any]], int]], run, xs, n
                 pick = i
                 break
         if pick is None:
+            if miss is None:            # every option stopped at a count the trace fixed (TS505)
+                raise count_stop
             k, d, got = miss
             raise _code(UnsupportedOpError(
                 f"[TS1771] {name}: this input takes a branch the traced import did not record: {d['where']} "
@@ -516,7 +682,16 @@ def run_guarded(options: List[Tuple[Any, List[Dict[str, Any]], int]], run, xs, n
                 "with an example that takes this branch too (ir.import_traced(model, args, examples=[...]))"),
                 "TS1771")
         prog, decs, n_user = options[pick]
-        outs = list(run(prog, xs))
+        try:
+            outs = list(run(prog, xs))
+        except RuntimeError as e:
+            # a count the trace fixed (nonzero, x[mask]) differs before any decision is read: the input
+            # takes another path than this option, so the next option is tried
+            if getattr(e, "code", None) != "TS505" or COUNT_FIXED not in str(e):
+                raise
+            count_stop = e
+            tried.add(pick)
+            continue
         ok = True
         for k, d in enumerate(decs):
             got = outs[n_user + k].detach().cpu()
@@ -593,7 +768,7 @@ def import_traced(model: torch.nn.Module, args: Tuple[Any, ...], examples: Seque
     from .refusals import check_module
     from ..moe.coverage import lowered as moe_lowered
     with moe_lowered(model):        # as import_module: covered experts are checked in their lowered form
-        check_module(model, name)
+        check_module(model, name, allow=("detect",))   # box selection: recorded with its counts checked
     from .hf_linattn import lowered
     from .hf_vision import lowered as vision_lowered
     options = []
@@ -606,11 +781,13 @@ def import_traced(model: torch.nn.Module, args: Tuple[Any, ...], examples: Seque
         with moe_lowered(model), lowered(model), vision_lowered(model):
             gm, decisions, n_user = trace_graph(model, xs)
         key = [(d["where"], d["value"]) for d in decisions]
-        if any(len(k) == len(key) and all(a[0] == b[0] and _same(a[1], b[1]) for a, b in zip(k, key))
-               for k in (o[3] for o in options)):
-            continue                                  # this example took the same branches as an earlier one
+        counts = gm.meta["fixed_counts"]
+        if any(len(o[3]) == len(key) and all(a[0] == b[0] and _same(a[1], b[1]) for a, b in zip(o[3], key))
+               and o[4] == counts for o in options):
+            continue                    # this example took the same branches and counts as an earlier one
         prog = _import_graph(gm, xs, f"{name}_traced{j}" if decisions else name, decompose, kw)
-        options.append((prog, [{k: v for k, v in d.items() if k != "node"} for d in decisions], n_user, key))
+        options.append((prog, [{k: v for k, v in d.items() if k != "node"} for d in decisions], n_user, key,
+                        counts))
     if not options[0][1] and len(options) == 1:
         return options[0][0]
     n_user = options[0][2]
