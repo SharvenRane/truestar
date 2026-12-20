@@ -10,6 +10,7 @@ transformers = pytest.importorskip("transformers")
 
 from truestar import ir  # noqa: E402
 from truestar.ir.core import UnsupportedOpError  # noqa: E402
+from truestar.ir.split_import import ProgramChain  # noqa: E402
 from truestar import testing_hf  # noqa: E402
 from truestar.moe import stable_topk  # noqa: E402
 from truestar.testing_hf import MODELS, build  # noqa: E402
@@ -372,9 +373,15 @@ def test_known_gaps_still_fail_as_documented(name):
     if TRANSFORMERS_MAJOR < 5 and name not in VERSION_GAPS:
         pytest.skip("the gaps were measured on transformers 5.24 (Pixtral's 4.x vision model imports)")
     model, args = build(name, batch=2)
-    with pytest.raises(Exception):     # noqa: B017  (UnsupportedOpError or torch.export's own error)
-        ir.import_module(copy.deepcopy(model).double(), tuple(a.double() if a.is_floating_point() else a
-                                                               for a in args))
+    # A gap means the family does not import as one program. Since 0.7.0 a data dependent mask (the
+    # smolvlm_vision gather on transformers 5.0 to 5.22) imports as a ProgramChain split at the mask
+    # instead of raising, so either outcome documents the gap; a single program would mean it closed.
+    try:
+        got = ir.import_module(copy.deepcopy(model).double(), tuple(a.double() if a.is_floating_point() else a
+                                                                    for a in args))
+    except Exception:                  # noqa: BLE001  (UnsupportedOpError or torch.export's own error)
+        return
+    assert isinstance(got, ProgramChain), f"{name} imported as one program: the gap closed, update its entry"
 
 
 def test_current_families_are_all_measured():

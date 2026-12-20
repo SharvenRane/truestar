@@ -1236,9 +1236,10 @@ def nan_to_16(x: torch.Tensor, dtype: torch.dtype) -> torch.Tensor:
     """The float16 or bfloat16 NaN a cast gives each element of x (SEM-CAST-5): the sign and the top
     payload bits of x's float32 NaN, quiet. bfloat16 keeps the top 16 bits of the float32 pattern
     with the quiet bit set, float16 the sign, the quiet bit and the top 10 fraction bits. PyTorch's
-    own conversion gave other bits on other CPUs: its x86 vector path turns every NaN into the
-    bfloat16 pattern 0xFFFF, a negative NaN, where its scalar path and arm64 give 0x7FC0 for the
-    default NaN, so the witness corpus recorded on x86 failed on a Graviton. The patterns are built
+    own conversion gave other bits on other CPUs: on x86 it turned NaNs into the bfloat16 pattern
+    0xFFFF, a negative NaN (seen for whole tensors and, on Windows with torch 2.14, for a single
+    element too), where arm64 gives 0x7FC0 for the default NaN, so the witness corpus recorded on
+    x86 failed on a Graviton. The patterns are built
     as integers and viewed as the 16 bit dtype, so no float conversion of a NaN is involved past the
     float32 one (which keeps the sign and the top payload bits on x86_64 and arm64)."""
     b = x.to(torch.float32).contiguous().view(torch.int32).to(torch.int64)

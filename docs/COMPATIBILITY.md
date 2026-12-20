@@ -212,7 +212,7 @@ modelling code does not import in a range of releases (ranges read from each rel
 
 | family | releases | why |
 |---|---|---|
-| smolvlm_vision | 4.x to 5.22 | 4.x loops over the batch in Python (fixes the batch size); 5.0 to 5.22 gather `pos_ids[mask]` with a boolean mask (data dependent shape). 5.23 uses `torch.where` and imports. Truestar refuses both with its documented messages. |
+| smolvlm_vision | 4.x to 5.22 | 4.x loops over the batch in Python (fixes the batch size); 5.0 to 5.22 gather `pos_ids[mask]` with a boolean mask (data dependent shape). 5.23 uses `torch.where` and imports. Truestar refuses the 4.x form; the 5.0 to 5.22 form imports as a chain of programs split at the mask (ir/split_import.py, 0.7.0 on), which runs and compiles at fixed shapes but cannot be trained (TS023) or exported as one program. |
 | gemma3n | 4.x | torch.export itself fails (a fake tensor left in the exported program's constants). |
 | gemma2 export | before 5.15 | the embedding scale is a float32 constant, 2.1e-9 from the float64 model, and the 1e-9 export bar refuses the artifact (correct). 5.15 keeps it in a buffer. |
 
