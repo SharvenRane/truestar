@@ -36,8 +36,8 @@ float64 on its first call per shape signature. Where Truestar promises identical
 devices, it says exactly which devices, dtypes and versions were run (Correctness evidence below),
 and claims nothing for the others.
 
-This page describes Truestar 0.4.0 (`pip install truestar`); rows marked **0.2** are in every
-release since 0.2.0. Every number here links to the doc it comes from, losses are listed
+This page describes Truestar 0.7.1 (`pip install truestar`); rows marked **0.2** are in every
+release since 0.2.0, and each speed row names the release it was measured on. Every number here links to the doc it comes from, losses are listed
 next to the wins, and speed numbers follow [one benchmark spec](docs/BENCHMARKING.md).
 
 ## Install
